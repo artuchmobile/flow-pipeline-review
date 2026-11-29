@@ -33,7 +33,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V77"
+PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V78"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -273,7 +273,7 @@ FORCE_FLOW_PROFILE_FOR_TEST = None
 # Explicit Flow policy refusals are detected early and routed through Gemini's
 # safe-prompt rewrite loop, with a separate maximum of 99 submitted prompt attempts.
 FLOW_IMAGE_GENERATION_TIMEOUT = 180
-FLOW_VIDEO_GENERATION_TIMEOUT = 360
+FLOW_VIDEO_GENERATION_TIMEOUT = 180
 FLOW_IMAGE_OUTPUT_READY_TIMEOUT = 120
 FLOW_VIDEO_OUTPUT_READY_TIMEOUT = 240
 FLOW_IMAGE_PRE_RETRY_GRACE_SECONDS = 5
@@ -1061,7 +1061,7 @@ def image_quality_issues(path: Path) -> list[str]:
             x0, x1 = 18, 110
             y0, y1 = 4, 68
             hsv = sample.crop((x0, y0, x1, y1)).convert("HSV")
-            sats = [sat for _, sat, _ in hsv.getdata()]
+            sats = np.asarray(hsv, dtype=np.uint8)[..., 1].reshape(-1)
             mean_sat = sum(sats) / max(1, len(sats))
             colorful_share = sum(1 for sat in sats if sat >= 30) / max(1, len(sats))
             if mean_sat < 18 and colorful_share < 0.08:
@@ -1575,8 +1575,10 @@ def load_groq_keys() -> list[str]:
     return []
 
 
-USE_GEMINI_PROXY = True  # Shared rotating proxy pool for Gemini, Groq text requests, and Gemini TTS.
+USE_GEMINI_PROXY = True  # Gemini may use a proxy or direct route when disabled.
+USE_GROQ_PROXY = True  # Groq remains proxy-only, independently of the Gemini toggle.
 GEMINI_API_KEYS = load_gemini_keys()
+GEMINI_DEAD_KEYS_FILE = APP_DIR / "gemini_dead_keys.json"
 GROQ_API_KEYS = load_groq_keys()
 GEMINI_PROXIES_LIST = load_gemini_proxies()
 ACTIVE_TEXT_PROVIDER = "gemini"  # Always defaults to Gemini unless changed in the startup menu.
@@ -1688,6 +1690,46 @@ _GEMINI_MODEL_HEALTH: dict[str, dict[str, Any]] = {
 
 _gemini_dead_keys = set()
 _gemini_key_cooldowns = {}
+
+
+def _gemini_key_fingerprint(key: str) -> str:
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def _load_persisted_gemini_dead_keys() -> None:
+    try:
+        if not GEMINI_DEAD_KEYS_FILE.is_file():
+            return
+        payload = json.loads(GEMINI_DEAD_KEYS_FILE.read_text(encoding="utf-8"))
+        records = payload.get("keys", []) if isinstance(payload, dict) else []
+        invalid = {
+            (str(item.get("sha256", "")), str(item.get("suffix", "")))
+            for item in records if isinstance(item, dict)
+        }
+        loaded = {
+            key for key in GEMINI_API_KEYS
+            if (_gemini_key_fingerprint(key), key[-4:]) in invalid
+        }
+        _gemini_dead_keys.update(loaded)
+        if loaded:
+            log.warning("[Key Engine] Загружено %s ранее исключённых Gemini-ключей из %s.",
+                        len(loaded), GEMINI_DEAD_KEYS_FILE.name)
+    except Exception as exc:
+        log.warning("[Key Engine] Не удалось прочитать список исключённых Gemini-ключей: %s", exc)
+
+
+def _persist_gemini_dead_keys() -> None:
+    try:
+        records = [
+            {"sha256": _gemini_key_fingerprint(key), "suffix": key[-4:]}
+            for key in sorted(_gemini_dead_keys)
+        ]
+        atomic_write_json(GEMINI_DEAD_KEYS_FILE, {"version": 1, "keys": records})
+    except Exception as exc:
+        log.warning("[Key Engine] Не удалось сохранить список исключённых Gemini-ключей: %s", exc)
+
+
+_load_persisted_gemini_dead_keys()
 _gemini_key_index = 0
 _gemini_key_lock = threading.RLock()
 
@@ -1695,6 +1737,7 @@ _gemini_proxy_index = 0
 _gemini_proxy_cooldowns = {}
 _gemini_proxy_in_use = set()
 _gemini_proxy_lock = threading.RLock()
+_gemini_proxy_model_read_timeouts: dict[str, set[str]] = {}
 
 _groq_dead_keys: set[str] = set()
 _groq_key_cooldowns: dict[str, float] = {}
@@ -1719,9 +1762,32 @@ def _put_proxy_on_cooldown(proxy: str, reason: str, duration_sec: int = 180):
     log.warning(f"[Proxy Engine] ⏳ {label} на отдыхе {duration_sec}с (Причина: {reason})")
 
 
+def _record_gemini_proxy_model_timeout(proxy: str | None, model_name: str) -> None:
+    if not proxy:
+        return
+    with _gemini_proxy_lock:
+        timed_out = _gemini_proxy_model_read_timeouts.setdefault(proxy, set())
+        timed_out.add(str(model_name))
+        count = len(timed_out)
+        if count >= 3:
+            _gemini_proxy_model_read_timeouts.pop(proxy, None)
+    if count >= 3:
+        _put_proxy_on_cooldown(proxy, "Gemini ReadTimeout on 3 different models",
+                               duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
+    else:
+        log.warning("[Proxy Engine] ReadTimeout модели %s через %s; прокси не блокируется (%s/3 разных моделей).",
+                    model_name, _get_proxy_label(proxy), count)
+
+
+def _clear_gemini_proxy_model_timeouts(proxy: str | None) -> None:
+    if proxy:
+        with _gemini_proxy_lock:
+            _gemini_proxy_model_read_timeouts.pop(proxy, None)
+
+
 def _acquire_next_proxy(*, max_wait_seconds: float | None = None, log_unavailable: bool = True) -> str | None:
     global _gemini_proxy_index
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not GEMINI_PROXIES_LIST:
         return None
 
     while True:
@@ -1754,7 +1820,7 @@ def _acquire_next_proxy(*, max_wait_seconds: float | None = None, log_unavailabl
 
 def _acquire_required_proxy(service: str, *, max_wait_seconds: float = 0.0) -> str | None:
     """Acquire a configured proxy or fail closed; cloud API calls must never go direct."""
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
         log.error(
             "[Proxy Engine] %s: прокси не настроены/отключены. Прямое подключение запрещено; запрос не отправляю.",
             service,
@@ -1982,7 +2048,7 @@ def _effective_gemini_model_order() -> list[str]:
     return effective
 
 
-def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None) -> list[str]:
+def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None, *, prompt: str = "") -> list[str]:
     """Keep configured quality order while skipping cooldown, unknown and caller-excluded models."""
     now = time.time()
     effective_order = _effective_gemini_model_order()
@@ -1998,6 +2064,14 @@ def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None) -> l
             if float(_GEMINI_MODEL_HEALTH.setdefault(model, {}).get("cooldown_until", 0.0) or 0.0) <= now
         ]
         if usable:
+            routine_visual_task = bool(re.search(
+                r"prompt\s*prefetch|per[-_ ]scene\s+visual\s+prompt|visual\s+prompt\s+for\s+(?:scene|shot)|scene\s+visual\s+prompt",
+                str(prompt or ""), re.IGNORECASE,
+            ))
+            if routine_visual_task:
+                lite = [model for model in usable if "flash-lite" in model.casefold()]
+                if lite:
+                    return lite + [model for model in usable if model not in lite]
             return usable
         if not supported:
             return []
@@ -2037,12 +2111,12 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
         return None
 
     # Fail closed before selecting a model/key: Google API requests are never sent directly.
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
-        log.error("[Gemini Text] Нет настроенного прокси; прямые Gemini-запросы запрещены.")
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        log.error("[Gemini Text] Прокси Gemini включён, но список прокси пуст; запрос не отправляю.")
         return None
 
     deadline = call_started + float(GEMINI_TEXT_CALL_BUDGET_SECONDS)
-    models = _ordered_gemini_models_for_call(exclude_models)
+    models = _ordered_gemini_models_for_call(exclude_models, prompt=prompt)
     if not models:
         reason = "все поддерживаемые модели исключены для текущего retry" if exclude_models else "ни одна модель не доступна"
         log.warning("[Gemini Model Router] %s.", reason)
@@ -2069,15 +2143,14 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 log.warning("[Gemini Text] Нет свободного API-ключа; останавливаю вызов без ожидания очереди ключей.")
                 return None
 
-            # Gemini text must use an explicitly configured proxy. If none is free,
-            # stop this provider attempt and let call_text_api use the Groq fallback.
-            proxy = _acquire_required_proxy("Gemini Text", max_wait_seconds=0.0)
-            if not proxy:
-                last_errors.append("no proxy available (direct route disabled)")
-                log.warning("[Gemini Text] Нет свободного прокси; Gemini не отправляется напрямую.")
+            # Gemini direct is permitted only when its explicit proxy toggle is OFF.
+            proxy = _acquire_next_proxy(max_wait_seconds=0.0) if USE_GEMINI_PROXY else None
+            if USE_GEMINI_PROXY and not proxy:
+                last_errors.append("no proxy available (Gemini proxy route enabled)")
+                log.warning("[Gemini Text] Нет свободного прокси; direct route выключен настройкой.")
                 return None
             p_label = _get_proxy_label(proxy)
-            proxies = {"http": proxy, "https": proxy}
+            proxies = {"http": proxy, "https": proxy} if proxy else None
             key_tag = f"...{api_key[-8:]}"
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
             headers = {"Content-Type": "application/json"}
@@ -2118,6 +2191,7 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                             result_text = "\n".join(str(part.get("text", "")) for part in parts if
                                                     isinstance(part, dict) and part.get("text")).strip()
                     if result_text:
+                        _clear_gemini_proxy_model_timeouts(proxy)
                         _record_gemini_model_success(model_name, elapsed)
                         with _GEMINI_ROUTER_LOCK:
                             _GEMINI_ROUTER_COOLDOWN_UNTIL = 0.0
@@ -2181,10 +2255,7 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 break
 
             except requests.exceptions.ReadTimeout as exc:
-                if proxy:
-                    _put_proxy_on_cooldown(proxy,
-                                           "Gemini text read timeout; endpoint did not answer inside model budget",
-                                           duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
+                _record_gemini_proxy_model_timeout(proxy, model_name)
                 _record_gemini_model_failure(
                     model_name, f"ReadTimeout after {time.monotonic() - request_started:.1f}s",
                     cooldown_seconds=GEMINI_MODEL_TIMEOUT_COOLDOWN_SECONDS,
@@ -2282,7 +2353,7 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
     if not GROQ_API_KEYS:
         log.error("[Groq] Нет API-ключей. Создай groq_keys.txt и добавь по одному ключу на строку: %s", GROQ_KEYS_FILE)
         return None
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
         log.error("[Groq] Нет настроенного прокси. Прямой Groq-запрос запрещён; fallback не отправляется.")
         return None
 
@@ -3055,11 +3126,8 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
         except Exception as exc:
             log.warning("[TTS Audio] Could not persist silent-output diagnostic: %s", exc)
 
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
-        log.error(
-            "❌ [TTS] Для Gemini TTS обязателен настроенный прокси. "
-            "Прямые запросы запрещены; чанк не отправляю."
-        )
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        log.error("❌ [TTS] Прокси Gemini включён, но список прокси пуст; чанк не отправляю.")
         return False
 
     for attempt in range(1, max_attempts + 1):
@@ -3068,12 +3136,12 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
             log.error("❌ [TTS] Нет доступного Gemini API key.")
             return False
 
-        proxy = _acquire_next_proxy()
-        if not proxy:
-            log.error("[TTS] Не удалось получить прокси; прямой запрос запрещён, чанк останавливается.")
+        proxy = _acquire_next_proxy() if USE_GEMINI_PROXY else None
+        if USE_GEMINI_PROXY and not proxy:
+            log.error("[TTS] Не удалось получить прокси при включённом Gemini proxy; чанк останавливается.")
             return False
         p_label = _get_proxy_label(proxy)
-        proxies = {"http": proxy, "https": proxy}
+        proxies = {"http": proxy, "https": proxy} if proxy else None
         key_tag = f"...{api_key[-8:]}"
 
         log.info(
@@ -3451,11 +3519,84 @@ def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> 
 # 🎙️ WHISPER TRANSCRIPTION
 # ==============================================================================
 
+def _normalized_narration_tokens(text: str) -> list[tuple[str, str]]:
+    result = []
+    for match in re.finditer(r"[\w]+(?:[’'][\w]+)*", str(text or ""), flags=re.UNICODE):
+        raw = match.group(0)
+        normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw).casefold())
+        if normalized:
+            result.append((normalized, raw))
+    return result
+
+
+def proofread_whisper_segments(
+        segments: list[dict[str, Any]],
+        source_text: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Conservatively align Whisper text to source narration without changing timing."""
+    corrected = [dict(item) for item in segments]
+    source_tokens = _normalized_narration_tokens(source_text)
+    token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
+    whisper_tokens = []
+    for segment_index, segment in enumerate(corrected):
+        text_value = str(segment.get("text", "") or "")
+        for match in token_pattern.finditer(text_value):
+            raw = match.group(0)
+            normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw).casefold())
+            if normalized:
+                whisper_tokens.append({
+                    "norm": normalized, "raw": raw, "segment": segment_index,
+                    "start": match.start(), "end": match.end(),
+                })
+
+    matcher = difflib.SequenceMatcher(
+        None, [item[0] for item in source_tokens],
+        [item["norm"] for item in whisper_tokens], autojunk=False,
+    )
+    replacements: dict[int, list[tuple[int, int, str]]] = {}
+    token_edits = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "replace" or not (1 <= i2-i1 <= 2 and 1 <= j2-j1 <= 2):
+            continue
+        targets = whisper_tokens[j1:j2]
+        if not targets or len({item["segment"] for item in targets}) != 1:
+            continue
+        old_joined = "".join(item["norm"] for item in targets)
+        new_joined = "".join(item[0] for item in source_tokens[i1:i2])
+        similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
+        if similarity < 0.82 or old_joined == new_joined:
+            continue
+        segment_index = targets[0]["segment"]
+        current = str(corrected[segment_index].get("text", "") or "")
+        span = current[targets[0]["start"]:targets[-1]["end"]]
+        if not re.fullmatch(r"[\w’'\s]+", span, flags=re.UNICODE):
+            continue
+        replacement = " ".join(item[1] for item in source_tokens[i1:i2])
+        old_case = targets[0]["raw"]
+        if old_case.isupper():
+            replacement = replacement.upper()
+        elif old_case[:1].isupper():
+            replacement = replacement[:1].upper() + replacement[1:]
+        replacements.setdefault(segment_index, []).append(
+            (targets[0]["start"], targets[-1]["end"], replacement)
+        )
+        token_edits += 1
+
+    for segment_index, edits_for_segment in replacements.items():
+        current = str(corrected[segment_index].get("text", "") or "")
+        for start, end, replacement in sorted(edits_for_segment, reverse=True):
+            current = current[:start] + replacement + current[end:]
+        corrected[segment_index]["text"] = current
+
+    return corrected, {"segments_changed": len(replacements), "token_edits": token_edits}
+
+
 def transcribe_audio(
         audio_file: Path,
         subtitle_file: Path,
         segments_json: Path,
         lang_code: str,
+        source_text: str = "",
 ) -> list[dict[str, Any]]:
     import stable_whisper
 
@@ -3503,6 +3644,22 @@ def transcribe_audio(
                 "words": words,
             })
 
+        if source_text:
+            segment_data, proofreading = proofread_whisper_segments(segment_data, source_text)
+            for index, segment in enumerate(result.segments):
+                if index < len(segment_data):
+                    segment.text = segment_data[index]["text"]
+            log.info(
+                "[Whisper Proofread] source narration alignment: segments_changed=%s | token_edits=%s | timestamps_preserved=yes",
+                proofreading["segments_changed"], proofreading["token_edits"],
+            )
+            result.to_ass(
+                str(subtitle_file),
+                karaoke=ENABLE_SUBTITLE_KARAOKE,
+                highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
+                primary_color="FFFFFF",
+                timing_offset=0.0,
+            )
         segments_json.write_text(
             json.dumps(segment_data, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -4415,63 +4572,110 @@ def _scene_cast_mode(*texts: str) -> str | None:
 
 
 def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Path]:
-    """Attach character references only when the explicit storyboard cast requires them."""
+    """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
     entries = bible.get("characters", []) if isinstance(bible, dict) else []
     if not isinstance(entries, list):
         return []
     if cast_mode == "NONE":
+        log.info("[Flow Reference] CAST=NONE; все character refs пропущены.")
         return []
 
-    # CAST=PROTAGONIST means attach the channel etalon even if the generated prose
-    # happened to call the narrator "the mechanic" rather than by the bible's alias.
-    forced_hero_paths: list[Path] = []
+    combined = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
+    detail_only = _is_detail_only_scene(combined)
+    primary_priorities = {"primary", "main", "protagonist", "главный", "главная", "главные"}
+    supporting_priorities = {
+        "supporting", "secondary", "minor", "background", "support", "второстепенный",
+        "второстепенная", "второстепенные", "поддерживающий", "поддерживающая",
+    }
+    pool = [entry for entry in entries if isinstance(entry, dict)]
+
+    def visible(entry: dict[str, Any]) -> bool:
+        return any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, pool))
+
+    selected: list[Path] = []
+    selected_ids: set[str] = set()
+    omitted: list[str] = []
+
     if cast_mode in {"PROTAGONIST", "BOTH"}:
-        for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("channel_reference_locked"):
+        for entry in pool:
+            if not entry.get("channel_reference_locked"):
                 continue
             raw_path = str(entry.get("reference_image_path", "")).strip()
             path = Path(raw_path) if raw_path else None
             if path and is_valid_image(path):
-                forced_hero_paths.append(path)
+                selected.append(path)
+                selected_ids.add(str(path.resolve()).casefold())
                 break
-        if cast_mode == "PROTAGONIST" and forced_hero_paths:
-            return forced_hero_paths
-        # If no channel etalon exists, fall through to legacy matching.
 
-    combined = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
-    selected: list[Path] = list(forced_hero_paths)
-    seen_paths: set[str] = {str(path.resolve()).casefold() for path in forced_hero_paths}
-    detail_only = _is_detail_only_scene(combined)
-    if cast_mode == "SUPPORTING":
-        # Supporting-only shot is never allowed to inherit the channel hero reference.
-        entries = [entry for entry in entries if
-                   not (isinstance(entry, dict) and entry.get("channel_reference_locked"))]
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        if cast_mode in {"SUPPORTING", "BOTH"} and entry.get("channel_reference_locked"):
-            # BOTH can add the protagonist back only if its alias is visible in the scene prompt.
-            if cast_mode != "BOTH":
+    if cast_mode == "PROTAGONIST" and not selected:
+        for entry in pool:
+            if entry.get("channel_reference_locked"):
                 continue
-        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
-        if priority not in {"primary", "main", "protagonist", "главный", "главная", "главные"}:
-            continue
-        if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
-            continue
-        if not any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, entries)):
-            continue
-        raw_path = str(entry.get("reference_image_path", "")).strip()
-        if not raw_path:
-            continue
-        path = Path(raw_path)
-        key = str(path.resolve()).casefold()
-        if key in seen_paths or not is_valid_image(path):
-            continue
-        selected.append(path)
-        seen_paths.add(key)
-        if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
-            break
+            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+            if priority not in primary_priorities or not visible(entry):
+                omitted.append(str(entry.get("name", "unnamed")) + " (not protagonist/visible)")
+                continue
+            raw_path = str(entry.get("reference_image_path", "")).strip()
+            path = Path(raw_path) if raw_path else None
+            if path and is_valid_image(path):
+                selected.append(path)
+                selected_ids.add(str(path.resolve()).casefold())
+                break
+        # Crucially, PROTAGONIST never falls through to supporting references.
+
+    if cast_mode in {"SUPPORTING", "BOTH"}:
+        for entry in pool:
+            name = str(entry.get("name", "unnamed"))
+            if entry.get("channel_reference_locked"):
+                omitted.append(name + " (hero excluded from SUPPORTING)")
+                continue
+            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+            if priority not in supporting_priorities:
+                omitted.append(name + " (not supporting priority)")
+                continue
+            if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
+                omitted.append(name + " (detail-only shot)")
+                continue
+            if not visible(entry):
+                omitted.append(name + " (not visible in prompt)")
+                continue
+            raw_path = str(entry.get("reference_image_path", "")).strip()
+            path = Path(raw_path) if raw_path else None
+            if not path or not is_valid_image(path):
+                omitted.append(name + " (missing/invalid image)")
+                continue
+            key = str(path.resolve()).casefold()
+            if key not in selected_ids:
+                selected.append(path)
+                selected_ids.add(key)
+            if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
+                break
+
+    if cast_mode is None:
+        # Legacy storyboards without CAST retain their original primary-alias matching.
+        for entry in pool:
+            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+            if priority not in primary_priorities:
+                continue
+            if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
+                continue
+            if not visible(entry):
+                continue
+            raw_path = str(entry.get("reference_image_path", "")).strip()
+            path = Path(raw_path) if raw_path else None
+            if path and is_valid_image(path):
+                key = str(path.resolve()).casefold()
+                if key not in selected_ids:
+                    selected.append(path)
+                    selected_ids.add(key)
+            if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
+                break
+
+    log.info("[Flow Reference] CAST=%s | selected=%s | omitted=%s",
+             cast_mode or "LEGACY",
+             ", ".join(path.name for path in selected) if selected else "none",
+             ", ".join(omitted[:12]) if omitted else "none")
     return selected
 
 
@@ -6252,9 +6456,9 @@ def review_images_for_youtube(
     if not ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
         return {"decision": "SKIPPED", "reason": "Content-safety review disabled in configuration",
                 "reviewed_at": now_iso()}
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
         return {"decision": "REVIEW",
-                "reason": "Gemini content review requires a configured proxy; direct requests are disabled",
+                "reason": "Gemini content review has proxy routing enabled but no configured proxy",
                 "reviewed_at": now_iso()}
     usable_paths = [Path(item) for item in image_paths if
                     Path(item).is_file() and is_valid_image(Path(item), min_size=100)]
@@ -9284,6 +9488,7 @@ class FlowController:
         started = time.time()
         last_report = 0
         wrong_image_candidate_sightings: dict[str, int] = {}
+        stall_state_refreshed = False
         # Preserve the gallery/chat scroll positions. Global scroll resets can expose old
         # cards after the baseline snapshot and cause both wrong-media detections and
         # download clicks to target the wrong row.
@@ -9360,6 +9565,17 @@ class FlowController:
             # failed gallery card while the Agent panel still says "Generation has started".
             # Detect that card before image heuristics or the 360s watchdog can misclassify it.
             current_body = await self.body_text()
+            if (
+                not stall_state_refreshed
+                and time.time() - started >= 175.0
+                and re.search(r"generation has started|processing|generating|обработка|генерация началась", current_body, re.I)
+            ):
+                stall_state_refreshed = True
+                try:
+                    current_body = await self.page.locator("body").evaluate("(el) => el.innerText || ''")
+                    log.warning("[Flow Watchdog] Однократное мягкое DOM state refresh после 175с; предел ожидания остаётся 180с.")
+                except Exception as refresh_error:
+                    log.warning("[Flow Watchdog] Однократное DOM state refresh не удалось: %s", refresh_error)
             third_party_marker = detect_new_flow_third_party_refusal(current_body, baseline_body)
             if third_party_marker:
                 raise FlowGenerationRejectedError(
@@ -9957,6 +10173,13 @@ class FlowController:
 
         # Remember whether this is an intro prompt. Gemini/Flow may rewrite it after
         # a rejection, but the silent-mouth visual restriction must survive every retry.
+        if kind == "video" and reference_images and "REFERENCE-DRIVEN VIDEO MOTION —" not in str(prompt or ""):
+            prompt = (
+                "REFERENCE-DRIVEN VIDEO MOTION — Use attached reference image(s) to preserve subject identity "
+                "and appearance, not as a still frame to animate with zoom. Generate a real moving video with "
+                "continuous subject-specific physical action, environmental motion, and deliberate camera movement. "
+                "Keep the referenced character visually consistent.\n\n" + str(prompt or "")
+            )
         intro_silent_visual = (
                 kind == "video"
                 and FLOW_INTRO_SILENT_VISUAL_POLICY_MARKER.casefold() in str(prompt or "").casefold()
@@ -10936,7 +11159,7 @@ async def generate_flow_with_failover(
         attempts_used = manager.generation_attempts_by_target.get(target_key, 0)
         remaining_budget = max_target_attempts - attempts_used
         per_profile_limit = (
-            1 if _audio_rewrite_round > 0
+            min(2, remaining_budget) if _audio_rewrite_round > 0
             else min(FLOW_GENERATION_RETRIES_PER_PROFILE + 1, remaining_budget)
         )
 
@@ -15886,13 +16109,35 @@ PROJECT_DONE_MARKER = ".flow_pipeline_done.json"
 THUMBNAIL_DELIVERY_VERSION = 6
 
 
+def _preview_visual_quality_score(path: Path) -> float:
+    """Bounded sharpness/contrast score for deterministic original-preview selection."""
+    try:
+        with Image.open(path) as image:
+            metadata = " ".join(str(value) for value in image.info.values()).casefold()
+            gray = np.asarray(
+                image.convert("RGB").resize((256, 144), Image.Resampling.LANCZOS).convert("L"),
+                dtype=np.float32,
+            )
+        if gray.size == 0:
+            return 0.0
+        lap = -4.0 * gray[1:-1, 1:-1] + gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
+        score = min(24.0, math.log1p(max(0.0, float(np.var(lap)))) * 2.2)
+        score += min(12.0, float(np.percentile(gray, 95) - np.percentile(gray, 5)) * 0.12)
+        name = path.stem.casefold()
+        if any(term in name or term in metadata for term in ("protagonist", "main character", "hero", "главный герой")):
+            score += 2.0
+        return float(score)
+    except Exception:
+        return 0.0
+
+
 def find_project_preview(folder: Path) -> Path | None:
     """Find an existing user-supplied preview without mistaking scene images/character refs for it."""
     image_suffixes = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     keywords = ("preview", "thumbnail", "thumb", "cover", "poster", "обложка", "превью", "миниатюр", "okladka")
     excluded_parts = {STATE_DIR_NAME.casefold(), WORK_DIR_NAME.casefold(), CHARACTER_REFERENCE_DIR_NAME.casefold()}
 
-    candidates: list[tuple[int, int, int, Path]] = []
+    candidates: list[tuple[float, int, int, Path]] = []
     generic_images: list[tuple[int, int, float, Path]] = []
     try:
         paths = folder.rglob("*")
@@ -15905,8 +16150,9 @@ def find_project_preview(folder: Path) -> Path | None:
                 if any(part in excluded_parts for part in parts):
                     continue
                 stem = candidate.stem.casefold()
-                if re.fullmatch(r"scene[_-]?\d+", stem) or stem.startswith("fallback_"):
+                if "remainder" in stem or stem.startswith("fallback_"):
                     continue
+                is_scene_image = bool(re.fullmatch(r"scene[_-]?\d+", stem))
                 if stem.startswith("thumb") and "flow_2k" in stem:
                     continue
                 size = candidate.stat().st_size
@@ -15914,15 +16160,14 @@ def find_project_preview(folder: Path) -> Path | None:
                     continue
                 matched = [word for word in keywords if word in stem or any(word in part for part in parts[:-1])]
                 if matched:
-                    score = 100 + len(matched) * 15
+                    score = 100 + len(matched) * 15 + 0.5 * _preview_visual_quality_score(candidate)
                     if len(rel.parts) == 1:
                         score += 40
                     if parts and parts[0] == MEDIA_DIR_NAME.casefold():
                         score -= 10
                     candidates.append((score, -len(rel.parts), size, candidate))
                 else:
-                    # Arbitrarily named source previews are still eligible, but scene renders,
-                    # references and work caches are excluded above.
+                    # Normal scene_XXXX stills can be a better original-preview source than remainder renders.
                     try:
                         with Image.open(candidate) as image:
                             width, height = image.size
@@ -15930,6 +16175,9 @@ def find_project_preview(folder: Path) -> Path | None:
                         aspect_penalty = abs(ratio - (16 / 9))
                         pixels = width * height
                         score = (100.0 - min(100.0, aspect_penalty * 80.0)) + min(100.0, pixels / 30_000.0)
+                        score += _preview_visual_quality_score(candidate)
+                        if is_scene_image:
+                            score += 7.0
                         generic_images.append((score, size, float(-len(rel.parts)), candidate))
                     except Exception:
                         continue
@@ -15949,7 +16197,7 @@ def find_project_preview(folder: Path) -> Path | None:
             if not candidate.is_file() or candidate.suffix.casefold() not in image_suffixes:
                 continue
             stem = candidate.stem.casefold()
-            if stem.startswith(("scene_", "thumb", "character", "reference", "ref_", "logo", "avatar")):
+            if "remainder" in stem or stem.startswith(("thumb", "character", "reference", "ref_", "logo", "avatar")):
                 continue
             if candidate.stat().st_size >= 10_000 and is_valid_image(candidate):
                 root_images.append(candidate)
@@ -15969,6 +16217,9 @@ def find_project_preview(folder: Path) -> Path | None:
                 aspect_penalty = abs(ratio - (16 / 9))
                 pixels = width * height
                 score = (100.0 - min(100.0, aspect_penalty * 80.0)) + min(100.0, pixels / 30_000.0)
+                score += _preview_visual_quality_score(candidate)
+                if re.fullmatch(r"scene[_-]?\d+", candidate.stem.casefold()):
+                    score += 7.0
                 ranked.append((score, candidate.stat().st_size, candidate))
             except Exception:
                 continue
@@ -16827,6 +17078,7 @@ async def process_project(
                 subtitle_path,
                 segments_path,
                 project_lang,
+                source_text=narration_text,
             )
             state.data["whisper"]["done"] = bool(
                 subtitle_path.exists() and segments_path.exists() and segments
@@ -17167,6 +17419,15 @@ async def process_project(
 
         chapter_plan = build_chapter_plan(main_clips, audio_duration, project_lang)
         sfx_events = []
+        if ENABLE_MICRO_SFX and chapter_plan:
+            for chapter in chapter_plan:
+                try:
+                    card_start = float(chapter.get("start", 0.0) or 0.0)
+                    card_event = card_start + 0.06
+                    if 15.0 < card_event < audio_duration - 15.0:
+                        sfx_events.append(round(card_event, 3))
+                except (TypeError, ValueError, AttributeError):
+                    continue
         for scene_record in main_clips:
             if str(scene_record.get("transition_out", "cut")).lower() == "fadeblack":
                 try:
