@@ -3928,6 +3928,62 @@ STORY:
         return {}
 
 
+def _repair_character_bible_json(raw: str) -> dict[str, Any]:
+    """Repair common JSON formatting defects and salvage complete character objects."""
+    source = str(raw or "").strip().lstrip("\ufeff")
+    source = re.sub(r"^\s*\x60{3}(?:json)?\s*", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*\x60{3}\s*$", "", source)
+    start = source.find("{")
+    if start >= 0:
+        candidate = source[start:]
+        candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+        try:
+            value = json.loads(candidate)
+            if isinstance(value, dict):
+                return value
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    # Salvage independently valid objects from the characters array if its tail
+    # or the enclosing JSON object was truncated.
+    array_match = re.search(r'"characters"\s*:\s*\[', source)
+    salvaged: list[dict[str, Any]] = []
+    if array_match:
+        depth = 0
+        in_string = False
+        escaped = False
+        object_start = None
+        for pos in range(array_match.end(), len(source)):
+            char = source[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                if depth == 0:
+                    object_start = pos
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0 and object_start is not None:
+                    fragment = re.sub(r",\s*([}\]])", r"\1", source[object_start:pos + 1])
+                    try:
+                        item = json.loads(fragment)
+                        if isinstance(item, dict) and str(item.get("name", "")).strip():
+                            salvaged.append(item)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                    object_start = None
+            elif char == "]" and depth == 0:
+                break
+    return {"version": 5, "characters": salvaged}
+
+
 def analyze_character_bible(transcription: str) -> dict[str, Any]:
     """Create a project-local visual canon for recurring people and animals.
 
@@ -3976,15 +4032,29 @@ Rules:
 STORY:
 {transcription[:18000]}
 """.strip()
-    response = call_text_api(prompt)
-    if not response:
-        return {"version": 5, "characters": []}
+    strict_prompt = (
+        prompt + "\n\nSTRICT JSON OUTPUT: return one complete valid JSON object only. "
+        "Use double quotes for all keys and strings, escape quotes and line breaks inside strings, "
+        "close every array/object, and include no markdown fences, comments, or trailing commas."
+    )
+    data = {"version": 5, "characters": []}
+    parse_error = "empty model response"
+    for attempt in range(1, 4):
+        response = call_text_api(prompt if attempt == 1 else strict_prompt)
+        if response:
+            data = _repair_character_bible_json(response)
+            candidate_entries = data.get("characters", []) if isinstance(data, dict) else []
+            if isinstance(candidate_entries, list) and candidate_entries:
+                break
+            parse_error = "no complete character objects recovered"
+        if attempt < 3:
+            log.warning("[Character Bible] JSON attempt %s/3 failed (%s); retrying with strict JSON.", attempt, parse_error)
+    entries = data.get("characters", []) if isinstance(data, dict) else []
+    if not isinstance(entries, list):
+        entries = []
+    if not entries:
+        log.error("[Character Bible] No valid characters after 3 attempts: %s", parse_error)
     try:
-        match = re.search(r"\{.*\}", response, re.DOTALL)
-        data = json.loads(match.group(0)) if match else {}
-        entries = data.get("characters", []) if isinstance(data, dict) else []
-        if not isinstance(entries, list):
-            return {"version": 5, "characters": []}
         cleaned = []
         for entry in entries:
             if not isinstance(entry, dict) or not str(entry.get("name", "")).strip():
@@ -4030,8 +4100,8 @@ STORY:
                     item["visual_reference_priority"] = "supporting"
         return {"version": 5, "characters": cleaned[:11]}
     except Exception as exc:
-        log.warning("[Character Bible] Не удалось разобрать JSON: %s", exc)
-        return {"version": 5, "characters": []}
+        log.exception("[Character Bible] Ошибка нормализации извлечённых персонажей: %s", exc)
+        return {"version": 5, "characters": cleaned[:11] if "cleaned" in locals() else []}
 
 
 # Built from the current project's character bible. This lets the scene lock match
@@ -8890,7 +8960,18 @@ class FlowController:
             pass
 
     async def ensure_mode(self, wanted: str) -> None:
-        """Гарантирует нахождение в ленте проекта и готовность поля ввода ProseMirror."""
+        """Гарантирует готовность ProseMirror, не навигируя уже готовую вкладку."""
+        try:
+            ready_editor = self.page.locator(
+                'flow-rich-text-editor.prompt-input div.prosemirror-editor '
+                'div.ProseMirror[contenteditable="true"]'
+            )
+            for ready_index in range(await ready_editor.count()):
+                if await ready_editor.nth(ready_index).is_visible():
+                    log.info("[Flow] Редактор промпта уже открыт; повторная навигация пропущена для режима %s", wanted)
+                    return
+        except Exception:
+            pass
         consent_dismissed = await self._dismiss_flow_cookie_consent("before project/editor navigation")
         if consent_dismissed:
             await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
