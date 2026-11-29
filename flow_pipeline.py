@@ -2276,6 +2276,7 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
                 break
             except Exception as exc:
+                _clear_gemini_proxy_model_timeouts(proxy)
                 _record_gemini_model_failure(model_name, f"{type(exc).__name__}: {exc}")
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
                 log.warning("[Gemini Text] Ошибка модели %s: %s", model_name, exc)
@@ -4669,6 +4670,18 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
             if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
                 break
 
+    selected_ids = {str(path.resolve()).casefold() for path in selected}
+    for entry in pool:
+        name = str(entry.get("name", "unnamed"))
+        raw_path = str(entry.get("reference_image_path", "")).strip()
+        if not raw_path:
+            continue
+        try:
+            identity = str(Path(raw_path).resolve()).casefold()
+        except Exception:
+            identity = str(Path(raw_path)).casefold()
+        if identity not in selected_ids and name not in omitted:
+            omitted.append(name + " (not selected for CAST mode / not visible)")
     log.info("[Flow Reference] CAST=%s | selected=%s | omitted=%s",
              cast_mode or "LEGACY",
              ", ".join(path.name for path in selected) if selected else "none",
@@ -6023,6 +6036,7 @@ def generate_image_prompt(
     ) or "Story-relevant people in authentic attire, preserving each person's exact story age."
 
     prompt = f"""
+ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
 You are a historical visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
 Create one coherent image for the CURRENT STORY SEGMENT.
 
