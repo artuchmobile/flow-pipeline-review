@@ -1615,6 +1615,8 @@ CHANNEL_VOICE_OVERRIDES: dict[str, str] = {
     # "channel folder name": "Algieba",  # or an Extended Voice Library voice ID
 }
 ACTIVE_TTS_CHANNEL_NAME = ""
+ACTIVE_TTS_LANGUAGE_CODE = "ru-RU"
+_GEMINI_TTS_LANGUAGE_CODE_SUPPORTED = True
 
 
 def _normalize_voice_channel_key(value: str) -> str:
@@ -3124,6 +3126,8 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
             "temperature": 0.5,
         },
     }
+    if _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED and ACTIVE_TTS_LANGUAGE_CODE:
+        payload["generationConfig"]["speechConfig"]["languageCode"] = ACTIVE_TTS_LANGUAGE_CODE
 
     max_attempts = 999
     silent_marker = out_file.with_suffix(out_file.suffix + ".silent_attempts.json")
@@ -3257,6 +3261,15 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
                 return True
 
             if r.status_code == 400:
+                schema_error = (
+                    "unknown name" in body_lower and "languagecode" in body_lower
+                    or "languagecode" in body_lower and ("invalid_argument" in body_lower or "unknown field" in body_lower)
+                )
+                if schema_error and "languageCode" in payload["generationConfig"]["speechConfig"]:
+                    payload["generationConfig"]["speechConfig"].pop("languageCode", None)
+                    _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED = False
+                    log.warning("[TTS] API не поддерживает speechConfig.languageCode; повторяю чанк без поля до перезапуска.")
+                    continue
                 if "api_key_invalid" in body_lower or "api key not valid" in body_lower:
                     _kill_gemini_key(
                         api_key,
@@ -19809,8 +19822,14 @@ async def run_pipeline(
         visual_style_id: str = "realistic",
         text_provider: str = "gemini",
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME
+    global ACTIVE_TTS_CHANNEL_NAME, ACTIVE_TTS_LANGUAGE_CODE
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
+    language_key = str(project_lang or "ru").strip().lower().replace("_", "-").split("-")[0]
+    ACTIVE_TTS_LANGUAGE_CODE = {
+        "ru": "ru-RU", "es": "es-ES", "en": "en-US", "pl": "pl-PL",
+        "de": "de-DE", "fr": "fr-FR", "it": "it-IT", "pt": "pt-BR",
+        "nl": "nl-NL", "uk": "uk-UA", "tr": "tr-TR",
+    }.get(language_key, "")
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
