@@ -33,7 +33,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-11-27-UNIFIED-MASTERING-CLEAN-EXPORT-V75"
+PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V77"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -383,11 +383,12 @@ MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
 SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v1"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
-# 2.5D depth parallax is applied only to still-image scenes rendered into slides.
-# Intro/Flow/Veo videos are concatenated as videos and are never processed here.
+# 2.5D depth parallax is applied to still-image scenes rendered into video clips,
+# including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
+# video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
 PARALLAX_RENDER_VERSION = "midas-2.5d-v18-zoom-only-balanced-in-out-native-source-single-resample-fhd"
-PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-zoom-only-v2"
+PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
 # Keep source imagery at its common generated-native resolution until the final FHD sample.
@@ -11532,7 +11533,7 @@ class ProjectState:
                 pass
 
         for p in self.media_dir.glob("scene_*.mp4"):
-            m = re.search(r"scene_(\d+)\.mp4$", p.name, re.I)
+            m = re.search(r"scene_(\d+)(?:_resume_\d+)?\.mp4$", p.name, re.I)
             if not m: continue
             idx = int(m.group(1)) - 1
             rec = records.setdefault(idx, {"index": idx})
@@ -12137,24 +12138,74 @@ def render_slide(
 
 
 def image_to_clip(image_path: Path, output_path: Path, duration: float) -> bool:
-    """Fallback still renderer with the same visual finish as the primary scene renderer."""
+    """Render a still fallback with smooth, continuous 12-15% push/pull zoom."""
+    try:
+        duration_value = float(duration)
+    except (TypeError, ValueError):
+        return False
+    if duration_value <= 0.0 or not is_valid_image(image_path):
+        return False
+
+    total_frames = max(2, int(round(duration_value * FPS)))
+    frame_denominator = max(1, total_frames - 1)
+    zoom_delta = random.uniform(0.12, 0.15)
+    zoom_direction = random.choice(("push_in", "pull_out"))
+    progress = f"(on/{frame_denominator})"
+    eased = f"({progress})*({progress})*(3-2*({progress}))"
+    if zoom_direction == "push_in":
+        zoom_expr = f"1+{zoom_delta:.6f}*({eased})"
+    else:
+        zoom_expr = f"1+{zoom_delta:.6f}*(1-({eased}))"
+
     angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
-    contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
-        *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
+    contrast = random.uniform(*COLOR_CONTRAST_JITTER)
+    brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
+    saturation = random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
-    vf = f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*0.965:ih*0.965,scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,setsar=1"
+
+    # Upscale to 4K before zoompan so the 12-15% crop movement is sampled down
+    # to FHD smoothly, rather than exposing source-pixel stepping on small JPGs.
+    vf = (
+        f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
+        "crop=iw*0.965:ih*0.965,"
+        "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=3840:2160,"
+        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d=1:s=1920x1080:fps={FPS},"
+        f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
+        f"noise=alls={grain}:allf=t+u,fps={FPS},setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,setsar=1,format=yuv420p"
+    )
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
-    base = [FFMPEG_BIN, "-y", "-loop", "1", "-i", str(image_path), "-t", f"{duration:.3f}", "-vf", vf, "-r", str(FPS),
-            "-pix_fmt", "yuv420p", "-an"]
-    attempts = [base + ["-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-b:v", bitrate, "-maxrate", "12000k",
-                        *FFMPEG_CLEAN_META_VIDEO, str(output_path)],
-                base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", *FFMPEG_CLEAN_META_VIDEO, str(output_path)]]
+    color_vui_args = [
+        "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
+    base = [
+        FFMPEG_BIN, "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(image_path),
+        "-vf", vf, "-frames:v", str(total_frames), "-t", f"{duration_value:.3f}",
+        "-r", str(FPS), "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
+        "-movflags", "+faststart", "-an", *color_vui_args,
+    ]
+    attempts = [
+        base + ["-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate,
+                "-maxrate", "12000k", *FFMPEG_CLEAN_META_VIDEO, str(output_path)],
+        base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                *FFMPEG_CLEAN_META_VIDEO, str(output_path)],
+    ]
+    ensure_directory(output_path.parent)
+    log.info(
+        "🎞️ [image_to_clip] Smooth %s zoom %.0f%% over %.2fs: %s",
+        zoom_direction, zoom_delta * 100.0, duration_value, image_path.name,
+    )
     for cmd in attempts:
         try:
+            output_path.unlink(missing_ok=True)
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
-            if is_valid_video(output_path):
+            actual_duration = get_duration(output_path)
+            if is_valid_video(output_path) and actual_duration is not None and abs(actual_duration - duration_value) <= max(0.10, 1.0 / FPS):
                 return True
-        except Exception:
+        except Exception as exc:
+            log.warning("[image_to_clip] Encoder attempt failed: %s", str(exc)[:300])
             output_path.unlink(missing_ok=True)
     return False
 
@@ -13003,19 +13054,18 @@ def normalize_clip(
     packet timestamps or incompatible MP4 time bases.
     """
     duration_arg = ["-t", f"{target_duration:.3f}"] if target_duration is not None else []
+    color_vui_args = [
+        "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
+    clean_meta_args = FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO
 
     # Always re-encode concat inputs: packet-copy can retain non-zero/irregular PTS
     # and incompatible time bases at the intro/main seam.
 
-    color_metadata_args = [
-        "-color_range", "tv",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-    ]
     vf = (
         "scale=1920:1080:force_original_aspect_ratio=decrease,"
-        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,format=yuv420p"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setsar=1,setpts=PTS-STARTPTS"
     )
 
     if preserve_audio:
@@ -13040,7 +13090,8 @@ def normalize_clip(
                 "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
                 *duration_arg,
-                *color_metadata_args,
+                *color_vui_args,
+                *clean_meta_args,
                 str(output_path),
             ]
         else:
@@ -13063,7 +13114,8 @@ def normalize_clip(
                 "-ar", "44100",
                 "-ac", "2",
                 "-t", f"{duration:.3f}",
-                *color_metadata_args,
+                *color_vui_args,
+                *clean_meta_args,
                 str(output_path),
             ]
     else:
@@ -13078,7 +13130,8 @@ def normalize_clip(
             "-b:v", "8000k",
             "-an",
             *duration_arg,
-            *color_metadata_args,
+            *color_vui_args,
+            *clean_meta_args,
             str(output_path),
         ]
 
@@ -13337,14 +13390,17 @@ def _reencode_ffconcat_to_duration(
 ) -> bool:
     """Re-encode independently decoded inputs through filter_complex concat.
 
-    The concat demuxer can silently stop at MP4 boundaries when H.264 VUI/extradata
-    differs. Each source is therefore opened as a separate input and normalized
-    before the concat filter sees it. Large cut-runs are reduced in <=12-input
-    batches so Windows command lines and decoder memory remain bounded.
+    The concat demuxer can silently stop at H.264 SPS/PPS/VUI changes between
+    otherwise valid MP4 inputs. Each source is therefore opened as its own input
+    and normalized before the filter concat. Large lists are reduced as a tree
+    of <=12-file batches to bound Windows command-line length and decoder use.
     """
     target = max(0.1, float(expected_duration))
-    paths = list(input_paths) if input_paths is not None else _parse_ffconcat_input_paths(listing)
-    source_duration = _sum_ffconcat_input_durations(listing, paths)
+    source_paths = list(input_paths) if input_paths is not None else _parse_ffconcat_input_paths(listing)
+    if not source_paths:
+        raise RuntimeError(f"[A/V Timing] {context}: ffconcat listing contains no readable input paths")
+
+    source_duration = _sum_ffconcat_input_durations(listing, source_paths)
     if source_duration is None:
         raise RuntimeError(f"[A/V Timing] {context}: cannot determine input duration; refusing duration padding")
     missing = max(0.0, target - source_duration)
@@ -13354,135 +13410,155 @@ def _reencode_ffconcat_to_duration(
             f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s); rebuild from original all_parts required"
         )
 
-    path_durations: list[float] = []
-    for path in paths:
-        duration = get_duration(path)
-        if duration is None or float(duration) <= 0.0 or not math.isfinite(float(duration)):
-            raise RuntimeError(
-                f"[A/V Timing] {context}: cannot determine positive duration for input {path}; "
-                "refusing duration padding"
-            )
-        path_durations.append(float(duration))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    run_token = f"{os.getpid()}-{time.time_ns()}"
+    temporary_outputs: list[Path] = []
+    final_temp = output_path.with_name(f".{output_path.stem}.exact-temp-{run_token}.mp4")
 
-    ensure_directory(output_path.parent)
-    temp_output = output_path.with_name(output_path.stem + ".exact-temp.mp4")
-    encoders = [
-        (HW_ENCODER, ["-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", "8000k", "-maxrate", "10000k"]),
-        ("libx264", ["-preset", "fast", "-crf", "18"]),
-    ]
-    color_metadata_args = [
-        "-color_range", "tv",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-    ]
-
-    def _render_filter_concat_batch(
-            batch_paths: list[Path],
-            batch_durations: list[float],
-            batch_target: float,
-            batch_pad: float,
+    def render_filter_batch(
+            paths: list[Path],
             destination: Path,
-            batch_label: str,
-    ) -> None:
-        if not batch_paths or len(batch_paths) != len(batch_durations):
-            raise RuntimeError(f"[A/V Timing] {context}: invalid filter-concat batch {batch_label}")
-        filter_parts: list[str] = []
-        concat_inputs: list[str] = []
-        command: list[str] = [
+            batch_target: float,
+            *,
+            batch_context: str,
+    ) -> bool:
+        """Render one bounded batch; caller owns cleanup of destination."""
+        if not paths or len(paths) > 12:
+            raise ValueError(f"{batch_context}: filter concat batch must contain 1..12 files")
+
+        durations: list[float] = []
+        audio_present: list[bool] = []
+        for path in paths:
+            duration = get_duration(path)
+            if duration is None or not math.isfinite(float(duration)) or float(duration) <= 0.0:
+                raise RuntimeError(f"[A/V Timing] {batch_context}: invalid input duration: {path}")
+            durations.append(float(duration))
+            audio_present.append(bool(has_audio_stream(path)) if preserve_audio else False)
+
+        measured_total = sum(durations)
+        batch_pad = max(0.0, float(batch_target) - measured_total)
+        if batch_pad > MAX_ALIGNMENT_PAD_SECONDS:
+            raise RuntimeError(
+                f"[A/V Timing] {batch_context}: batch is short by {batch_pad:.3f}s "
+                f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s)"
+            )
+
+        cmd = [
             FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
-            "-filter_complex_threads", "1",
+            "-fflags", "+genpts", "-filter_complex_threads", "2",
         ]
-        for input_index, input_path in enumerate(batch_paths):
-            command.extend(["-i", str(input_path)])
-            video_label = f"v{input_index}"
-            filter_parts.append(
-                f"[{input_index}:v:0]fps={FPS},settb=AVTB,setpts=PTS-STARTPTS,"
-                f"format=yuv420p,setsar=1[{video_label}]"
+        for path in paths:
+            # Paths are passed as argv elements, so Cyrillic and spaces remain safe on Windows.
+            cmd.extend(["-i", str(path)])
+
+        silence_input_indices: dict[int, int] = {}
+        next_input_index = len(paths)
+        if preserve_audio:
+            for index, (duration, has_audio) in enumerate(zip(durations, audio_present)):
+                if not has_audio:
+                    silence_input_indices[index] = next_input_index
+                    cmd.extend([
+                        "-f", "lavfi", "-t", f"{duration:.6f}", "-i",
+                        "anullsrc=channel_layout=stereo:sample_rate=44100",
+                    ])
+                    next_input_index += 1
+
+        filters: list[str] = []
+        for index, duration in enumerate(durations):
+            filters.append(
+                f"[{index}:v:0]fps={FPS},settb=AVTB,setpts=PTS-STARTPTS,"
+                f"format=yuv420p,setsar=1[v{index}]"
             )
             if preserve_audio:
-                audio_label = f"a{input_index}"
-                try:
-                    input_has_audio = has_audio_stream(input_path)
-                except Exception:
-                    input_has_audio = False
-                if input_has_audio:
-                    filter_parts.append(
-                        f"[{input_index}:a:0]aresample=44100,"
-                        f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                        f"apad,atrim=duration={batch_durations[input_index]:.6f},"
-                        f"asetpts=PTS-STARTPTS[{audio_label}]"
+                if audio_present[index]:
+                    filters.append(
+                        f"[{index}:a:0]aresample=44100:async=1:first_pts=0,"
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"asetpts=PTS-STARTPTS,apad,atrim=duration={duration:.6f},"
+                        f"asetpts=PTS-STARTPTS[a{index}]"
                     )
                 else:
-                    filter_parts.append(
-                        f"anullsrc=r=44100:cl=stereo,atrim=duration={batch_durations[input_index]:.6f},"
-                        f"asetpts=PTS-STARTPTS[{audio_label}]"
+                    silence_index = silence_input_indices[index]
+                    filters.append(
+                        f"[{silence_index}:a:0]aresample=44100,"
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"atrim=duration={duration:.6f},asetpts=PTS-STARTPTS[a{index}]"
                     )
-                concat_inputs.extend([f"[{video_label}]", f"[{audio_label}]"])
-            else:
-                concat_inputs.append(f"[{video_label}]")
 
-        concat_audio_flag = 1 if preserve_audio else 0
-        concat_output_labels = "[vcat][acat]" if preserve_audio else "[vcat]"
-        filter_parts.append(
-            "".join(concat_inputs)
-            + f"concat=n={len(batch_paths)}:v=1:a={concat_audio_flag}{concat_output_labels}"
-        )
-        filter_parts.append(
-            f"[vcat]tpad=stop_mode=clone:stop_duration={batch_pad:.6f},"
-            f"fps={FPS},trim=duration={batch_target:.6f},setpts=PTS-STARTPTS,"
-            f"setsar=1,format=yuv420p[vout]"
-        )
-        if preserve_audio:
-            filter_parts.append(
-                f"[acat]apad,atrim=duration={batch_target:.6f},"
-                f"asetpts=PTS-STARTPTS[aout]"
+        if len(paths) == 1:
+            filters.append(
+                f"[v0]tpad=stop_mode=clone:stop_duration={batch_pad:.6f},"
+                f"fps={FPS},trim=duration={batch_target:.6f},"
+                "setpts=PTS-STARTPTS,setsar=1[vout]"
             )
-
-        command.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
-        if preserve_audio:
-            command.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"])
+            if preserve_audio:
+                filters.append(
+                    f"[a0]apad,atrim=duration={batch_target:.6f},"
+                    "asetpts=PTS-STARTPTS[aout]"
+                )
         else:
-            command.append("-an")
+            concat_inputs = "".join(
+                f"[v{index}]" + (f"[a{index}]" if preserve_audio else "")
+                for index in range(len(paths))
+            )
+            filters.append(
+                f"{concat_inputs}concat=n={len(paths)}:v=1:a={1 if preserve_audio else 0}"
+                + ("[vcat][acat]" if preserve_audio else "[vcat]")
+            )
+            filters.append(
+                f"[vcat]tpad=stop_mode=clone:stop_duration={batch_pad:.6f},"
+                f"fps={FPS},trim=duration={batch_target:.6f},"
+                "setpts=PTS-STARTPTS,setsar=1[vout]"
+            )
+            if preserve_audio:
+                filters.append(
+                    f"[acat]apad,atrim=duration={batch_target:.6f},"
+                    "asetpts=PTS-STARTPTS[aout]"
+                )
+
+        cmd.extend(["-filter_complex", ";".join(filters), "-map", "[vout]"])
+        if preserve_audio:
+            cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"])
+        else:
+            cmd.append("-an")
+
+        encoders = [
+            (HW_ENCODER, ["-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", "8000k", "-maxrate", "10000k"]),
+            ("libx264", ["-preset", "fast", "-crf", "18"]),
+        ]
         failures: list[str] = []
+        destination.unlink(missing_ok=True)
         for encoder, encoder_args in encoders:
             try:
-                temp_batch = destination.with_name(destination.stem + ".batch-temp.mp4")
-                temp_batch.unlink(missing_ok=True)
-                cmd = command + [
+                destination.unlink(missing_ok=True)
+                output_args = [
                     "-c:v", encoder, *encoder_args,
                     "-pix_fmt", "yuv420p", "-profile:v", "high",
-                    *color_metadata_args,
+                    "-color_range", "tv", "-colorspace", "bt709",
+                    "-color_primaries", "bt709", "-color_trc", "bt709",
                     "-r", str(FPS), "-video_track_timescale", "15360",
                     "-t", f"{batch_target:.6f}", "-movflags", "+faststart",
                     *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO),
-                    str(temp_batch),
+                    str(destination),
                 ]
                 completed = subprocess.run(
-                    cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    cmd + output_args,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     timeout=max(300, int(batch_target * 10)),
                 )
-                actual_batch = get_duration(temp_batch)
-                batch_delta = (
-                    abs(float(actual_batch) - batch_target)
-                    if actual_batch is not None else float("inf")
-                )
-                if is_valid_video(temp_batch) and actual_batch is not None and batch_delta < 0.25:
-                    temp_batch.replace(destination)
+                actual = get_duration(destination)
+                delta = abs(float(actual) - float(batch_target)) if actual is not None else float("inf")
+                if is_valid_video(destination) and actual is not None and delta < 0.25:
                     log.info(
-                        "[A/V Timing] %s filter-concat batch %s PASS | inputs=%s target=%.3fs "
-                        "actual=%.3fs delta=%.3fs encoder=%s",
-                        context, batch_label, len(batch_paths), batch_target,
-                        actual_batch, batch_delta, encoder,
+                        "[A/V Timing] %s batch PASS | files=%s target=%.3fs actual=%.3fs "
+                        "delta=%.3fs pad=%.3fs encoder=%s",
+                        batch_context, len(paths), batch_target, actual, delta, batch_pad, encoder,
                     )
-                    return
-                stderr_text = (
-                    completed.stderr.decode("utf-8", errors="replace")
-                    if isinstance(completed.stderr, bytes) else str(completed.stderr or "")
-                )
-                failures.append(
-                    f"{encoder}: invalid output or duration delta={batch_delta:.3f}s {stderr_text[-700:]}"
-                )
+                    return True
+                stderr_text = completed.stderr.decode("utf-8", errors="replace") if isinstance(
+                    completed.stderr, bytes
+                ) else str(completed.stderr or "")
+                failures.append(f"{encoder}: invalid output or duration delta={delta:.3f}s {stderr_text[-700:]}")
             except Exception as exc:
                 detail = getattr(exc, "stderr", b"")
                 if isinstance(detail, bytes):
@@ -13490,83 +13566,85 @@ def _reencode_ffconcat_to_duration(
                 elif not isinstance(detail, str):
                     detail = str(detail)
                 failures.append(f"{encoder}: {(detail or str(exc))[-1000:]}")
-            finally:
-                temp_batch = destination.with_name(destination.stem + ".batch-temp.mp4")
-                if temp_batch.exists():
-                    temp_batch.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"[A/V Timing] {context}: filter-concat batch {batch_label} failed; "
-            + " | ".join(failures)
-        )
+        destination.unlink(missing_ok=True)
+        log.error("[A/V Timing] %s batch failed: %s", batch_context, " | ".join(failures))
+        return False
 
     try:
-        current_paths = list(paths)
-        current_durations = list(path_durations)
-        batch_level = 0
-        with tempfile.TemporaryDirectory(
-                prefix=f"{output_path.stem}_concat_",
-                dir=str(output_path.parent),
-        ) as batch_temp_dir:
-            batch_root = Path(batch_temp_dir)
-            # Reduce long cut-runs in bounded groups. Every intermediate is itself
-            # CFR/H.264/BT.709 and becomes a normal input to the next tree level.
-            while len(current_paths) > 12:
-                next_paths: list[Path] = []
-                next_durations: list[float] = []
-                for batch_index, offset in enumerate(range(0, len(current_paths), 12)):
-                    batch_paths = current_paths[offset:offset + 12]
-                    batch_durations = current_durations[offset:offset + 12]
-                    batch_target = sum(batch_durations)
-                    intermediate = batch_root / f"level_{batch_level:02d}_batch_{batch_index:04d}.mp4"
-                    _render_filter_concat_batch(
-                        batch_paths, batch_durations, batch_target, 0.0,
-                        intermediate, f"L{batch_level + 1}B{batch_index + 1}",
+        # Reduce long lists level-by-level. Every FFmpeg invocation opens <=12
+        # media files; all intermediate MP4s are deleted in the outer finally.
+        current_paths = list(source_paths)
+        level = 0
+        while len(current_paths) > 12:
+            next_level: list[Path] = []
+            for batch_index in range(0, len(current_paths), 12):
+                batch_paths = current_paths[batch_index:batch_index + 12]
+                batch_duration = _sum_ffconcat_input_durations(listing, batch_paths)
+                if batch_duration is None:
+                    raise RuntimeError(
+                        f"[A/V Timing] {context}: cannot sum durations for tree batch {level}:{batch_index // 12}"
                     )
-                    intermediate_duration = get_duration(intermediate)
-                    if (
-                            intermediate_duration is None
-                            or float(intermediate_duration) <= 0.0
-                            or not math.isfinite(float(intermediate_duration))
-                    ):
-                        raise RuntimeError(
-                            f"[A/V Timing] {context}: cannot probe intermediate batch duration: {intermediate}"
-                        )
-                    next_paths.append(intermediate)
-                    next_durations.append(float(intermediate_duration))
-                current_paths = next_paths
-                current_durations = next_durations
-                batch_level += 1
+                intermediate = output_path.with_name(
+                    f".{output_path.stem}.concat-L{level}-{batch_index // 12}-{run_token}.mp4"
+                )
+                temporary_outputs.append(intermediate)
+                if not render_filter_batch(
+                    batch_paths, intermediate, batch_duration,
+                    batch_context=f"{context} tree L{level} batch {batch_index // 12 + 1}",
+                ):
+                    raise RuntimeError(
+                        f"[A/V Timing] {context}: filter concat tree batch "
+                        f"L{level}/{batch_index // 12 + 1} failed"
+                    )
+                next_level.append(intermediate)
+            current_paths = next_level
+            level += 1
 
-            effective_source_duration = sum(current_durations)
-            final_missing = max(0.0, target - effective_source_duration)
-            if final_missing > MAX_ALIGNMENT_PAD_SECONDS:
-                raise RuntimeError(
-                    f"[A/V Timing] {context}: batched source is short by {final_missing:.3f}s "
-                    f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s); refusing duration padding"
-                )
-            final_pad_duration = min(MAX_ALIGNMENT_PAD_SECONDS, final_missing)
-            _render_filter_concat_batch(
-                current_paths, current_durations, target, final_pad_duration,
-                temp_output, "FINAL",
+        final_input_duration = 0.0
+        for path in current_paths:
+            duration = get_duration(path)
+            if duration is None or not math.isfinite(float(duration)) or float(duration) <= 0.0:
+                raise RuntimeError(f"[A/V Timing] {context}: invalid reduced input duration: {path}")
+            final_input_duration += float(duration)
+        final_pad = max(0.0, target - final_input_duration)
+        if final_pad > MAX_ALIGNMENT_PAD_SECONDS:
+            raise RuntimeError(
+                f"[A/V Timing] {context}: reduced input is short by {final_pad:.3f}s "
+                f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s); refusing long freeze"
             )
-            actual = get_duration(temp_output)
-            delta = abs(float(actual) - target) if actual is not None else float("inf")
-            if not is_valid_video(temp_output) or actual is None or delta >= 0.25:
-                raise RuntimeError(
-                    f"[A/V Timing] {context}: final filter-concat duration gate failed; "
-                    f"target={target:.3f}s actual={actual} delta={delta:.3f}s"
-                )
-            temp_output.replace(output_path)
-            log.info(
-                "[A/V Timing] %s exact filter-concat PASS | inputs=%s input=%.3fs "
-                "target=%.3fs actual=%.3fs delta=%.3fs pad=%.3fs batches=%s",
-                context, len(paths), source_duration, target, actual, delta,
-                final_pad_duration, batch_level,
+
+        if not render_filter_batch(
+            current_paths, final_temp, target,
+            batch_context=f"{context} final ({len(current_paths)} inputs)",
+        ):
+            raise RuntimeError(
+                f"[A/V Timing] {context}: filter_complex concat failed for {len(current_paths)} inputs"
             )
-            return True
+
+        actual = get_duration(final_temp)
+        delta = abs(float(actual) - target) if actual is not None else float("inf")
+        if not is_valid_video(final_temp) or actual is None or delta >= 0.25:
+            raise RuntimeError(
+                f"[A/V Timing] {context}: final duration check failed; "
+                f"target={target:.3f}s actual={actual} delta={delta:.3f}s"
+            )
+        final_temp.replace(output_path)
+        log.info(
+            "[A/V Timing] %s filter_complex concat PASS | source=%.3fs target=%.3fs "
+            "actual=%.3fs delta=%.3fs | inputs=%s | batches=%s",
+            context, source_duration, target, actual, delta, len(source_paths), level,
+        )
+        return True
     finally:
-        if temp_output.exists():
-            temp_output.unlink(missing_ok=True)
+        final_temp.unlink(missing_ok=True)
+        for temp_path in temporary_outputs:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                log.warning("[A/V Timing] Не удалось удалить временный concat batch %s: %s",
+                            temp_path, cleanup_exc)
+
+
 
 def _render_crossfade_group(
         input_paths: list[Path],
@@ -14965,11 +15043,14 @@ def create_silent_intro_fallback(
         shot_index: int,
         output_path: Path,
         matching_image: Path | None = None,
+        shot_record: dict[str, Any] | None = None,
+        scene_plan: Any = None,
+        characters: Any = None,
 ) -> bool:
-    """Create a silent 8-second clip only from an image generated for this exact shot.
+    """Render the exact matched intro still with MiDaS 2.5D, retaining an FFmpeg reserve.
 
-    Never reuse a previous intro clip, an unrelated character reference, a main-story
-    still, or a neutral dark frame: those would make the visual contradict narration.
+    The depth map is stored in this project's work directory and reused through the
+    standard MiDaS cache. No other shot/image is substituted if the source is missing.
     """
     if matching_image is None or not is_valid_image(Path(matching_image)):
         log.error(
@@ -14979,39 +15060,94 @@ def create_silent_intro_fallback(
         )
         return False
 
+    image_path = Path(matching_image)
     ensure_directory(output_path.parent)
     temp_output = output_path.with_name(output_path.stem + ".matched_still_fallback.tmp.mp4")
     temp_output.unlink(missing_ok=True)
+    record = shot_record if isinstance(shot_record, dict) else {"prompt": ""}
+    character_context = characters if isinstance(characters, (dict, list)) else {}
+
+    # Primary renderer: same semantic profile selection and depth-map cache as
+    # ordinary scenes, with a unique cache file for each intro shot.
     try:
-        # A gentle 5% Ken Burns push keeps the matched still from looking like a frozen
-        # poster, while preserving the exact subject/action chosen for this narration slot.
+        motion_choice = choose_parallax_motion_profile(
+            record,
+            scene_plan=scene_plan if scene_plan is not None else record.get("plan", ""),
+            characters=character_context,
+            image_path=image_path,
+            scene_index=max(0, int(shot_index) - 1),
+        )
+        depth_path = state.work_dir / "depth_maps" / f"intro_{int(shot_index):02d}_depth.png"
+        ensure_directory(depth_path.parent)
+        rendered = render_parallax_slide(
+            image_path,
+            depth_path,
+            temp_output,
+            FLOW_CLIP_SECONDS,
+            fps=FPS,
+            fade_out_dur=0.0,
+            zoom_dir=str(motion_choice["zoom_dir"]),
+            pan_dir=str(motion_choice["pan_dir"]),
+            depth_strength=float(motion_choice["depth_strength"]),
+            zoom_amount=float(motion_choice["zoom_amount"]),
+            pan_multiplier=float(motion_choice["pan_multiplier"]),
+            motion_profile=str(motion_choice["profile"]),
+            turn_strength=float(motion_choice["turn_strength"]),
+            turn_direction=float(motion_choice["turn_direction"]),
+        )
+        if not rendered or not is_valid_video(temp_output):
+            raise RuntimeError("MiDaS 2.5D renderer returned an invalid clip")
+        actual_duration = get_duration(temp_output)
+        if actual_duration is None or abs(actual_duration - FLOW_CLIP_SECONDS) > 0.10:
+            raise RuntimeError(f"MiDaS 2.5D duration mismatch: {actual_duration}")
+        temp_output.replace(output_path)
+        log.warning(
+            "[Intro Fallback] Flow video shot %s недоступен; fallback отрендерен MiDaS 2.5D "
+            "(profile=%s, zoom=%s, depth=%.2f) из matching still %s.",
+            shot_index, motion_choice["profile"], motion_choice["zoom_dir"],
+            float(motion_choice["depth_strength"]), image_path.name,
+        )
+        return True
+    except Exception as parallax_exc:
+        temp_output.unlink(missing_ok=True)
+        log.warning(
+            "[Intro Fallback] MiDaS 2.5D недоступен для shot %s (%s: %s); "
+            "перехожу ко второму резерву FFmpeg zoom.",
+            shot_index, type(parallax_exc).__name__, str(parallax_exc)[:240],
+        )
+
+    # Second reserve only: retain the previous gentle FFmpeg zoom if MiDaS fails.
+    try:
         cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(matching_image),
+            FFMPEG_BIN, "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(image_path),
             "-t", f"{FLOW_CLIP_SECONDS:.3f}",
             "-vf",
-            "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
-            "zoompan=z='min(zoom+0.000208333,1.05)':x='iw/2-(iw/zoom/2)':"
-            "y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=30,noise=alls=2:allf=t+u,setsar=1",
+            f"scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
+            f"zoompan=z='min(zoom+0.000208333,1.05)':x='iw/2-(iw/zoom/2)':"
+            f"y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps={FPS},noise=alls=2:allf=t+u,setsar=1,format=yuv420p",
             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(temp_output),
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            *FFMPEG_CLEAN_META_VIDEO, str(temp_output),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
-        if is_valid_video(temp_output):
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        actual_duration = get_duration(temp_output)
+        if is_valid_video(temp_output) and actual_duration is not None and abs(
+                actual_duration - FLOW_CLIP_SECONDS) <= 0.10:
             temp_output.replace(output_path)
             log.warning(
-                "[Intro Fallback] Flow video shot %s недоступен; использую 8s-клип "
-                "с лёгким zoom из отдельного изображения той же сцены: %s.",
-                shot_index, Path(matching_image).name,
+                "[Intro Fallback] Shot %s отрендерен резервным FFmpeg zoom (MiDaS 2.5D недоступен): %s.",
+                shot_index, image_path.name,
             )
             return True
+        raise RuntimeError(f"FFmpeg zoom fallback invalid/duration mismatch: {actual_duration}")
     except Exception as exc:
-        log.warning(
-            "[Intro Fallback] Не удалось анимировать согласованное изображение для shot %s (%s).",
-            shot_index, type(exc).__name__,
+        log.error(
+            "[Intro Fallback] Не удалось отрендерить shot %s ни через MiDaS 2.5D, ни через FFmpeg zoom: %s",
+            shot_index, str(exc)[:400],
         )
+        return False
     finally:
         temp_output.unlink(missing_ok=True)
-    return False
 
 
 def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP_SECONDS) -> bool:
@@ -15399,6 +15535,9 @@ async def build_intro(
                     )
                 fallback_ok = create_silent_intro_fallback(
                     state, idx, raw_path, matching_image=fallback_image_path,
+                    shot_record=shot,
+                    scene_plan=shot.get("plan", "") if isinstance(shot, dict) else "",
+                    characters=intro_analysis.get("characters", {}) if isinstance(intro_analysis, dict) else {},
                 )
                 if not fallback_ok or not is_valid_video(raw_path):
                     raise FlowTechnicalError(
@@ -16255,7 +16394,7 @@ def finalize_project_folder(folder: Path, final_path: Path) -> bool:
     try:
         freeze_check = subprocess.run(
             [FFMPEG_BIN, "-hide_banner", "-nostats", "-i", str(final_path),
-             "-vf", "freezedetect=n=0.003:d=4.0", "-an", "-f", "null", "-"],
+             "-vf", "crop=iw:ih*0.76:0:0,freezedetect=n=0.003:d=4.0", "-an", "-f", "null", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="replace",
             timeout=max(300, int((get_duration(final_path) or 60.0) * 3)),
@@ -17165,47 +17304,6 @@ async def process_project(
             state.data["scene_plan"] = [str(x.get("plan", "")) for x in state.data["main_clips"]]
             state.data["video_inserts_assigned"] = True
             state.save()
-
-        # Resume repair: every scene must own a distinct output file. Older
-        # checkpoints can contain duplicate output_path values after timeline edits.
-        used_scene_output_paths: dict[str, int] = {}
-        scene_paths_repaired = False
-        for scene_idx, scene_record in enumerate(state.data["main_clips"]):
-            raw_output = str(scene_record.get("output_path", "") or "").strip()
-            current_output = Path(raw_output) if raw_output else (
-                state.media_dir / f"scene_{scene_idx + 1:04d}.mp4"
-            )
-            normalized_output = _normalized_project_path(current_output)
-            if normalized_output in used_scene_output_paths:
-                canonical = state.media_dir / f"scene_{scene_idx + 1:04d}.mp4"
-                candidate = canonical
-                suffix = 1
-                while (
-                        _normalized_project_path(candidate) in used_scene_output_paths
-                        or (candidate.exists() and _normalized_project_path(candidate) != normalized_output)
-                ):
-                    candidate = canonical.with_name(f"{canonical.stem}_resume_{suffix:02d}{canonical.suffix}")
-                    suffix += 1
-                log.warning(
-                    "[Resume Repair] Scene %s shared output_path with scene %s; assigning unique render path %s.",
-                    scene_idx + 1, used_scene_output_paths[normalized_output] + 1, candidate,
-                )
-                scene_record["output_path"] = str(candidate)
-                scene_record["done"] = False
-                scene_record["render_effect_version"] = ""
-                scene_record["needs_regeneration"] = (
-                    bool(scene_record.get("needs_regeneration"))
-                    or not is_valid_image(Path(str(scene_record.get("image_path", ""))))
-                )
-                normalized_output = _normalized_project_path(candidate)
-                scene_paths_repaired = True
-            elif not raw_output:
-                scene_record["output_path"] = str(current_output)
-                scene_paths_repaired = True
-            used_scene_output_paths[normalized_output] = scene_idx
-        if scene_paths_repaired:
-            state.save()
-
         # 6. Flow Images -> Video Clips. Use adaptive 2.5D on every still image:
         # soft depth when visual cues suggest people/animals, full depth on landscapes.
         # Intro/Flow/Veo video files are never passed through this renderer.
@@ -17289,15 +17387,120 @@ async def process_project(
             planned_zoom_dirs.append(zoom_dir_candidate)
             zoom_history.append(zoom_dir_candidate)
 
+        # Build a path ownership map before rendering. Older state files can point
+        # two different scene records at the same MP4; keep the first owner and
+        # give every later scene its own index-based destination before any overwrite.
+        scene_output_path_owners: dict[str, list[int]] = {}
+        for owner_idx, owner_record in enumerate(state.data["main_clips"]):
+            owner_value = str(owner_record.get("output_path") or (
+                state.media_dir / f"scene_{owner_idx + 1:04d}.mp4"
+            ))
+            owner_key = os.path.normcase(os.path.abspath(os.fspath(Path(owner_value))))
+            scene_output_path_owners.setdefault(owner_key, []).append(owner_idx)
+        reserved_scene_output_paths = set(scene_output_path_owners)
+
         for idx, record in enumerate(state.data["main_clips"]):
-            output_path = Path(record["output_path"])
+            output_path = Path(str(record.get("output_path") or (
+                state.media_dir / f"scene_{idx + 1:04d}.mp4"
+            )))
+            output_key = os.path.normcase(os.path.abspath(os.fspath(output_path)))
+            path_owners = scene_output_path_owners.get(output_key, [])
+            if len(path_owners) > 1 and idx != path_owners[0]:
+                original_key = output_key
+                preferred = state.media_dir / f"scene_{idx + 1:04d}.mp4"
+                candidates = [preferred] + [
+                    preferred.with_name(f"{preferred.stem}_resume_{suffix}.mp4")
+                    for suffix in range(1, len(state.data["main_clips"]) + 3)
+                ]
+                unique_path = None
+                for candidate in candidates:
+                    candidate_key = os.path.normcase(os.path.abspath(os.fspath(candidate)))
+                    candidate_owners = scene_output_path_owners.get(candidate_key, [])
+                    same_scene_only = candidate_owners and all(owner == idx for owner in candidate_owners)
+                    if candidate_key not in reserved_scene_output_paths or same_scene_only:
+                        if not candidate.exists() or same_scene_only:
+                            unique_path = candidate
+                            break
+                if unique_path is None:
+                    raise RuntimeError(
+                        f"[Resume] Не удалось назначить уникальный output_path для сцены {idx + 1}"
+                    )
+                output_path = unique_path
+                output_key = os.path.normcase(os.path.abspath(os.fspath(output_path)))
+                record["output_path"] = str(output_path)
+                record["done"] = False
+                # The original MP4 may belong to the earlier scene; never delete it.
+                scene_output_path_owners[original_key] = [
+                    owner for owner in path_owners if owner != idx
+                ]
+                scene_output_path_owners.setdefault(output_key, []).append(idx)
+                reserved_scene_output_paths.add(output_key)
+                scene_render_changed = True
+                log.warning(
+                    "[Resume] Сцена %s делила output_path с другой сценой. "
+                    "Назначен отдельный файл %s; слайд будет пересобран из собственного JPG.",
+                    idx + 1, output_path.name,
+                )
+
+            try:
+                expected_scene_duration = float(record.get("duration", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                expected_scene_duration = 0.0
+            actual_scene_duration = get_duration(output_path) if output_path.is_file() else None
+            scene_duration_matches = (
+                actual_scene_duration is not None
+                and expected_scene_duration > 0.0
+                and abs(float(actual_scene_duration) - expected_scene_duration) <= 0.35
+            )
+            if output_path.is_file() and not scene_duration_matches:
+                record["done"] = False
+                record["resume_duration_mismatch"] = {
+                    "expected": round(expected_scene_duration, 3),
+                    "actual": round(float(actual_scene_duration), 3) if actual_scene_duration is not None else None,
+                }
+                scene_render_changed = True
+                log.warning(
+                    "[Resume] Сцена %s не переиспользуется: duration expected=%.3fs actual=%s "
+                    "(допуск 0.350s). Пересобираю рендер из кэшированного JPG, если он валиден.",
+                    idx + 1, expected_scene_duration,
+                    f"{actual_scene_duration:.3f}s" if actual_scene_duration is not None else "N/A",
+                )
+                remaining_owners = scene_output_path_owners.get(output_key, [])
+                if len(remaining_owners) <= 1:
+                    output_path.unlink(missing_ok=True)
+            elif scene_duration_matches:
+                record.pop("resume_duration_mismatch", None)
+
             if record.get("media_type") == "video":
-                if is_valid_video(output_path):
+                if is_valid_video(output_path) and scene_duration_matches:
                     record["done"] = True
                     record["video_insert_mastered"] = True
                     state.save()
                     continue
-                raw_video = state.media_dir / f"scene_{idx + 1:04d}_raw.mp4"
+                raw_video = Path(str(record.get("video_insert_raw_path") or (
+                    state.media_dir / f"scene_{idx + 1:04d}_raw.mp4"
+                )))
+                target_duration = float(record.get("duration", float(record["end"]) - float(record["start"])))
+                if is_valid_video(raw_video):
+                    try:
+                        if master_main_video_insert(raw_video, output_path, target_duration):
+                            record["done"] = True
+                            record["video_insert_raw_path"] = str(raw_video)
+                            record["video_insert_mastered"] = True
+                            record.pop("resume_duration_mismatch", None)
+                            scene_render_changed = True
+                            state.save()
+                            log.info(
+                                "[Resume] Veo insert сцены %s восстановлен из локального raw-файла без повторного запроса Flow.",
+                                idx + 1,
+                            )
+                            continue
+                    except Exception as raw_master_exc:
+                        log.warning(
+                            "[Resume] Не удалось перемастерить локальный Veo raw-файл сцены %s: %s; "
+                            "перехожу к штатному Flow failover.",
+                            idx + 1, raw_master_exc,
+                        )
                 scene_plan_video = str(record.get("plan") or (
                     state.data.get("scene_plan", [""])[idx] if idx < len(state.data.get("scene_plan", [])) else ""))
                 style_lead = visual_style_description("video")
@@ -17330,7 +17533,6 @@ async def process_project(
                         manager, playwright, "video", video_prompt, raw_video,
                         reference_images=video_references,
                     )
-                    target_duration = float(record["end"]) - float(record["start"])
                     if not master_main_video_insert(raw_video, output_path, target_duration):
                         raise FlowTechnicalError("Veo insert mastering failed")
                     record["done"] = True
@@ -17347,30 +17549,6 @@ async def process_project(
                     output_path.unlink(missing_ok=True)
                     state.save()
             image_path = Path(record["image_path"])
-            if is_valid_video(output_path):
-                expected_scene_duration = float(record.get("duration", 0.0) or 0.0)
-                actual_scene_duration = get_duration(output_path)
-                if (
-                        expected_scene_duration > 0.0
-                        and actual_scene_duration is not None
-                        and abs(float(actual_scene_duration) - expected_scene_duration) > 0.35
-                ):
-                    log.warning(
-                        "[Resume Repair] Scene %s MP4 duration mismatch: expected=%.3fs actual=%.3fs "
-                        "(tolerance=0.350s); rebuilding 2.5D from cached JPG without Flow regeneration.",
-                        idx + 1, expected_scene_duration, float(actual_scene_duration),
-                    )
-                    output_path.unlink(missing_ok=True)
-                    record["done"] = False
-                    record["render_effect_version"] = ""
-                    record["needs_regeneration"] = (
-                        bool(record.get("needs_regeneration")) or not is_valid_image(image_path)
-                    )
-                    record["resume_duration_mismatch"] = {
-                        "expected": round(expected_scene_duration, 3),
-                        "actual": round(float(actual_scene_duration), 3),
-                    }
-                    state.save()
             scene_plan_for_effect = (
                 state.data.get("scene_plan", [])[idx]
                 if idx < len(state.data.get("scene_plan", [])) else ""
@@ -17446,7 +17624,7 @@ async def process_project(
                     idx + 1, len(state.data["main_clips"]), "; ".join(existing_quality_issues),
                 )
                 state.save()
-            elif is_valid_video(output_path) and (
+            elif is_valid_video(output_path) and scene_duration_matches and (
                     record.get("render_effect_version") == scene_target_render_version
                     # If the depth backend cannot load, don't needlessly re-render
                     # all legacy Ken Burns clips; retry parallax on a later run when
