@@ -1006,7 +1006,29 @@ def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -
 # otherwise valid generated scene assets.
 
 
-def image_quality_issues(path: Path) -> list[str]:
+def _looks_photorealistic_in_2d_style(image: Image.Image) -> bool:
+    """Conservative local detector for obvious photographic frames in 2D styles."""
+    try:
+        import cv2
+        rgb = np.asarray(image.convert("RGB"))
+        h, w = rgb.shape[:2]
+        scale = min(1.0, 640.0 / max(h, w))
+        if scale < 1.0:
+            rgb = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        edges = cv2.Canny(gray, 70, 150)
+        ink_share = float(np.logical_and(gray < 65, edges > 0).mean())
+        quantized = (rgb // 32).reshape(-1, 3)
+        palette_size = int(np.unique(quantized, axis=0).shape[0])
+        microtexture = float(np.mean(np.abs(cv2.Laplacian(gray, cv2.CV_32F))))
+        # All three signals must agree; textured comics and paper grain should pass.
+        return ink_share < 0.0045 and palette_size > 420 and microtexture > 18.0
+    except Exception:
+        return False
+
+
+def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list[str]:
     """Detect obvious black side bars and genuinely monochrome images.
 
     This intentionally uses conservative thresholds: a dark scene by itself
@@ -1066,6 +1088,9 @@ def image_quality_issues(path: Path) -> list[str]:
             colorful_share = float((sats >= 30).mean()) if sats.size else 0.0
             if mean_sat < 18 and colorful_share < 0.08:
                 issues.append("изображение выглядит чёрно-белым/монохромным")
+            style_key = str(visual_style_id or "").strip().casefold()
+            if style_key in {"cartoon_2d", "comic_explainer"} and _looks_photorealistic_in_2d_style(image):
+                issues.append("похоже на фотореализм вместо 2D-иллюстрации")
 
             return issues
     except Exception as exc:
@@ -3474,6 +3499,25 @@ def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> 
 
     for t in threads:
         t.join()
+
+    # Normalize each accepted chunk independently before concat to reduce RMS jumps.
+    for chunk_index, chunk_text in enumerate(chunks):
+        chunk_path = tts_chunk_path(chunk_dir, chunk_index, chunk_text)
+        if not chunk_path.is_file() or not is_valid_audio(chunk_path):
+            continue
+        normalized_path = chunk_path.with_name(chunk_path.stem + ".rmsnorm.tmp.wav")
+        try:
+            subprocess.run(
+                [FFMPEG_BIN, "-y", "-i", str(chunk_path), "-af", "loudnorm=I=-18:TP=-2:LRA=7",
+                 "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(normalized_path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180,
+            )
+            if is_valid_audio(normalized_path):
+                os.replace(normalized_path, chunk_path)
+        except Exception as norm_exc:
+            normalized_path.unlink(missing_ok=True)
+            log.warning("[TTS Audio] Не удалось нормализовать чанк %s: %s; сохраняю исходный WAV.",
+                        chunk_index + 1, norm_exc)
 
     valid_chunks = [
         tts_chunk_path(chunk_dir, i, chunks[i])
@@ -18004,7 +18048,7 @@ async def process_project(
             living_reason = "pending visual-prompt/image classification"
             parallax_strength = 1.0
             quality_retry_count = int(record.get("quality_retry_count", 0) or 0)
-            existing_quality_issues = image_quality_issues(image_path) if is_valid_image(image_path) else []
+            existing_quality_issues = image_quality_issues(image_path, project_style) if is_valid_image(image_path) else []
 
             # Do not reuse a rendered MP4 when its source image is missing: there is
             # no way to verify that cached visual, so regenerate from a reviewable still.
@@ -18225,7 +18269,7 @@ async def process_project(
                         reference_images=scene_reference_images,
                     )
 
-                    generated_issues = image_quality_issues(image_path)
+                    generated_issues = image_quality_issues(image_path, project_style)
                     if generated_issues and quality_retry_count < IMAGE_QUALITY_RETRIES:
                         quality_retry_count += 1
                         record["quality_retry_count"] = quality_retry_count
@@ -18251,7 +18295,7 @@ async def process_project(
                             preferred_account=record.get("account") or None,
                             reference_images=scene_reference_images,
                         )
-                        generated_issues = image_quality_issues(image_path)
+                        generated_issues = image_quality_issues(image_path, project_style)
                 except FlowGenerationRejectedError as exc:
                     generation_failed = True
                     generation_failure_reason = f"Flow rejection: {exc}"
@@ -18300,7 +18344,7 @@ async def process_project(
                             raise FlowContentSafetyReviewError(
                                 f"Scene {idx + 1}: safe replacement image was not generated; stopping before publication"
                             )
-                        generated_issues = image_quality_issues(image_path)
+                        generated_issues = image_quality_issues(image_path, project_style)
                         second_review = review_image_with_cache(record, image_path,
                                                                 context="Safe replacement scene; non-graphic documentary framing")
                         second_decision = str(second_review.get("decision", "REVIEW")).upper().strip()
