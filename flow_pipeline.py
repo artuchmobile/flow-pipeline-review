@@ -4626,7 +4626,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         for entry in pool:
             name = str(entry.get("name", "unnamed"))
             if entry.get("channel_reference_locked"):
-                omitted.append(name + " (hero excluded from SUPPORTING)")
+                omitted.append(name + (" (hero selected separately)" if cast_mode == "BOTH" else " (hero excluded in SUPPORTING mode)"))
                 continue
             priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
             if priority not in supporting_priorities:
@@ -4680,7 +4680,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
             identity = str(Path(raw_path).resolve()).casefold()
         except Exception:
             identity = str(Path(raw_path)).casefold()
-        if identity not in selected_ids and name not in omitted:
+        if identity not in selected_ids and not any(item.startswith(name + " (") for item in omitted):
             omitted.append(name + " (not selected for CAST mode / not visible)")
     log.info("[Flow Reference] CAST=%s | selected=%s | omitted=%s",
              cast_mode or "LEGACY",
@@ -16125,8 +16125,9 @@ def _preview_visual_quality_score(path: Path) -> float:
     try:
         with Image.open(path) as image:
             metadata = " ".join(str(value) for value in image.info.values()).casefold()
+            resampling = getattr(Image, "Resampling", Image)
             gray = np.asarray(
-                image.convert("RGB").resize((256, 144), Image.Resampling.LANCZOS).convert("L"),
+                image.convert("RGB").resize((256, 144), resampling.LANCZOS).convert("L"),
                 dtype=np.float32,
             )
         if gray.size == 0:
@@ -16149,7 +16150,7 @@ def find_project_preview(folder: Path) -> Path | None:
     excluded_parts = {STATE_DIR_NAME.casefold(), WORK_DIR_NAME.casefold(), CHARACTER_REFERENCE_DIR_NAME.casefold()}
 
     candidates: list[tuple[float, int, int, Path]] = []
-    generic_images: list[tuple[int, int, float, Path]] = []
+    generic_images: list[tuple[float, int, float, Path]] = []
     try:
         paths = folder.rglob("*")
         for candidate in paths:
@@ -16171,7 +16172,7 @@ def find_project_preview(folder: Path) -> Path | None:
                     continue
                 matched = [word for word in keywords if word in stem or any(word in part for part in parts[:-1])]
                 if matched:
-                    score = 100 + len(matched) * 15 + 0.5 * _preview_visual_quality_score(candidate)
+                    score = 220 + len(matched) * 15 + 0.5 * _preview_visual_quality_score(candidate)
                     if len(rel.parts) == 1:
                         score += 40
                     if parts and parts[0] == MEDIA_DIR_NAME.casefold():
