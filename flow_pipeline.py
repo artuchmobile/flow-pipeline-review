@@ -356,8 +356,8 @@ ENABLE_SUBTITLE_KARAOKE = False
 # Legitimate creative variation for viewing quality and narrative pacing. These settings
 # are not anti-detection measures and do not make repetitive material eligible for YPP.
 # Restored visual-variation / Ken Burns parameters from the original montage.
-SLIDE_MIN_DUR = 14.0
-SLIDE_MAX_DUR = 16.0
+SLIDE_MIN_DUR = 6.0
+SLIDE_MAX_DUR = 13.5
 AUDIO_PITCH_JITTER = (0.988, 1.012)
 AUDIO_TEMPO_JITTER = (0.995, 1.005)
 CROP_PERCENT_RANGE = (0.015, 0.045)
@@ -1012,7 +1012,7 @@ def _looks_photorealistic_in_2d_style(image: Image.Image) -> bool:
         import cv2
         rgb = np.asarray(image.convert("RGB"))
         h, w = rgb.shape[:2]
-        scale = min(1.0, 640.0 / max(h, w))
+        scale = min(1.0, 320.0 / max(h, w))
         if scale < 1.0:
             rgb = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))),
                              interpolation=cv2.INTER_AREA)
@@ -3107,6 +3107,7 @@ SOURCE TEXT:
 
 
 def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks: int) -> bool:
+    global _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED
     voice_name = get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_AUDIO_MODEL}:generateContent"
     headers = {"Content-Type": "application/json"}
@@ -3990,6 +3991,43 @@ def _repair_character_bible_json(raw: str) -> dict[str, Any]:
     source = str(raw or "").strip().lstrip("\ufeff")
     source = re.sub(r"^\s*\x60{3}(?:json)?\s*", "", source, flags=re.IGNORECASE)
     source = re.sub(r"\s*\x60{3}\s*$", "", source)
+    # Escape raw control characters inside quoted strings and likely interior quotes.
+    repaired_chars = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(source):
+        if in_string:
+            if escaped:
+                repaired_chars.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                repaired_chars.append(char)
+                escaped = True
+                continue
+            if char == '"':
+                lookahead = source[index + 1:].lstrip()
+                if lookahead and lookahead[0] not in ",:}]":
+                    repaired_chars.append('\\\"')
+                else:
+                    repaired_chars.append(char)
+                    in_string = False
+                continue
+            if char == "\n":
+                repaired_chars.append("\\n")
+                continue
+            if char == "\r":
+                repaired_chars.append("\\r")
+                continue
+            if char == "\t":
+                repaired_chars.append("\\t")
+                continue
+            repaired_chars.append(char)
+        else:
+            repaired_chars.append(char)
+            if char == '"':
+                in_string = True
+    source = "".join(repaired_chars)
     start = source.find("{")
     if start >= 0:
         candidate = source[start:]
@@ -6273,6 +6311,7 @@ RULES:
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show NO visible people at all (not even the protagonist in the background); illustrate with objects, environment, POV hands or a story-specific visual metaphor. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
+- MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
 - First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
 - If a character is allowed by the CAST marker, name that character explicitly and obey their canonical identity; do not add other characters casually.
 - Never depict deliberate harm to animals, visible animal suffering, severe emaciation, blood, open wounds, graphic injury, or a dead animal. If the narration mentions harm or illness, depict a calm recovery/care context, an uninjured animal in a safe setting, relevant objects, or neutral environment instead.
