@@ -380,7 +380,7 @@ SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
 TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-fadeblack-v1"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
-SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v1"
+SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v79-short-scenes"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
 # 2.5D depth parallax is applied to still-image scenes rendered into video clips,
@@ -4031,6 +4031,8 @@ def _repair_character_bible_json(raw: str) -> dict[str, Any]:
     start = source.find("{")
     if start >= 0:
         candidate = source[start:]
+        # Quote bare object keys (a frequent model defect behind "Expecting property name").
+        candidate = re.sub(r'([,{]\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*:)', r'\1"\2"\3', candidate)
         candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
         try:
             value = json.loads(candidate)
