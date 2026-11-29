@@ -1062,8 +1062,8 @@ def image_quality_issues(path: Path) -> list[str]:
             y0, y1 = 4, 68
             hsv = sample.crop((x0, y0, x1, y1)).convert("HSV")
             sats = np.asarray(hsv, dtype=np.uint8)[..., 1].reshape(-1)
-            mean_sat = sum(sats) / max(1, len(sats))
-            colorful_share = sum(1 for sat in sats if sat >= 30) / max(1, len(sats))
+            mean_sat = float(sats.mean()) if sats.size else 0.0
+            colorful_share = float((sats >= 30).mean()) if sats.size else 0.0
             if mean_sat < 18 and colorful_share < 0.08:
                 issues.append("изображение выглядит чёрно-белым/монохромным")
 
@@ -1575,7 +1575,7 @@ def load_groq_keys() -> list[str]:
     return []
 
 
-USE_GEMINI_PROXY = True  # Gemini may use a proxy or direct route when disabled.
+USE_GEMINI_PROXY = False  # Gemini may use a proxy or direct route when disabled.
 USE_GROQ_PROXY = True  # Groq remains proxy-only, independently of the Gemini toggle.
 GEMINI_API_KEYS = load_gemini_keys()
 GEMINI_DEAD_KEYS_FILE = APP_DIR / "gemini_dead_keys.json"
@@ -1607,7 +1607,7 @@ def get_channel_tts_voice(channel_name: str) -> str:
 # Keep narration requests compact. Long TTS requests have occasionally returned
 # a valid WAV container with a long silent tail, so split at sentence boundaries
 # and keep each chunk at or below 900 characters.
-MAX_AUDIO_CHUNK_SIZE = 900
+MAX_AUDIO_CHUNK_SIZE = 800
 TTS_MIN_ACTIVE_RATIO = 0.30
 TTS_MAX_CONTIGUOUS_SILENCE_S = 8.0
 
@@ -3529,30 +3529,69 @@ def proofread_whisper_segments(
         segments: list[dict[str, Any]],
         source_text: str,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Conservatively align Whisper text to source narration without changing timing."""
-    corrected = [dict(item) for item in segments]
+    """Conservatively align Whisper text and words to source narration without changing timing."""
+    corrected = []
+    for item in segments:
+        copied = dict(item)
+        if isinstance(item.get("words"), list):
+            copied["words"] = [dict(w) for w in item["words"]]
+        corrected.append(copied)
+
     source_tokens = _normalized_narration_tokens(source_text)
     token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
     whisper_tokens = []
+    seg_joined_texts: dict[int, str] = {}
+
     for segment_index, segment in enumerate(corrected):
-        text_value = str(segment.get("text", "") or "")
-        for match in token_pattern.finditer(text_value):
-            raw = match.group(0)
-            normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw).casefold())
-            if normalized:
-                whisper_tokens.append({
-                    "norm": normalized, "raw": raw, "segment": segment_index,
-                    "start": match.start(), "end": match.end(),
-                })
+        words_list = segment.get("words") if isinstance(segment.get("words"), list) else []
+        if words_list:
+            offset = 0
+            parts = []
+            for word_index, word_item in enumerate(words_list):
+                w_text = str(word_item.get("word", "") or "")
+                parts.append(w_text)
+                for match in token_pattern.finditer(w_text):
+                    raw_tok = match.group(0)
+                    normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw_tok).casefold())
+                    if normalized:
+                        whisper_tokens.append({
+                            "norm": normalized, "raw": raw_tok, "segment": segment_index,
+                            "start": offset + match.start(), "end": offset + match.end(),
+                            "word_index": word_index, "w_start": match.start(), "w_end": match.end(),
+                        })
+                offset += len(w_text)
+            seg_joined_texts[segment_index] = "".join(parts)
+        else:
+            text_value = str(segment.get("text", "") or "")
+            seg_joined_texts[segment_index] = text_value
+            for match in token_pattern.finditer(text_value):
+                raw_tok = match.group(0)
+                normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw_tok).casefold())
+                if normalized:
+                    whisper_tokens.append({
+                        "norm": normalized, "raw": raw_tok, "segment": segment_index,
+                        "start": match.start(), "end": match.end(),
+                        "word_index": None, "w_start": match.start(), "w_end": match.end(),
+                    })
 
     matcher = difflib.SequenceMatcher(
         None, [item[0] for item in source_tokens],
         [item["norm"] for item in whisper_tokens], autojunk=False,
     )
-    replacements: dict[int, list[tuple[int, int, str]]] = {}
+    text_edits: dict[int, list[tuple[int, int, str]]] = {}
+    word_edits: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
+    changed_segments: set[int] = set()
     token_edits = 0
+
+    def _fit_case(src_word: str, old_word: str, is_seg_start: bool) -> str:
+        if old_word.isupper() and len(old_word) > 1:
+            return src_word.upper()
+        if is_seg_start and old_word[:1].isupper():
+            return src_word[:1].upper() + src_word[1:]
+        return src_word
+
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "replace" or not (1 <= i2-i1 <= 2 and 1 <= j2-j1 <= 2):
+        if tag != "replace" or not (1 <= i2 - i1 <= 2 and 1 <= j2 - j1 <= 2):
             continue
         targets = whisper_tokens[j1:j2]
         if not targets or len({item["segment"] for item in targets}) != 1:
@@ -3560,31 +3599,74 @@ def proofread_whisper_segments(
         old_joined = "".join(item["norm"] for item in targets)
         new_joined = "".join(item[0] for item in source_tokens[i1:i2])
         similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
-        if similarity < 0.82 or old_joined == new_joined:
+        if similarity < 0.82 or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
             continue
         segment_index = targets[0]["segment"]
-        current = str(corrected[segment_index].get("text", "") or "")
+        current = seg_joined_texts[segment_index]
         span = current[targets[0]["start"]:targets[-1]["end"]]
         if not re.fullmatch(r"[\w’'\s]+", span, flags=re.UNICODE):
             continue
-        replacement = " ".join(item[1] for item in source_tokens[i1:i2])
-        old_case = targets[0]["raw"]
-        if old_case.isupper():
-            replacement = replacement.upper()
-        elif old_case[:1].isupper():
-            replacement = replacement[:1].upper() + replacement[1:]
-        replacements.setdefault(segment_index, []).append(
-            (targets[0]["start"], targets[-1]["end"], replacement)
-        )
+
+        src_slice = source_tokens[i1:i2]
+        is_seg_start = targets[0]["start"] == 0 or not current[:targets[0]["start"]].strip()
+        if targets[0]["word_index"] is not None:
+            if len(targets) == 1:
+                rep = " ".join(item[1] for item in src_slice)
+                rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep)
+                )
+            elif len(src_slice) == 2 and targets[0]["word_index"] != targets[1]["word_index"]:
+                rep0 = _fit_case(src_slice[0][1], targets[0]["raw"], is_seg_start)
+                rep1 = _fit_case(src_slice[1][1], targets[1]["raw"], False)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep0)
+                )
+                word_edits.setdefault((segment_index, targets[1]["word_index"]), []).append(
+                    (targets[1]["w_start"], targets[1]["w_end"], rep1)
+                )
+            elif len(src_slice) == 1 and targets[0]["word_index"] != targets[1]["word_index"]:
+                rep0 = _fit_case(src_slice[0][1], targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep0)
+                )
+                word_edits.setdefault((segment_index, targets[1]["word_index"]), []).append(
+                    (0, targets[1]["w_end"], "")
+                )
+            elif targets[0]["word_index"] == targets[1]["word_index"]:
+                rep = " ".join(item[1] for item in src_slice)
+                rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[1]["w_end"], rep)
+                )
+            else:
+                continue
+        else:
+            rep = " ".join(item[1] for item in src_slice)
+            rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+            text_edits.setdefault(segment_index, []).append(
+                (targets[0]["start"], targets[-1]["end"], rep)
+            )
+        changed_segments.add(segment_index)
         token_edits += 1
 
-    for segment_index, edits_for_segment in replacements.items():
-        current = str(corrected[segment_index].get("text", "") or "")
-        for start, end, replacement in sorted(edits_for_segment, reverse=True):
-            current = current[:start] + replacement + current[end:]
-        corrected[segment_index]["text"] = current
+    for (segment_index, word_index), edits_for_word in word_edits.items():
+        w_text = str(corrected[segment_index]["words"][word_index].get("word", "") or "")
+        for start, end, replacement in sorted(edits_for_word, reverse=True):
+            w_text = w_text[:start] + replacement + w_text[end:]
+        corrected[segment_index]["words"][word_index]["word"] = w_text
 
-    return corrected, {"segments_changed": len(replacements), "token_edits": token_edits}
+    for segment_index in changed_segments:
+        words_list = corrected[segment_index].get("words") if isinstance(corrected[segment_index].get("words"), list) else []
+        if words_list:
+            corrected[segment_index]["text"] = "".join(str(w.get("word", "") or "") for w in words_list)
+        elif segment_index in text_edits:
+            current = str(corrected[segment_index].get("text", "") or "")
+            for start, end, replacement in sorted(text_edits[segment_index], reverse=True):
+                current = current[:start] + replacement + current[end:]
+            corrected[segment_index]["text"] = current
+
+    return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
 
 
 def transcribe_audio(
@@ -3644,7 +3726,10 @@ def transcribe_audio(
             segment_data, proofreading = proofread_whisper_segments(segment_data, source_text)
             for index, segment in enumerate(result.segments):
                 if index < len(segment_data):
-                    segment.text = segment_data[index]["text"]
+                    seg_words = segment_data[index].get("words") or []
+                    if hasattr(segment, "words") and segment.words and len(segment.words) == len(seg_words):
+                        for w_obj, w_dict in zip(segment.words, seg_words):
+                            w_obj.word = w_dict["word"]
             log.info(
                 "[Whisper Proofread] source narration alignment: segments_changed=%s | token_edits=%s | timestamps_preserved=yes",
                 proofreading["segments_changed"], proofreading["token_edits"],
