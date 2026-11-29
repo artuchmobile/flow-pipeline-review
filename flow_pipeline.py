@@ -1901,6 +1901,7 @@ def _kill_gemini_key(key: str, reason: str, is_temporary: bool = False, cooldown
         log.warning(f"[Key Engine] ⏳ Ключ {key_tag} на паузе {cooldown_minutes} мин. ({reason})")
     else:
         _gemini_dead_keys.add(key)
+        _persist_gemini_dead_keys()
         alive = len(GEMINI_API_KEYS) - len(_gemini_dead_keys)
         log.warning(
             f"[Key Engine] 🚫 Ключ {key_tag} исключен навсегда ({reason}). Живых: {alive}/{len(GEMINI_API_KEYS)}")
@@ -2249,6 +2250,7 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                     last_errors.append(f"{model_name}: invalid API key")
                     break
 
+                _clear_gemini_proxy_model_timeouts(proxy)
                 reason = f"HTTP {r.status_code}: {response_text[:180]}"
                 _record_gemini_model_failure(model_name, reason)
                 last_errors.append(f"{model_name}: HTTP {r.status_code}")
@@ -2264,6 +2266,7 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 break
             except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError,
                     requests.exceptions.ConnectionError) as exc:
+                _clear_gemini_proxy_model_timeouts(proxy)
                 if proxy:
                     _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Gemini text call",
                                            duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
@@ -2483,8 +2486,6 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
                 break
 
             except requests.exceptions.ReadTimeout as exc:
-                if proxy:
-                    _put_proxy_on_cooldown(proxy, "Groq text read timeout", duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
                 last_errors.append(f"ReadTimeout via {proxy_label}")
                 log.warning("[Groq] ReadTimeout через %s; %s/%s попытка с другим маршрутом.", proxy_label,
                             proxy_attempt, proxy_attempt_budget)
@@ -3308,12 +3309,6 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
 
         except requests.exceptions.ReadTimeout as e:
             elapsed = time.time() - start_t
-            if proxy:
-                _put_proxy_on_cooldown(
-                    proxy,
-                    f"TTS ReadTimeout after {PROXY_READ_TIMEOUT_ATTEMPTS} attempts (upstream may be slow)",
-                    duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS,
-                )
             log.warning(
                 f"⚠️ [TTS] ReadTimeout за {elapsed:.2f}s | key={key_tag} | "
                 f"proxy={p_label} | {e}"
@@ -4608,7 +4603,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
                 selected_ids.add(str(path.resolve()).casefold())
                 break
 
-    if cast_mode == "PROTAGONIST" and not selected:
+    if cast_mode in {"PROTAGONIST", "BOTH"} and not selected:
         for entry in pool:
             if entry.get("channel_reference_locked"):
                 continue
@@ -4622,7 +4617,9 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
                 selected.append(path)
                 selected_ids.add(str(path.resolve()).casefold())
                 break
-        # Crucially, PROTAGONIST never falls through to supporting references.
+        # Crucially, PROTAGONIST never falls through to unrelated supporting references.
+        if cast_mode == "BOTH" and not selected:
+            omitted.append("no visible primary protagonist reference found")
 
     if cast_mode in {"SUPPORTING", "BOTH"}:
         for entry in pool:
@@ -6498,12 +6495,12 @@ def review_images_for_youtube(
         if not api_key:
             return {"decision": "REVIEW", "reason": "No Gemini API key is available for content review",
                     "reviewed_at": now_iso()}
-        proxy = _acquire_next_proxy()
-        if not proxy:
+        proxy = _acquire_next_proxy() if USE_GEMINI_PROXY else None
+        if USE_GEMINI_PROXY and not proxy:
             return {"decision": "REVIEW",
-                    "reason": "No proxy available for Gemini content review; direct requests are disabled",
+                    "reason": "No proxy available while Gemini proxy routing is enabled",
                     "reviewed_at": now_iso()}
-        proxies = {"http": proxy, "https": proxy}
+        proxies = {"http": proxy, "https": proxy} if proxy else None
         model_name = YOUTUBE_CONTENT_REVIEW_MODEL
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         payload = {
