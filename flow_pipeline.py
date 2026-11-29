@@ -33,7 +33,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V78"
+PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V79"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -2570,7 +2570,7 @@ def call_text_api(prompt: str, *, exclude_models: set[str] | None = None) -> str
 # 🎙️️ GEMINI TTS (DSP S-CURVE SMOOTHING + DC OFFSET REMOVAL)
 # ==============================================================================
 
-def split_text_into_chunks(text: str, max_chunk_size=MAX_AUDIO_CHUNK_SIZE) -> list[str]:
+def split_text_into_chunks(text: str, max_chunk_size=440) -> list[str]:
     if not text:
         return []
 
@@ -3087,10 +3087,7 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
         "contents": [{
             "parts": [{
                 "text": text,
-                "speech_metadata": {
-                    "style": "Calm, clear documentary narration. Keep a consistent medium speaking pace and even volume, with natural brief pauses at punctuation. Speak only the supplied transcript verbatim; do not add long pauses or extra sounds.",
-                },
-            }]
+                }]
         }],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
@@ -3428,7 +3425,7 @@ def master_voice_audio(input_wav: Path, output_wav: Path) -> bool:
              "highpass=f=65,lowpass=f=15000,"
              f"allpass=f={ap1:.1f}:width_type=q:w=1.0,allpass=f={ap2:.1f}:width_type=q:w=1.0,"
              f"equalizer=f=350:t=q:w=1.0:g={eq1:.3f},equalizer=f=3200:t=q:w=1.0:g={eq2:.3f},"
-             "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5")
+             "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,dynaudnorm=f=250:g=15:p=0.9:m=3.5:s=12,loudnorm=I=-16:TP=-1.5:LRA=4.5")
     fc = f"[0:a]{chain}[voice];anoisesrc=color=pink:sample_rate=44100:amplitude=0.0007[room];[voice][room]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[mix]"
     cmd = [FFMPEG_BIN, "-y", "-i", str(input_wav), "-filter_complex", fc, "-map", "[mix]", "-vn", "-ar", "44100", "-ac",
            "1", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
@@ -11976,8 +11973,8 @@ def _semantic_boundary_time(left: dict, right: dict) -> tuple[float, float]:
 
 
 def calculate_pause_aligned_intervals(
-        segments, audio_duration: float, start_time: float, min_dur: float = 8.0,
-        target_dur: float = 15.0, max_dur: float = 22.0,
+        segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
+        target_dur: float = 10.0, max_dur: float = 13.5,
 ) -> list[dict[str, Any]]:
     """Deterministic local fallback: cut only at sentence/pause boundaries."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -12104,8 +12101,8 @@ def fit_semantic_scene_count(
 
 
 def plan_semantic_scene_intervals(
-        segments, audio_duration: float, start_time: float, min_dur: float = 8.0,
-        target_dur: float = 15.0, max_dur: float = 22.0,
+        segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
+        target_dur: float = 10.0, max_dur: float = 13.5,
 ) -> list[dict[str, Any]]:
     """Ask the text model for semantic sentence groups; locally validate and align every cut."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -12132,7 +12129,7 @@ def plan_semantic_scene_intervals(
         target_count = max(1, round(block_duration / target_dur))
         numbered = "\n".join(f'{x["id"]}: {x["text"]}' for x in units)
         prompt = (
-                "Group these numbered Whisper transcript sentences into visual scenes for a documentary. "
+                "Group these numbered Whisper transcript sentences into visual scenes for a documentary. Prioritize the main physical action and visible result in this exact narration interval; do not depict a static pose just because an incidental object is mentioned. "
                 f"Each scene should last {min_dur:.0f}-{max_dur:.0f} seconds; target about {target_count} scenes "
                 "(acceptable count ±20%). Start a new scene when action, location, character, or time changes. "
                 "Set scene_break=true only for a genuine location, time, or story-act change; aim for roughly 25-35% of scenes, not every sentence boundary. "
@@ -14859,7 +14856,7 @@ def add_subtitles_to_video(
             "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
         )
         vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
-        if chapter_cards:
+        if False and chapter_cards:
             chapter_ass_path = output_dir / f".{video_name}.chapter_cards.ass"
             if _write_chapter_ass_file(chapter_ass_path, chapter_cards, visual_style_id):
                 staged_chapters = _stage_subtitle_file_for_ffmpeg(chapter_ass_path)
@@ -17383,7 +17380,7 @@ async def process_project(
             )
         elif USE_DYNAMIC_SLIDE_INTERVALS:
             semantic_scenes = plan_semantic_scene_intervals(
-                segments, audio_duration, intro_duration, min_dur=8.0, target_dur=15.0, max_dur=22.0
+                segments, audio_duration, intro_duration, min_dur=6.0, target_dur=10.0, max_dur=13.5
             )
             # Existing projects keep their previous scene count so semantic timing
             # never increases the number of Flow image requests.
@@ -17514,9 +17511,9 @@ async def process_project(
 
         state.data["main_clips"] = main_clips
 
-        chapter_plan = build_chapter_plan(main_clips, audio_duration, project_lang)
+        chapter_plan = []  # V79: chapter title cards disabled
         sfx_events = []
-        if ENABLE_MICRO_SFX and chapter_plan:
+        if False and ENABLE_MICRO_SFX and chapter_plan:
             for chapter in chapter_plan:
                 try:
                     card_start = float(chapter.get("start", 0.0) or 0.0)
