@@ -17076,7 +17076,7 @@ async def process_project(
             folder.name,
         )
 
-    global ACTIVE_VISUAL_STYLE_ID
+    global ACTIVE_VISUAL_STYLE_ID, _DEPTH_MODEL, _DEPTH_TRANSFORM, _DEPTH_DEVICE
     state = ProjectState(folder)
     manager.current_project_state = state
     state.data.setdefault("final", {}).setdefault("subtitles_burned", False)
@@ -17310,6 +17310,13 @@ async def process_project(
     narration_text = text_content
     if project_lang == "es":
         narration_text = translate_script_for_narration(text_content, project_lang, state.work_dir)
+
+    # Main-thread-owned lifecycle handles; the worker receives only frozen task data.
+    parallax_executor = None
+    parallax_cancel_event = threading.Event()
+    parallax_render_futures: dict[int, Any] = {}
+    parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
+    parallax_render_temp_paths: set[Path] = set()
 
     try:
         # 1. Audio
@@ -17911,6 +17918,10 @@ async def process_project(
                 len(known_character_reference_images),
             )
         parallax_available = initialize_parallax_backend()
+        if parallax_available:
+            parallax_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="MiDaS-Parallax"
+            )
         active_render_version = (
             PARALLAX_RENDER_VERSION if parallax_available
             else PARALLAX_FALLBACK_RENDER_VERSION
@@ -18547,80 +18558,59 @@ async def process_project(
             rendered_ok = False
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
             if use_parallax_for_scene:
+                if parallax_executor is None:
+                    raise RuntimeError("MiDaS worker is unavailable although parallax backend is active")
                 depth_path = state.work_dir / "depth_maps" / f"scene_{idx + 1:04d}_depth.png"
-                # Motion is centered push-in/pull-out only; 2.5D depth layers remain active.
-                transition = 0.0
-                try:
-                    rendered_ok = render_parallax_slide(
-                        image_path,
-                        depth_path,
-                        output_path,
-                        float(record["duration"]),
-                        fps=FPS,
-                        fade_out_dur=transition,
-                        zoom_dir=zoom_dir,
-                        pan_dir=pan_dir,
-                        depth_strength=parallax_strength,
-                        zoom_amount=zoom_amount,
-                        pan_multiplier=pan_multiplier,
-                        motion_profile=motion_profile,
-                        turn_strength=turn_strength,
-                        turn_direction=turn_direction,
-                    )
-                    if rendered_ok:
-                        render_mode = PARALLAX_RENDER_VERSION
-                except Exception as exc:
-                    log.warning(
-                        "⚠️ [Parallax] Scene %s не удалось собрать в 2.5D: %s. "
-                        "Использую Ken Burns для этой сцены.",
-                        idx + 1, exc,
-                    )
-                    rendered_ok = False
+                task = ParallaxRenderTask(
+                    scene_index=idx + 1,
+                    image_path=Path(image_path),
+                    clip_path=Path(output_path),
+                    depth_map_path=Path(depth_path),
+                    duration=float(record["duration"]),
+                    fps=int(FPS),
+                    zoom_dir=str(zoom_dir),
+                    pan_dir=str(pan_dir),
+                    depth_strength=float(parallax_strength),
+                    zoom_amount=float(zoom_amount),
+                    pan_multiplier=float(pan_multiplier),
+                    motion_profile=str(motion_profile),
+                    turn_strength=float(turn_strength),
+                    turn_direction=float(turn_direction),
+                )
+                future = parallax_executor.submit(
+                    _render_scene_parallax_task, task, parallax_cancel_event
+                )
+                parallax_render_tasks[idx] = task
+                parallax_render_futures[idx] = future
+                parallax_render_temp_paths.add(task.clip_path.with_suffix(".bg.tmp.mp4"))
+                record["done"] = False
+                record["parallax_render_pending"] = True
+                state.save()
+                queued_count = sum(1 for item in parallax_render_futures.values() if not item.done())
+                log.info(
+                    "[Parallax Queue] Сцена %s поставлена в фоновый рендер (в очереди: %s). Flow продолжает последовательную генерацию.",
+                    idx + 1, queued_count,
+                )
+                # The single worker owns MiDaS/NVENC; the event loop returns to Flow.
+                continue
 
+            # If MiDaS is unavailable, retain the established synchronous Ken Burns path.
+            work_vpy = state.work_dir / f"scene_{idx + 1:04d}.vpy"
+            zoom_dir = str(motion_choice["zoom_dir"])
+            pan_dir = "center"
+            speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
+            frames = max(1, int(round(float(record["duration"]) * FPS)))
+            generate_vpy_script(image_path, work_vpy, frames, zoom_dir, pan_dir, speed_factor)
+            rendered_ok = render_slide(
+                work_vpy, output_path, float(record["duration"]), fps=FPS, fade_out_dur=0.0,
+            )
             if not rendered_ok:
-                if parallax_available:
-                    log.info(
-                        "🎞️ [Ken Burns] Scene %s: 2.5D не сработал, использую резервный плавный зум. Причина классификации: %s",
-                        idx + 1, living_reason,
-                    )
-                work_vpy = state.work_dir / f"scene_{idx + 1:04d}.vpy"
-                # Match the main 2.5D path: zoom only, with no whole-frame side/diagonal pan.
-                zoom_dir = str(motion_choice["zoom_dir"])
-                pan_dir = "center"
-                speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
-                frames = max(1, int(round(float(record["duration"]) * FPS)))
-                # Concatenation is a hard cut (no overlap), so fading each
-                # slide to black creates a visible dark flash at every boundary.
-                transition = 0.0
-
-                generate_vpy_script(
-                    image_path,
-                    work_vpy,
-                    frames,
-                    zoom_dir,
-                    pan_dir,
-                    speed_factor,
+                log.warning(
+                    "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
+                    idx + 1,
                 )
-
-                rendered_ok = render_slide(
-                    work_vpy,
-                    output_path,
-                    float(record["duration"]),
-                    fps=FPS,
-                    fade_out_dur=transition,
-                )
-
-                if not rendered_ok:
-                    log.warning(
-                        "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
-                        idx + 1,
-                    )
-                    rendered_ok = image_to_clip(
-                        image_path,
-                        output_path,
-                        float(record["duration"]),
-                    )
-                render_mode = PARALLAX_FALLBACK_RENDER_VERSION
+                rendered_ok = image_to_clip(image_path, output_path, float(record["duration"]))
+            render_mode = PARALLAX_FALLBACK_RENDER_VERSION
 
             if not rendered_ok:
                 raise RuntimeError(
