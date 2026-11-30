@@ -432,7 +432,7 @@ ENABLE_BACKGROUND_MUSIC = False
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
 STAGE4_VERSION = "2026-11-28-stage4-chapters-micro-sfx-v1"
-ENABLE_CHAPTER_TITLE_CARDS = True
+ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
 MICRO_SFX_FREQUENCY = 58  # low, soft thump; avoids sharp/high-frequency transients
@@ -1634,7 +1634,7 @@ def get_channel_tts_voice(channel_name: str) -> str:
 # Keep narration requests compact. Long TTS requests have occasionally returned
 # a valid WAV container with a long silent tail, so split at sentence boundaries
 # and keep each chunk at or below 900 characters.
-MAX_AUDIO_CHUNK_SIZE = 800
+MAX_AUDIO_CHUNK_SIZE = 3000
 TTS_MIN_ACTIVE_RATIO = 0.30
 TTS_MAX_CONTIGUOUS_SILENCE_S = 8.0
 
@@ -2597,7 +2597,7 @@ def call_text_api(prompt: str, *, exclude_models: set[str] | None = None) -> str
 # 🎙️️ GEMINI TTS (DSP S-CURVE SMOOTHING + DC OFFSET REMOVAL)
 # ==============================================================================
 
-def split_text_into_chunks(text: str, max_chunk_size=440) -> list[str]:
+def split_text_into_chunks(text: str, max_chunk_size=MAX_AUDIO_CHUNK_SIZE) -> list[str]:
     if not text:
         return []
 
@@ -3115,7 +3115,10 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
         "contents": [{
             "parts": [{
                 "text": text,
-                }]
+                "speech_metadata": {
+                    "style": "Calm, clear documentary narration. Keep a consistent medium speaking pace and even volume, with natural brief pauses at punctuation. Speak only the supplied transcript verbatim; do not add long pauses or extra sounds.",
+                },
+            }]
         }],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
@@ -3127,8 +3130,6 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
             "temperature": 0.5,
         },
     }
-    if _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED and ACTIVE_TTS_LANGUAGE_CODE:
-        payload["generationConfig"]["speechConfig"]["languageCode"] = ACTIVE_TTS_LANGUAGE_CODE
 
     max_attempts = 999
     silent_marker = out_file.with_suffix(out_file.suffix + ".silent_attempts.json")
@@ -3464,7 +3465,7 @@ def master_voice_audio(input_wav: Path, output_wav: Path) -> bool:
              "highpass=f=65,lowpass=f=15000,"
              f"allpass=f={ap1:.1f}:width_type=q:w=1.0,allpass=f={ap2:.1f}:width_type=q:w=1.0,"
              f"equalizer=f=350:t=q:w=1.0:g={eq1:.3f},equalizer=f=3200:t=q:w=1.0:g={eq2:.3f},"
-             "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,dynaudnorm=f=250:g=15:p=0.9:m=3.5:s=12,loudnorm=I=-16:TP=-1.5:LRA=4.5")
+             "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5")
     fc = f"[0:a]{chain}[voice];anoisesrc=color=pink:sample_rate=44100:amplitude=0.0007[room];[voice][room]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[mix]"
     cmd = [FFMPEG_BIN, "-y", "-i", str(input_wav), "-filter_complex", fc, "-map", "[mix]", "-vn", "-ar", "44100", "-ac",
            "1", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
@@ -3513,25 +3514,6 @@ def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> 
 
     for t in threads:
         t.join()
-
-    # Normalize each accepted chunk independently before concat to reduce RMS jumps.
-    for chunk_index, chunk_text in enumerate(chunks):
-        chunk_path = tts_chunk_path(chunk_dir, chunk_index, chunk_text)
-        if not chunk_path.is_file() or not is_valid_audio(chunk_path):
-            continue
-        normalized_path = chunk_path.with_name(chunk_path.stem + ".rmsnorm.tmp.wav")
-        try:
-            subprocess.run(
-                [FFMPEG_BIN, "-y", "-i", str(chunk_path), "-af", "loudnorm=I=-18:TP=-2:LRA=7",
-                 "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(normalized_path)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180,
-            )
-            if is_valid_audio(normalized_path):
-                os.replace(normalized_path, chunk_path)
-        except Exception as norm_exc:
-            normalized_path.unlink(missing_ok=True)
-            log.warning("[TTS Audio] Не удалось нормализовать чанк %s: %s; сохраняю исходный WAV.",
-                        chunk_index + 1, norm_exc)
 
     valid_chunks = [
         tts_chunk_path(chunk_dir, i, chunks[i])
