@@ -4919,8 +4919,8 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
             re.sub(r"[_-]+", " ", role_text)
         ).casefold()
         role_pattern = (
-            r"(?<![\\w])(?:protagonist|hero|main\\s+character|"
-            r"главн\\w*\\s+геро\\w*)(?![\\w])"
+            r"(?<![\w])(?:protagonist|hero|main\s+character|"
+            r"главн\w*\s+геро\w*)(?![\w])"
         )
         return re.search(role_pattern, role_text, flags=re.I) is not None
 
