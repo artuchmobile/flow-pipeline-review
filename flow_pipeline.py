@@ -17986,11 +17986,6 @@ async def process_project(
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
             )))
-            # Remove an orphan from a previous interrupted worker; only final MP4s
-            # participate in Resume validation.
-            orphan_bg_temp = output_path.with_suffix(".bg.tmp.mp4")
-            if orphan_bg_temp.exists():
-                orphan_bg_temp.unlink(missing_ok=True)
             if record.pop("parallax_render_pending", None):
                 record["done"] = False
                 state.save()
@@ -18032,6 +18027,12 @@ async def process_project(
                     "Назначен отдельный файл %s; слайд будет пересобран из собственного JPG.",
                     idx + 1, output_path.name,
                 )
+
+            # Remove only this scene's orphan after resolving unique path ownership.
+            # Never unlink a temp file that may belong to an earlier queued scene.
+            orphan_bg_temp = output_path.with_suffix(".bg.tmp.mp4")
+            if orphan_bg_temp.exists():
+                orphan_bg_temp.unlink(missing_ok=True)
 
             try:
                 expected_scene_duration = float(record.get("duration", 0.0) or 0.0)
