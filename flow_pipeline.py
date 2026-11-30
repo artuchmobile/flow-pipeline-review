@@ -4370,7 +4370,7 @@ def character_bible_prompt_map(bible: dict[str, Any], fallback: dict[str, Any] |
 def _character_alias_candidates(
         entry: dict[str, Any], all_entries: list[dict[str, Any]] | None = None
 ) -> list[str]:
-    """Names and stable IDs used in scene prompts; exclude generic role words."""
+    """Names, aliases and distinctive name parts; exclude generic/shared relationship tokens."""
     raw: list[str] = []
     name = str(entry.get("name", "")).strip()
     stable_id = str(entry.get("id", "")).strip()
@@ -4383,18 +4383,25 @@ def _character_alias_candidates(
     aliases = entry.get("aliases", [])
     if isinstance(aliases, str):
         aliases = re.split(r"[;|,]", aliases)
-    if isinstance(aliases, list):
-        raw.extend(str(value or "").strip() for value in aliases)
+    alias_values = [str(value or "").strip() for value in aliases] if isinstance(aliases, list) else []
+    raw.extend(alias_values)
 
     generic = {
         "woman", "man", "girl", "boy", "child", "person", "horse", "animal",
         "seamstress", "miner", "mine owner", "daughter", "mother", "the woman",
         "the man", "the girl", "the child", "конь", "лошадь", "женщина", "мужчина",
         "девочка", "дочь", "ребёнок", "ребенок", "швея", "шахтёр", "шахтер",
+        "father", "son", "brother", "sister", "wife", "husband", "uncle", "aunt",
+        "grandfather", "grandmother", "old man", "old woman", "donkey", "dog",
+        "cat", "wolf", "bear", "мать", "отец", "сын", "брат", "сестра", "жена",
+        "муж", "мальчик", "старик", "старуха", "осёл", "осел", "собака", "кот",
+        "волк", "медведь",
     }
-    ambiguous_tokens = _ambiguous_character_name_tokens(all_entries or [entry])
+    generic = {_normalize_character_match_text(value).casefold() for value in generic}
+    entries = all_entries or [entry]
+    ambiguous_tokens = _ambiguous_character_name_tokens(entries)
     other_single_name_tokens: set[str] = set()
-    for other in (all_entries or [entry]):
+    for other in entries:
         if not isinstance(other, dict) or other is entry:
             continue
         for value in (str(other.get("name", "")), str(other.get("id", "")).replace("_", " ")):
@@ -4402,38 +4409,53 @@ def _character_alias_candidates(
             tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized)
             if len(tokens) == 1 and len(tokens[0]) >= 4:
                 other_single_name_tokens.add(tokens[0])
+
+    def belongs_to_other_name(token: str) -> bool:
+        normalized_token = _normalize_character_match_text(token).casefold()
+        if normalized_token in other_single_name_tokens:
+            return True
+        # Stable IDs and possessive English forms may add a trailing s:
+        # MATEOS_MOTHER / Mateo's Mother must not expose Mateo(s) as an alias.
+        return (normalized_token.endswith("s") and len(normalized_token) > 4
+                and normalized_token[:-1] in other_single_name_tokens)
+
     cleaned: list[str] = []
     seen: set[str] = set()
     for value in raw:
         alias = re.sub(r"\s+", " ", str(value or "").strip()).strip("-• ")
-        if not alias or alias.casefold() in generic or alias.casefold() in seen:
+        normalized_alias = _normalize_character_match_text(alias).casefold()
+        if not alias or normalized_alias in generic or normalized_alias in seen:
             continue
-        alias_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(alias))
-        # A multiword relative must not become visible merely because the subject's
-        # own name occurs inside that relationship (e.g. Mateo in "Mateo's mother").
-        if (len(alias_tokens) == 1 and alias_tokens[0].casefold() in other_single_name_tokens
+        alias_tokens = re.findall(
+            r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(alias)
+        )
+        # A relationship's full phrase remains useful, but a relative's own name
+        # must not make that relationship visible on its own.
+        if (len(alias_tokens) == 1 and belongs_to_other_name(alias_tokens[0])
                 and len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", name)) > 1):
             continue
         if len(alias_tokens) == 1 and alias_tokens[0].casefold() in ambiguous_tokens:
             continue
-        seen.add(alias.casefold())
+        seen.add(normalized_alias)
         cleaned.append(alias)
-    # Add distinctive tokens from a character's own single-word name/ID, but do not
-    # split a relationship name into the relative's name as a false-positive alias.
-    for base in (name, stable_id.replace("_", " "), *_character_transliteration_aliases(name)):
+
+    # Extract distinctive components from every multiword canonical name, ID and
+    # supplied alias. Shared surnames are filtered by ambiguous_tokens; role words
+    # and a relative's embedded subject name are filtered independently.
+    bases = [name, stable_id.replace("_", " "), *alias_values]
+    bases.extend(_character_transliteration_aliases(name))
+    bases.extend(_character_transliteration_aliases(stable_id.replace("_", " ")))
+    for base in bases:
         base_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", base)
-        if len(base_tokens) > 1:
-            continue
         for token in base_tokens:
             normalized_token = _normalize_character_match_text(token).casefold()
-            if (len(token) >= 4 and normalized_token not in generic
+            if (len(normalized_token) >= 4 and normalized_token not in generic
                     and normalized_token not in ambiguous_tokens
-                    and normalized_token not in other_single_name_tokens
+                    and not belongs_to_other_name(normalized_token)
                     and normalized_token not in seen):
                 seen.add(normalized_token)
                 cleaned.append(token)
     return cleaned
-
 
 def _alias_pattern(alias: str) -> str:
     """Build a bounded alias regex without losing underscores in stable IDs."""
@@ -4887,49 +4909,123 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
     def visible(entry: dict[str, Any]) -> bool:
         return any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, pool))
 
-    # One protagonist is selected for this story/channel. A channel-locked etalon
-    # wins; otherwise prefer an explicit protagonist role, then primary priority,
-    # then actual mention frequency (stable order breaks ties).
-    role_keys = {"protagonist", "main character", "hero", "главный герой", "главная героиня"}
-    protagonist_candidates = []
-    for index, entry in enumerate(pool):
-        role = re.sub(r"[_-]+", " ", str(entry.get("narrative_role", "")).strip().casefold())
-        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
-        mentions = _character_mention_count(combined, entry, pool)
-        role_score = 1000 if entry.get("channel_reference_locked") else (
-            500 if role in role_keys else
-            250 if priority in primary_priorities else
-            0
+    # Protagonist identity is story-level state: never rank it by mentions in the
+    # current scene, otherwise a visible supporting primary can replace the hero.
+    def has_explicit_protagonist_role(entry: dict[str, Any]) -> bool:
+        role_text = " ".join(
+            str(entry.get(key, "") or "") for key in ("narrative_role", "role")
         )
-        protagonist_candidates.append((role_score, mentions, -index, entry))
-    protagonist_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    protagonist_entry = protagonist_candidates[0][3] if protagonist_candidates else None
+        role_text = _normalize_character_match_text(
+            re.sub(r"[_-]+", " ", role_text)
+        ).casefold()
+        role_pattern = (
+            r"(?<![\\w])(?:protagonist|hero|main\\s+character|"
+            r"главн\\w*\\s+геро\\w*)(?![\\w])"
+        )
+        return re.search(role_pattern, role_text, flags=re.I) is not None
+
+    def protagonist_rank(entry: dict[str, Any], index: int) -> tuple[int, int, int, int, int]:
+        locked = 1 if entry.get("channel_reference_locked") else 0
+        explicit_role = 1 if has_explicit_protagonist_role(entry) else 0
+        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+        primary = 1 if priority in primary_priorities else 0
+        human = 0 if str(entry.get("kind", "human")).casefold() == "animal" else 1
+
+        # A character whose canonical name embeds another character's name is
+        # derived (e.g. "Mateo's Mother"), not the independent protagonist.
+        own_values = [str(entry.get("name", "")),
+                      str(entry.get("id", "")).replace("_", " ")]
+        own_tokens = [
+            token.casefold() for value in own_values
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+",
+                                    _normalize_character_match_text(value))
+        ]
+        derived = 0
+        for other in pool:
+            if other is entry:
+                continue
+            other_values = [str(other.get("name", "")),
+                            str(other.get("id", "")).replace("_", " ")]
+            for value in other_values:
+                other_tokens = [
+                    token.casefold() for token in re.findall(
+                        r"[A-Za-zА-Яа-яЁё0-9]+",
+                        _normalize_character_match_text(value)
+                    )
+                ]
+                if not other_tokens:
+                    continue
+                if len(other_tokens) == 1:
+                    candidate = other_tokens[0]
+                    if any(token == candidate or
+                           (token.endswith("s") and token[:-1] == candidate)
+                           for token in own_tokens):
+                        derived = 1
+                        break
+                elif any(
+                    own_tokens[pos:pos + len(other_tokens)] == other_tokens
+                    for pos in range(max(0, len(own_tokens) - len(other_tokens) + 1))
+                ):
+                    derived = 1
+                    break
+            if derived:
+                break
+        return (locked, explicit_role, primary, human, -derived)
+
+    protagonist_candidates = [
+        (protagonist_rank(entry, index), -index, entry)
+        for index, entry in enumerate(pool)
+    ]
+    protagonist_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    protagonist_entry = protagonist_candidates[0][2] if protagonist_candidates else None
+
+    # PROTAGONIST scenes sometimes explicitly name a different primary character
+    # while the story's protagonist is not named. Prefer that visible, referenced
+    # primary character over an unsafe unnamed-hero fallback, unless a channel hero
+    # is locked for this account.
+    protagonist_for_scene = protagonist_entry
+    if (cast_mode == "PROTAGONIST" and protagonist_entry is not None
+            and not visible(protagonist_entry)
+            and not any(entry.get("channel_reference_locked") for entry in pool)):
+        visible_primary = [
+            (protagonist_rank(entry, index), -index, entry)
+            for index, entry in enumerate(pool)
+            if entry is not protagonist_entry
+            and str(entry.get("visual_reference_priority", "")).strip().casefold()
+                in primary_priorities
+            and visible(entry)
+            and str(entry.get("reference_image_path", "")).strip()
+            and is_valid_image(Path(str(entry.get("reference_image_path", "")).strip()))
+        ]
+        if visible_primary:
+            visible_primary.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            protagonist_for_scene = visible_primary[0][2]
 
     selected: list[Path] = []
     selected_ids: set[str] = set()
     omitted: list[str] = []
 
-    if cast_mode in {"PROTAGONIST", "BOTH"} and protagonist_entry is not None:
-        # Keep the channel etalon authoritative; otherwise the main character must
-        # be explicitly visible before the reference is attached.
-        hero_is_visible = visible(protagonist_entry)
-        raw_path = str(protagonist_entry.get("reference_image_path", "")).strip()
+    if cast_mode in {"PROTAGONIST", "BOTH"} and protagonist_for_scene is not None:
+        # Keep the channel etalon authoritative; otherwise the selected story-level
+        # or explicitly visible primary character must be visible in this scene.
+        hero_is_visible = visible(protagonist_for_scene)
+        raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
         if path and is_valid_image(path) and (
-                protagonist_entry.get("channel_reference_locked") or hero_is_visible
+                protagonist_for_scene.get("channel_reference_locked") or hero_is_visible
         ):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
 
-    if cast_mode == "PROTAGONIST" and not selected and not detail_only and protagonist_entry is not None:
+    if cast_mode == "PROTAGONIST" and not selected and not detail_only and protagonist_for_scene is not None:
         # Planner intent is explicit. If the scene uses a generic visual subject
         # ("young boy"/"the boy") instead of the canonical name, use the protagonist
         # etalon unless another named character is the sole visible subject.
         other_named_visible = any(
-            entry is not protagonist_entry and visible(entry)
+            entry is not protagonist_for_scene and visible(entry)
             for entry in pool
         )
-        raw_path = str(protagonist_entry.get("reference_image_path", "")).strip()
+        raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
         if not other_named_visible and path and is_valid_image(path):
             selected.append(path)
