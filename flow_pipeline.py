@@ -1618,7 +1618,6 @@ CHANNEL_VOICE_OVERRIDES: dict[str, str] = {
     # "channel folder name": "Algieba",  # or an Extended Voice Library voice ID
 }
 ACTIVE_TTS_CHANNEL_NAME = ""
-ACTIVE_TTS_LANGUAGE_CODE = "ru-RU"
 
 
 def _normalize_voice_channel_key(value: str) -> str:
@@ -17302,6 +17301,7 @@ async def process_project(
 
     # Main-thread-owned lifecycle handles; the worker receives only frozen task data.
     parallax_executor = None
+    parallax_lifecycle_active = False
     parallax_cancel_event = threading.Event()
     parallax_render_futures: dict[int, Any] = {}
     parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
@@ -17911,6 +17911,7 @@ async def process_project(
             parallax_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="MiDaS-Parallax"
             )
+            parallax_lifecycle_active = True
         active_render_version = (
             PARALLAX_RENDER_VERSION if parallax_available
             else PARALLAX_FALLBACK_RENDER_VERSION
@@ -18678,6 +18679,7 @@ async def process_project(
             _DEPTH_TRANSFORM = None
             _DEPTH_DEVICE = None
             force_cuda_cleanup("после фонового рендера MiDaS 2.5D")
+            parallax_lifecycle_active = False
 
         # Scene mp4 files changed (for example, old Ken Burns renders were upgraded
         # to 2.5D). Invalidate all dependent montage/final files so the new motion
@@ -19428,17 +19430,18 @@ async def process_project(
         log.exception(e)
         return False
     finally:
-        if parallax_executor is not None:
+        if parallax_lifecycle_active:
             # Ctrl+C / exception: stop accepting queued work, signal the active
             # frame loop, wait for the single worker to exit, and remove temp files.
             parallax_cancel_event.set()
             for pending_future in parallax_render_futures.values():
                 pending_future.cancel()
-            try:
-                parallax_executor.shutdown(wait=True, cancel_futures=True)
-            except Exception as shutdown_exc:
-                log.warning("[Parallax Queue] Ошибка закрытия фонового воркера: %s", shutdown_exc)
-            parallax_executor = None
+            if parallax_executor is not None:
+                try:
+                    parallax_executor.shutdown(wait=True, cancel_futures=True)
+                except Exception as shutdown_exc:
+                    log.warning("[Parallax Queue] Ошибка закрытия фонового воркера: %s", shutdown_exc)
+                parallax_executor = None
             for temp_path in parallax_render_temp_paths:
                 try:
                     temp_path.unlink(missing_ok=True)
@@ -19448,6 +19451,7 @@ async def process_project(
             _DEPTH_TRANSFORM = None
             _DEPTH_DEVICE = None
             force_cuda_cleanup("после прерванного фонового рендера MiDaS 2.5D")
+            parallax_lifecycle_active = False
 
 
 # ============================================================================
