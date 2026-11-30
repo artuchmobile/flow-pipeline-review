@@ -19982,14 +19982,8 @@ async def run_pipeline(
         visual_style_id: str = "realistic",
         text_provider: str = "gemini",
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME, ACTIVE_TTS_LANGUAGE_CODE
+    global ACTIVE_TTS_CHANNEL_NAME
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
-    language_key = str(project_lang or "ru").strip().lower().replace("_", "-").split("-")[0]
-    ACTIVE_TTS_LANGUAGE_CODE = {
-        "ru": "ru-RU", "es": "es-ES", "en": "en-US", "pl": "pl-PL",
-        "de": "de-DE", "fr": "fr-FR", "it": "it-IT", "pt": "pt-BR",
-        "nl": "nl-NL", "uk": "uk-UA", "tr": "tr-TR",
-    }.get(language_key, "")
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
