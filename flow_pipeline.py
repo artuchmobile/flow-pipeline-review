@@ -21,6 +21,7 @@ import urllib.request
 import unicodedata
 import numpy as np
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-11-29-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V79"
+PIPELINE_VERSION = "2026-11-30-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V80"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -419,6 +420,8 @@ _DEPTH_MODEL = None
 _DEPTH_TRANSFORM = None
 _DEPTH_DEVICE = None
 _DEPTH_MODEL_ERROR: str | None = None
+# All MiDaS model access and 2.5D render invocations share one lock.
+_DEPTH_RENDER_LOCK = threading.RLock()
 _PARALLAX_FALLBACK_LOGGED = False
 
 # Keep natural environmental ambience from Flow intro clips at approximately 15%
@@ -13040,7 +13043,7 @@ def choose_parallax_motion_profile(
     }
 
 
-def render_parallax_slide(
+def _render_parallax_slide_impl(
         image_path: Path,
         depth_map_path: Path,
         output_path: Path,
@@ -13055,6 +13058,7 @@ def render_parallax_slide(
         motion_profile: str = "push_in",
         turn_strength: float = 0.45,
         turn_direction: float = 1.0,
+        cancel_event: threading.Event | None = None,
 ) -> bool:
     """Render a still with a centered one-way zoom and the existing MiDaS 2.5D depth effect.
 
@@ -13266,7 +13270,11 @@ def render_parallax_slide(
             )
             assert proc.stdin is not None
             for frame in frame_iter():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("background parallax render cancelled")
                 proc.stdin.write(frame.tobytes())
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("background parallax render cancelled")
             proc.stdin.close()
             proc.stdin = None
             return_code = proc.wait(timeout=max(900, int(duration * 4)))
@@ -13297,6 +13305,64 @@ def render_parallax_slide(
 
     temp_path.unlink(missing_ok=True)
     raise RuntimeError(f"Не удалось закодировать 2.5D-слайд: {last_error}")
+
+
+def render_parallax_slide(*args, **kwargs) -> bool:
+    """Serialize MiDaS model access and 2.5D rendering across intro/scene callers."""
+    with _DEPTH_RENDER_LOCK:
+        return _render_parallax_slide_impl(*args, **kwargs)
+
+
+@dataclass(frozen=True)
+class ParallaxRenderTask:
+    scene_index: int
+    image_path: Path
+    clip_path: Path
+    depth_map_path: Path
+    duration: float
+    fps: int
+    zoom_dir: str
+    pan_dir: str
+    depth_strength: float
+    zoom_amount: float
+    pan_multiplier: float
+    motion_profile: str
+    turn_strength: float
+    turn_direction: float
+
+
+def _render_scene_parallax_task(
+        task: ParallaxRenderTask,
+        cancel_event: threading.Event | None = None,
+) -> float:
+    """Render one immutable task and atomically publish only a validated MP4."""
+    started = time.monotonic()
+    temp_output = task.clip_path.with_suffix(".bg.tmp.mp4")
+    ensure_directory(task.clip_path.parent)
+    temp_output.unlink(missing_ok=True)
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("background parallax render cancelled before start")
+        rendered = render_parallax_slide(
+            task.image_path, task.depth_map_path, temp_output, task.duration,
+            fps=task.fps, fade_out_dur=0.0, zoom_dir=task.zoom_dir,
+            pan_dir=task.pan_dir, depth_strength=task.depth_strength,
+            zoom_amount=task.zoom_amount, pan_multiplier=task.pan_multiplier,
+            motion_profile=task.motion_profile, turn_strength=task.turn_strength,
+            turn_direction=task.turn_direction, cancel_event=cancel_event,
+        )
+        if not rendered or not is_valid_video(temp_output):
+            raise RuntimeError("MiDaS worker produced an invalid temporary MP4")
+        actual_duration = get_duration(temp_output)
+        tolerance = max(0.35, 1.0 / max(1, int(task.fps)))
+        if actual_duration is None or abs(float(actual_duration) - task.duration) > tolerance:
+            raise RuntimeError(
+                f"temporary MP4 duration mismatch: expected={task.duration:.3f}s actual={actual_duration}"
+            )
+        os.replace(temp_output, task.clip_path)
+        return time.monotonic() - started
+    finally:
+        temp_output.unlink(missing_ok=True)
 
 
 def audit_mp4_container(path: Path) -> list[str]:
