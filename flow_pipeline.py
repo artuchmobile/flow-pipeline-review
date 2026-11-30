@@ -13056,6 +13056,8 @@ def _render_parallax_slide_impl(
     """
     torch, cv2, np = _load_depth_estimator()
     estimate_depth_map(image_path, depth_map_path)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("background parallax render cancelled after MiDaS inference")
 
     image = _cv2_read_unicode(image_path, cv2.IMREAD_COLOR, cv2, np)
     depth_u8 = _cv2_read_unicode(depth_map_path, cv2.IMREAD_GRAYSCALE, cv2, np)
