@@ -18623,6 +18623,65 @@ async def process_project(
             scene_render_changed = True
             state.save()
 
+        # Barrier: every queued slide must be published before all_parts/concat is built.
+        if parallax_executor is not None:
+            failed_parallax_jobs: list[tuple[int, ParallaxRenderTask, Exception]] = []
+            for scene_idx in sorted(parallax_render_futures):
+                task = parallax_render_tasks[scene_idx]
+                future = parallax_render_futures[scene_idx]
+                try:
+                    elapsed = float(future.result())
+                except Exception as worker_exc:
+                    failed_parallax_jobs.append((scene_idx, task, worker_exc))
+                    log.error(
+                        "[Parallax Queue] Сцена %s: фоновый рендер завершился ошибкой: %s",
+                        scene_idx + 1, worker_exc,
+                    )
+                else:
+                    scene_record = state.data["main_clips"][scene_idx]
+                    scene_record.pop("parallax_render_pending", None)
+                    scene_record["done"] = True
+                    scene_record["needs_regeneration"] = False
+                    scene_record["render_effect_version"] = PARALLAX_RENDER_VERSION
+                    scene_render_changed = True
+                    state.save()
+                    log.info("[Parallax Queue] ✅ Сцена %s готова за %.1fs", scene_idx + 1, elapsed)
+
+            # The worker is fully idle before any synchronous retry is attempted.
+            parallax_executor.shutdown(wait=True, cancel_futures=True)
+            parallax_executor = None
+
+            for scene_idx, task, first_error in failed_parallax_jobs:
+                log.warning(
+                    "[Parallax Queue] Сцена %s: выполняю один синхронный ретрай после ошибки воркера: %s",
+                    scene_idx + 1, first_error,
+                )
+                try:
+                    retry_elapsed = _render_scene_parallax_task(task)
+                except Exception as retry_error:
+                    raise RuntimeError(
+                        f"Scene {scene_idx + 1}: MiDaS background render failed and the one synchronous retry also failed. "
+                        f"Background: {first_error}; retry: {retry_error}"
+                    ) from retry_error
+                scene_record = state.data["main_clips"][scene_idx]
+                scene_record.pop("parallax_render_pending", None)
+                scene_record["done"] = True
+                scene_record["needs_regeneration"] = False
+                scene_record["render_effect_version"] = PARALLAX_RENDER_VERSION
+                scene_render_changed = True
+                state.save()
+                log.info(
+                    "[Parallax Queue] ✅ Сцена %s готова после синхронного ретрая за %.1fs",
+                    scene_idx + 1, retry_elapsed,
+                )
+
+            # Intro fallback has already completed. Drop the shared model only after
+            # the scene worker has stopped, then release CUDA allocations before concat.
+            _DEPTH_MODEL = None
+            _DEPTH_TRANSFORM = None
+            _DEPTH_DEVICE = None
+            force_cuda_cleanup("после фонового рендера MiDaS 2.5D")
+
         # Scene mp4 files changed (for example, old Ken Burns renders were upgraded
         # to 2.5D). Invalidate all dependent montage/final files so the new motion
         # actually appears in the delivered video. Still images are not regenerated.
@@ -19371,6 +19430,27 @@ async def process_project(
         log.error("❌ Проект %s остановлен: %s", folder.name, e)
         log.exception(e)
         return False
+    finally:
+        if parallax_executor is not None:
+            # Ctrl+C / exception: stop accepting queued work, signal the active
+            # frame loop, wait for the single worker to exit, and remove temp files.
+            parallax_cancel_event.set()
+            for pending_future in parallax_render_futures.values():
+                pending_future.cancel()
+            try:
+                parallax_executor.shutdown(wait=True, cancel_futures=True)
+            except Exception as shutdown_exc:
+                log.warning("[Parallax Queue] Ошибка закрытия фонового воркера: %s", shutdown_exc)
+            parallax_executor = None
+            for temp_path in parallax_render_temp_paths:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    log.warning("[Parallax Queue] Не удалось удалить временный файл %s: %s", temp_path, cleanup_exc)
+            _DEPTH_MODEL = None
+            _DEPTH_TRANSFORM = None
+            _DEPTH_DEVICE = None
+            force_cuda_cleanup("после прерванного фонового рендера MiDaS 2.5D")
 
 
 # ============================================================================
