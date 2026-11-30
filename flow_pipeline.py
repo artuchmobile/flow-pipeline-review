@@ -1619,7 +1619,6 @@ CHANNEL_VOICE_OVERRIDES: dict[str, str] = {
 }
 ACTIVE_TTS_CHANNEL_NAME = ""
 ACTIVE_TTS_LANGUAGE_CODE = "ru-RU"
-_GEMINI_TTS_LANGUAGE_CODE_SUPPORTED = True
 
 
 def _normalize_voice_channel_key(value: str) -> str:
@@ -1634,9 +1633,8 @@ def get_channel_tts_voice(channel_name: str) -> str:
     return GEMINI_VOICE_NAME
 
 
-# Keep narration requests compact. Long TTS requests have occasionally returned
-# a valid WAV container with a long silent tail, so split at sentence boundaries
-# and keep each chunk at or below 900 characters.
+# Keep narration requests sentence-aligned and preserve the stable 3000-character
+# Gemini TTS chunk size selected after voice-consistency listening tests.
 MAX_AUDIO_CHUNK_SIZE = 3000
 TTS_MIN_ACTIVE_RATIO = 0.30
 TTS_MAX_CONTIGUOUS_SILENCE_S = 8.0
@@ -3110,7 +3108,6 @@ SOURCE TEXT:
 
 
 def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks: int) -> bool:
-    global _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED
     voice_name = get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_AUDIO_MODEL}:generateContent"
     headers = {"Content-Type": "application/json"}
@@ -3266,15 +3263,6 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
                 return True
 
             if r.status_code == 400:
-                schema_error = (
-                    "unknown name" in body_lower and "languagecode" in body_lower
-                    or "languagecode" in body_lower and ("invalid_argument" in body_lower or "unknown field" in body_lower)
-                )
-                if schema_error and "languageCode" in payload["generationConfig"]["speechConfig"]:
-                    payload["generationConfig"]["speechConfig"].pop("languageCode", None)
-                    _GEMINI_TTS_LANGUAGE_CODE_SUPPORTED = False
-                    log.warning("[TTS] API не поддерживает speechConfig.languageCode; повторяю чанк без поля до перезапуска.")
-                    continue
                 if "api_key_invalid" in body_lower or "api key not valid" in body_lower:
                     _kill_gemini_key(
                         api_key,
@@ -12738,7 +12726,8 @@ def initialize_parallax_backend() -> bool:
     if not ENABLE_2_5D_PARALLAX:
         return False
     try:
-        _load_depth_estimator()
+        with _DEPTH_RENDER_LOCK:
+            _load_depth_estimator()
         return True
     except Exception as exc:
         log.warning("⚠️ [Parallax] 2.5D недоступен; используем прежний Ken Burns: %s", exc)
@@ -17996,6 +17985,14 @@ async def process_project(
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
             )))
+            # Remove an orphan from a previous interrupted worker; only final MP4s
+            # participate in Resume validation.
+            orphan_bg_temp = output_path.with_suffix(".bg.tmp.mp4")
+            if orphan_bg_temp.exists():
+                orphan_bg_temp.unlink(missing_ok=True)
+            if record.pop("parallax_render_pending", None):
+                record["done"] = False
+                state.save()
             output_key = os.path.normcase(os.path.abspath(os.fspath(output_path)))
             path_owners = scene_output_path_owners.get(output_key, [])
             if len(path_owners) > 1 and idx != path_owners[0]:
