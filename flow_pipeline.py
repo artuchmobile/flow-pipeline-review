@@ -4180,18 +4180,68 @@ _CHARACTER_ALIAS_INDEX: dict[str, list[str]] = {}
 _CHARACTER_AMBIGUOUS_NAME_TOKENS: set[str] = set()
 
 
-def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
-    """Find name tokens shared by different characters (e.g. a family surname).
+def _normalize_character_match_text(value: str) -> str:
+    """Fold accents/diacritics without changing Cyrillic or Latin letters."""
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
 
-    Shared tokens must not identify a character on their own. Full names and stable
-    IDs remain valid matches, while a shared surname such as WHITTAKER cannot cause
-    Rose's scene to select Thomas as well.
-    """
+
+def _transliterate_character_name(value: str) -> str:
+    """Basic deterministic Russian-to-Latin transliteration for Flow's English prompts."""
+    table = {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+        "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    }
+    result = []
+    for char in str(value or ""):
+        lower = char.casefold()
+        converted = table.get(lower, char)
+        if char.isupper() and converted:
+            converted = converted[0].upper() + converted[1:]
+        result.append(converted)
+    return "".join(result)
+
+
+def _character_transliteration_aliases(value: str) -> list[str]:
+    """Return transliteration plus common English possessive-role forms."""
+    source = str(value or "").strip()
+    if not source or not re.search(r"[А-Яа-яЁё]", source):
+        return []
+    aliases = [_transliterate_character_name(source)]
+    relationship_roles = {
+        "мать": "Mother", "мама": "Mother", "отец": "Father", "папа": "Father",
+        "сын": "Son", "дочь": "Daughter", "жена": "Wife", "муж": "Husband",
+    }
+    words = source.split()
+    if len(words) >= 2 and words[0].casefold() in relationship_roles:
+        related_name = _transliterate_character_name(" ".join(words[1:])).strip()
+        if related_name:
+            aliases.append(f"{related_name}'s {relationship_roles[words[0].casefold()]}")
+    return [alias for alias in aliases if alias]
+
+
+def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
+    """Find shared tokens, but protect each character's own exact name/ID tokens."""
     owners: dict[str, set[int]] = {}
+    protected_exact_tokens: set[str] = set()
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        values = [str(entry.get("name", "")), str(entry.get("id", ""))]
+        name = str(entry.get("name", "")).strip()
+        stable_id = str(entry.get("id", "")).strip()
+        exact_values = [name, stable_id, stable_id.replace("_", " ")]
+        for value in exact_values:
+            for variant in [value, *_character_transliteration_aliases(value)]:
+                normalized = _normalize_character_match_text(variant).casefold()
+                tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized)
+                if len(tokens) == 1 and len(tokens[0]) >= 4:
+                    protected_exact_tokens.add(tokens[0])
+        values = [name, stable_id, stable_id.replace("_", " "),
+                  *_character_transliteration_aliases(name),
+                  *_character_transliteration_aliases(stable_id.replace("_", " "))]
         aliases = entry.get("aliases", [])
         if isinstance(aliases, str):
             aliases = re.split(r"[;|,]", aliases)
@@ -4199,13 +4249,16 @@ def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
             values.extend(str(value or "") for value in aliases)
         tokens: set[str] = set()
         for value in values:
-            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", value):
-                token = token.casefold()
+            normalized = _normalize_character_match_text(value).casefold()
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized):
                 if len(token) >= 4:
                     tokens.add(token)
         for token in tokens:
             owners.setdefault(token, set()).add(index)
-    return {token for token, character_indexes in owners.items() if len(character_indexes) > 1}
+    return {
+        token for token, character_indexes in owners.items()
+        if len(character_indexes) > 1 and token not in protected_exact_tokens
+    }
 
 
 CHANNEL_HERO_SKIN_LOCK_START = "ABSOLUTE CHANNEL HERO SKIN COLOUR LOCK START"
@@ -4323,8 +4376,10 @@ def _character_alias_candidates(
     stable_id = str(entry.get("id", "")).strip()
     if name:
         raw.append(name)
+        raw.extend(_character_transliteration_aliases(name))
     if stable_id:
         raw.extend([stable_id, stable_id.replace("_", " ")])
+        raw.extend(_character_transliteration_aliases(stable_id.replace("_", " ")))
     aliases = entry.get("aliases", [])
     if isinstance(aliases, str):
         aliases = re.split(r"[;|,]", aliases)
@@ -4338,25 +4393,44 @@ def _character_alias_candidates(
         "девочка", "дочь", "ребёнок", "ребенок", "швея", "шахтёр", "шахтер",
     }
     ambiguous_tokens = _ambiguous_character_name_tokens(all_entries or [entry])
+    other_single_name_tokens: set[str] = set()
+    for other in (all_entries or [entry]):
+        if not isinstance(other, dict) or other is entry:
+            continue
+        for value in (str(other.get("name", "")), str(other.get("id", "")).replace("_", " ")):
+            normalized = _normalize_character_match_text(value).casefold()
+            tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized)
+            if len(tokens) == 1 and len(tokens[0]) >= 4:
+                other_single_name_tokens.add(tokens[0])
     cleaned: list[str] = []
     seen: set[str] = set()
     for value in raw:
         alias = re.sub(r"\s+", " ", str(value or "").strip()).strip("-• ")
         if not alias or alias.casefold() in generic or alias.casefold() in seen:
             continue
-        # An alias consisting only of a shared name token is ambiguous and unsafe.
-        alias_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", alias)
+        alias_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(alias))
+        # A multiword relative must not become visible merely because the subject's
+        # own name occurs inside that relationship (e.g. Mateo in "Mateo's mother").
+        if (len(alias_tokens) == 1 and alias_tokens[0].casefold() in other_single_name_tokens
+                and len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", name)) > 1):
+            continue
         if len(alias_tokens) == 1 and alias_tokens[0].casefold() in ambiguous_tokens:
             continue
         seen.add(alias.casefold())
         cleaned.append(alias)
-    # Include distinctive name parts to handle prompts that use only a first name
-    # or Russian declensions (e.g. "Клара" in the bible, "Клару" in the script).
-    for base in (name, stable_id.replace("_", " ")):
-        for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", base):
-            if (len(token) >= 4 and token.casefold() not in generic
-                    and token.casefold() not in ambiguous_tokens and token.casefold() not in seen):
-                seen.add(token.casefold())
+    # Add distinctive tokens from a character's own single-word name/ID, but do not
+    # split a relationship name into the relative's name as a false-positive alias.
+    for base in (name, stable_id.replace("_", " "), *_character_transliteration_aliases(name)):
+        base_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", base)
+        if len(base_tokens) > 1:
+            continue
+        for token in base_tokens:
+            normalized_token = _normalize_character_match_text(token).casefold()
+            if (len(token) >= 4 and normalized_token not in generic
+                    and normalized_token not in ambiguous_tokens
+                    and normalized_token not in other_single_name_tokens
+                    and normalized_token not in seen):
+                seen.add(normalized_token)
                 cleaned.append(token)
     return cleaned
 
@@ -4365,14 +4439,17 @@ def _alias_pattern(alias: str) -> str:
     """Build a bounded alias regex without losing underscores in stable IDs."""
     normalized = re.sub(r"\s+", " ", str(alias or "").strip())
     escaped = re.escape(normalized).replace(r"\ ", r"\s+")
-    return r"(?<![\w])" + escaped + r"(?:['’]s)?(?![\w])"
+    return r"(?<![\w])" + escaped + r"(?!['’]s\b)(?![\w])"
 
 
 def _alias_count(text: str, alias: str) -> int:
     normalized = re.sub(r"\s+", " ", str(alias or "").strip())
     if len(normalized) < 3:
         return 0
-    haystack = re.sub(r"\s+", " ", str(text or "")).casefold()
+    haystack = re.sub(
+        r"\s+", " ", _normalize_character_match_text(str(text or ""))
+    ).casefold()
+    normalized = _normalize_character_match_text(normalized)
     variants = [normalized]
     if "_" in normalized:
         variants.append(normalized.replace("_", " "))
@@ -4810,48 +4887,63 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
     def visible(entry: dict[str, Any]) -> bool:
         return any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, pool))
 
+    # One protagonist is selected for this story/channel. A channel-locked etalon
+    # wins; otherwise prefer an explicit protagonist role, then primary priority,
+    # then actual mention frequency (stable order breaks ties).
+    role_keys = {"protagonist", "main character", "hero", "главный герой", "главная героиня"}
+    protagonist_candidates = []
+    for index, entry in enumerate(pool):
+        role = re.sub(r"[_-]+", " ", str(entry.get("narrative_role", "")).strip().casefold())
+        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+        mentions = _character_mention_count(combined, entry, pool)
+        role_score = 1000 if entry.get("channel_reference_locked") else (
+            500 if role in role_keys else
+            250 if priority in primary_priorities else
+            0
+        )
+        protagonist_candidates.append((role_score, mentions, -index, entry))
+    protagonist_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    protagonist_entry = protagonist_candidates[0][3] if protagonist_candidates else None
+
     selected: list[Path] = []
     selected_ids: set[str] = set()
     omitted: list[str] = []
 
-    if cast_mode in {"PROTAGONIST", "BOTH"}:
-        for entry in pool:
-            if not entry.get("channel_reference_locked"):
-                continue
-            raw_path = str(entry.get("reference_image_path", "")).strip()
-            path = Path(raw_path) if raw_path else None
-            if path and is_valid_image(path):
-                selected.append(path)
-                selected_ids.add(str(path.resolve()).casefold())
-                break
+    if cast_mode in {"PROTAGONIST", "BOTH"} and protagonist_entry is not None:
+        # Keep the channel etalon authoritative; otherwise the main character must
+        # be explicitly visible before the reference is attached.
+        hero_is_visible = visible(protagonist_entry)
+        raw_path = str(protagonist_entry.get("reference_image_path", "")).strip()
+        path = Path(raw_path) if raw_path else None
+        if path and is_valid_image(path) and (
+                protagonist_entry.get("channel_reference_locked") or hero_is_visible
+        ):
+            selected.append(path)
+            selected_ids.add(str(path.resolve()).casefold())
+
+    if cast_mode == "PROTAGONIST" and not selected and not detail_only and protagonist_entry is not None:
+        # Planner intent is explicit. If the scene uses a generic visual subject
+        # ("young boy"/"the boy") instead of the canonical name, use the protagonist
+        # etalon unless another named character is the sole visible subject.
+        other_named_visible = any(
+            entry is not protagonist_entry and visible(entry)
+            for entry in pool
+        )
+        raw_path = str(protagonist_entry.get("reference_image_path", "")).strip()
+        path = Path(raw_path) if raw_path else None
+        if not other_named_visible and path and is_valid_image(path):
+            selected.append(path)
+            selected_ids.add(str(path.resolve()).casefold())
+            log.info("[Flow Reference] CAST=PROTAGONIST: применён безопасный fallback эталона главного героя.")
 
     if cast_mode in {"PROTAGONIST", "BOTH"} and not selected:
-        for entry in pool:
-            if entry.get("channel_reference_locked"):
-                continue
-            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
-            if priority not in primary_priorities or not visible(entry):
-                omitted.append(str(entry.get("name", "unnamed")) + " (not protagonist/visible)")
-                continue
-            raw_path = str(entry.get("reference_image_path", "")).strip()
-            path = Path(raw_path) if raw_path else None
-            if path and is_valid_image(path):
-                selected.append(path)
-                selected_ids.add(str(path.resolve()).casefold())
-                break
-        # Crucially, PROTAGONIST never falls through to unrelated supporting references.
-        if cast_mode == "BOTH" and not selected:
-            omitted.append("no visible primary protagonist reference found")
+        omitted.append("no visible protagonist reference found")
 
     if cast_mode in {"SUPPORTING", "BOTH"}:
         for entry in pool:
             name = str(entry.get("name", "unnamed"))
-            if entry.get("channel_reference_locked"):
-                omitted.append(name + (" (hero selected separately)" if cast_mode == "BOTH" else " (hero excluded in SUPPORTING mode)"))
-                continue
-            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
-            if priority not in supporting_priorities:
-                omitted.append(name + " (not supporting priority)")
+            if entry is protagonist_entry or entry.get("channel_reference_locked"):
+                omitted.append(name + (" (hero selected separately)" if cast_mode == "BOTH" else " (protagonist excluded)"))
                 continue
             if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
                 omitted.append(name + " (detail-only shot)")
@@ -7164,24 +7256,68 @@ class FlowAccountManager:
         self.generation_attempts_by_target: dict[str, int] = {}
         self.usage_state_path = FLOW_PROFILE_USAGE_STATE_FILE
         self.browser_instance_ids: dict[str, str | None] = {}
+        self._chrome_snapshot_cache_at = 0.0
+        self._chrome_snapshot_cache: dict[str, str | None] = {}
         self.last_project_stop_reason: str | None = None
         self.last_quota_kind: str | None = None
         self._load_persistent_session_usage()
 
-    @staticmethod
-    def _browser_instance_id(profile: dict[str, Any]) -> str | None:
-        """Stable for one running Chrome process; changes after Chrome is reopened."""
-        pids = find_chrome_process_for_port(int(profile["port"]))
-        if not pids:
-            return None
-        tokens = []
-        for pid in pids:
-            try:
-                proc = psutil.Process(pid)
-                tokens.append(f"{pid}@{proc.create_time():.3f}")
-            except Exception:
-                continue
-        return "|".join(sorted(tokens)) or None
+    def _invalidate_chrome_snapshot_cache(self) -> None:
+        self._chrome_snapshot_cache_at = 0.0
+        self._chrome_snapshot_cache = {}
+
+    def _snapshot_chrome_browser_instance_ids(self, force: bool = False) -> dict[str, str | None]:
+        """Read all configured Chrome process identities in one local OS process scan."""
+        now = time.monotonic()
+        if (not force and self._chrome_snapshot_cache_at
+                and now - self._chrome_snapshot_cache_at <= 2.5):
+            return dict(self._chrome_snapshot_cache)
+
+        by_port: dict[int, list[str]] = {
+            int(profile["port"]): [] for profile in self.profiles
+        }
+        port_to_name = {
+            int(profile["port"]): str(profile["name"]) for profile in self.profiles
+        }
+        markers = {port: f"--remote-debugging-port={port}" for port in by_port}
+
+        # One psutil iteration for every configured profile; no per-profile
+        # process_iter calls, subprocess launches, or CDP/network probes.
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+                try:
+                    info = proc.info
+                    process_name = str(info.get("name") or "").casefold()
+                    if process_name and "chrome" not in process_name:
+                        continue
+                    cmdline = info.get("cmdline") or []
+                    if not cmdline:
+                        continue
+                    joined = " ".join(str(part) for part in cmdline)
+                    for port, marker in markers.items():
+                        if marker in joined:
+                            created = info.get("create_time")
+                            if created is None:
+                                created = proc.create_time()
+                            by_port[port].append(f'{int(info["pid"])}@{float(created):.3f}')
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, TypeError, ValueError):
+                    continue
+                except Exception:
+                    continue
+        except Exception as exc:
+            log.debug("[Flow Account] Chrome process snapshot failed: %s", exc)
+
+        snapshot = {
+            port_to_name[port]: "|".join(sorted(tokens)) or None
+            for port, tokens in by_port.items()
+        }
+        self._chrome_snapshot_cache = snapshot
+        self._chrome_snapshot_cache_at = time.monotonic()
+        return dict(snapshot)
+
+    def _browser_instance_id(self, profile: dict[str, Any]) -> str | None:
+        """Return the cached identity from the single batched Chrome process snapshot."""
+        return self._snapshot_chrome_browser_instance_ids().get(str(profile["name"]))
 
     def _read_usage_document(self) -> dict[str, Any]:
         try:
@@ -7198,10 +7334,11 @@ class FlowAccountManager:
         except Exception:
             self.round_number = 1
         changed = False
+        process_snapshot = self._snapshot_chrome_browser_instance_ids(force=True)
         for profile in self.profiles:
             name = profile["name"]
             state = self.states[name]
-            current_id = self._browser_instance_id(profile)
+            current_id = process_snapshot.get(name)
             record = records.get(name, {}) if isinstance(records.get(name, {}), dict) else {}
             saved_id = record.get("browser_instance_id")
             # Flow Agent quotas survive Python restarts. Recheck them immediately
@@ -7272,9 +7409,12 @@ class FlowAccountManager:
         except Exception as exc:
             log.warning("[Flow Account] Не удалось сохранить счётчики сессии: %s", exc)
 
-    def refresh_browser_session_identity(self, profile: dict[str, Any]) -> None:
+    def refresh_browser_session_identity(
+            self, profile: dict[str, Any], process_snapshot: dict[str, str | None] | None = None
+    ) -> None:
         name = profile["name"]
-        current_id = self._browser_instance_id(profile)
+        snapshot = process_snapshot if process_snapshot is not None else self._snapshot_chrome_browser_instance_ids()
+        current_id = snapshot.get(name)
         prior_id = self.browser_instance_ids.get(name)
         if current_id != prior_id:
             state = self.states[name]
@@ -7354,25 +7494,35 @@ class FlowAccountManager:
     async def choose_profile(self, kind: str, preferred: str | None = None) -> dict[str, Any]:
         async with self.lock:
             now = time.time()
-            # Recover cooldown states after their timer has expired.
+            # Expired cooldowns are pure in-memory state transitions. They must not
+            # trigger process enumeration for every configured Chrome profile.
             for configured_profile in self.profiles:
-                self.refresh_browser_session_identity(configured_profile)
                 state = self.states[configured_profile["name"]]
                 if state.status == "PAUSED" and state.paused_until <= now:
                     state.status = "READY"
                     state.last_error = ""
 
-            # Keep the currently active browser until it reaches its limit.
+            # Fast path: while the active profile remains eligible, refresh only its
+            # process identity. This is backed by a 2.5s batched snapshot cache.
             if self.active_profile_name:
                 active = self.profile_by_name(self.active_profile_name)
+                self.refresh_browser_session_identity(active)
+                active_state = self.states[self.active_profile_name]
                 if (
                         self.can_do(active, kind)
                         and not self.media_quota_reached(self.active_profile_name, kind)
-                        and self.states[self.active_profile_name].paused_until <= time.time()
-                        and self.states[self.active_profile_name].status in {"READY", "WORKING"}
+                        and active_state.paused_until <= now
+                        and active_state.status in {"READY", "WORKING"}
                 ):
-                    self.states[self.active_profile_name].status = "WORKING"
+                    active_state.status = "WORKING"
                     return active
+
+            # We are switching away from the active profile (or have no active one).
+            # Reconcile all identities from ONE process snapshot before quota selection,
+            # preserving restart counter resets and persistent round_usage quotas.
+            process_snapshot = self._snapshot_chrome_browser_instance_ids()
+            for configured_profile in self.profiles:
+                self.refresh_browser_session_identity(configured_profile, process_snapshot)
 
             candidates = self.available_profiles(kind)
             if not candidates:
@@ -7411,6 +7561,7 @@ class FlowAccountManager:
                                                                 lambda *_: None)("name")
                             if self.active_controller is not None and active_controller_profile == name:
                                 await self.active_controller.disconnect(close_chrome=True)
+                                self._invalidate_chrome_snapshot_cache()
                                 self.active_controller = None
                                 self.active_profile_name = None
                             else:
@@ -7512,6 +7663,7 @@ class FlowAccountManager:
                         preferred, chosen["name"],
                     )
 
+            self.refresh_browser_session_identity(chosen, process_snapshot)
             self.active_profile_name = chosen["name"]
             self.states[chosen["name"]].status = "WORKING"
             return chosen
@@ -7619,6 +7771,7 @@ class FlowAccountManager:
             log.info("[Flow Quota Check] Проверяю, снял ли Flow лимит с %s (без отправки промпта).", name)
             try:
                 await controller.connect(profile)
+                self._invalidate_chrome_snapshot_cache()
                 # A freshly opened Flow page can briefly be blank or only partially hydrated.
                 # Do not declare a quota cleared merely because its banner was absent on the
                 # first DOM snapshot. Recheck the banner repeatedly and require the Agent editor
@@ -7678,12 +7831,14 @@ class FlowAccountManager:
                     await controller.disconnect(close_chrome=True)
                 except Exception:
                     pass
+                self._invalidate_chrome_snapshot_cache()
                 # connect() can fail before assigning controller.profile even if it
                 # launched Chrome; ensure the quarantined browser is closed either way.
                 try:
                     await asyncio.to_thread(close_chrome_profile_process, profile)
                 except Exception:
                     pass
+                self._invalidate_chrome_snapshot_cache()
         return recovered
 
     async def wait_for_quota_reset(self, playwright, kind: str) -> bool:
@@ -8192,6 +8347,7 @@ class FlowController:
         )
 
     async def connect(self, profile: dict[str, Any]) -> None:
+        self.account_manager._invalidate_chrome_snapshot_cache()
         port = int(profile["port"])
         profile_name = profile["name"]
         user_data_dir = profile["user_data_dir"]
@@ -8208,6 +8364,7 @@ class FlowController:
                 raise FlowTechnicalError(f"CDP {port} недоступен и AUTO_LAUNCH_CHROME=False")
 
             launch_chrome_profile(profile)
+            self.account_manager._invalidate_chrome_snapshot_cache()
             if not wait_for_cdp(port, 35):
                 raise FlowTechnicalError(f"Chrome {profile_name} не поднял CDP {port}")
 
@@ -8300,9 +8457,11 @@ class FlowController:
                 await browser.close()
             except Exception:
                 pass
+            self.account_manager._invalidate_chrome_snapshot_cache()
 
         if close_chrome and profile is not None:
             await asyncio.to_thread(close_chrome_profile_process, profile)
+            self.account_manager._invalidate_chrome_snapshot_cache()
 
     async def body_text(self) -> str:
         try:
@@ -11321,10 +11480,12 @@ async def generate_flow_with_failover(
                     await controller.disconnect(close_chrome=True)
                 except Exception:
                     pass
+                manager._invalidate_chrome_snapshot_cache()
             controller = FlowController(playwright, manager)
             manager.active_controller = controller
             try:
                 await controller.connect(profile)
+                manager._invalidate_chrome_snapshot_cache()
                 manager.refresh_browser_session_identity(profile)
             except FlowSuspiciousActivityError as e:
                 manager.mark_suspicious_activity(profile["name"], str(e))
