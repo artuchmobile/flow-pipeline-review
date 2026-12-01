@@ -379,7 +379,7 @@ TRANSITION_DURATION_RANGE = (0.25, 0.40)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-fadeblack-v1"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-whip-zoom-dissolve-fadeblack-v2"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
 SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v79-short-scenes"
 USE_DYNAMIC_SLIDE_INTERVALS = True
@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v19-camera-choreography-comic-panels"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v20-camera-choreography-comic-panels"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -434,7 +434,7 @@ ENABLE_BACKGROUND_MUSIC = False
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-11-28-stage4-chapters-micro-sfx-v1"
+STAGE4_VERSION = "2026-12-01-stage4-dynamic-transitions-micro-sfx-v2"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -5712,6 +5712,9 @@ You are an elite visual director working in this selected style: {visual_style_d
 Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
 Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
 
+OPENING 15-SECOND HOOK RULE:
+The first one or two clips (00:00–00:16) must immediately earn attention by visibly presenting the key person, animal, object, conflict, or striking contrast already established in the opening narration. Do not spend these first 16 seconds on an anonymous empty landscape or repeated CAST=NONE establishing shots when the words have already introduced a concrete hero, animal, conflict, or meaningful object. Show only what the words in that shot have actually introduced; never invent a character or reveal a later event early. Apply the required CAST classification exactly, and keep every visible mouth closed and still.
+
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
 Do not illustrate the whole opening in every shot. Do not use information from later narration before it is spoken.
@@ -5758,7 +5761,7 @@ Return ONLY a valid JSON array containing exactly {shot_count} objects. Every ob
 Example shape:
 [
   {{"shot": 1, "cast": "NONE", "prompt": "..."}},
-  {{"shot": 2, "cast": "NONE", "prompt": "..."}},
+  {{"shot": 2, "cast": "PROTAGONIST", "prompt": "..."}},
   {{"shot": 3, "cast": "PROTAGONIST", "prompt": "..."}},
   {{"shot": 4, "cast": "NONE", "prompt": "..."}},
   {{"shot": 5, "cast": "SUPPORTING", "prompt": "..."}},
@@ -6674,9 +6677,12 @@ def get_clickable_thumbnail_prompt(story_text: str, title: str, target_lang: str
     res = call_text_api(
         f"Create ONE compelling, high-click-through YouTube documentary thumbnail prompt in this selected style: "
         f"{visual_style_description('thumbnail')}. Video title: {title[:180]!r}. "
-        "Use the story excerpt below to identify its most distinctive real conflict, discovery, choice, or psychological insight. "
-        "Show one instantly readable focal subject and a strong visual contrast; dramatic but credible lighting; vivid, clear composition; "
-        "the image must be accurate to the story and must not imply events or outcomes that are not in the narration. "
+        f"OPENING HOOK (first 15 seconds): {(story_text or '')[:700]!r}. "
+        "Use the opening hook as the visual promise of the thumbnail; do not reveal later outcomes. "
+        "Select this deterministic composition blueprint: "
+        f"{['1) Emotional close-up of the hero in a frame third, with a contrasting background.', '2) Scale contrast: a small hero before an imposing figure, object, or force of nature.', '3) Over-the-shoulder view from the hero toward the key discovery or rival.', '4) A crisp symbolic object in the foreground with the hero reacting in the midground.', '5) Low camera angle with a dramatic backlit silhouette.', '6) Medium shot capturing a decisive choice or interaction.'][int(hashlib.sha256((str(title) + str(excerpt[:300])).encode('utf-8')).hexdigest()[:8], 16) % 6]}. "
+        "Show one instantly readable focal subject and strong visual contrast; dramatic but credible lighting. "
+        "Never invent characters or imply events/outcomes absent from the narration. "
         f"{visual_style_rules('thumbnail')} Textless, no logos/watermarks/borders, max 45 words.\n\nSTORY EXCERPT:\n{excerpt}"
     )
     if not res:
@@ -13628,9 +13634,10 @@ def _render_parallax_slide_impl(
     comic_background = None
     comic_shadow_mask = None
     comic_shadow_black = None
+    comic_shadow_keep = None
     comic_panel_width = int(round(output_w * 0.85))
     comic_panel_height = int(round(output_h * 0.85))
-    comic_shadow_pad = 34
+    comic_shadow_pad = 54
     if motion_mode == "comic_panel_pop":
         try:
             previous_image = _cv2_read_unicode(
@@ -13652,13 +13659,16 @@ def _render_parallax_slide_impl(
                 (comic_shadow_pad + comic_panel_width - 1, comic_shadow_pad + comic_panel_height - 1),
                 150, thickness=-1,
             )
-            comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=18.0)
+            comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=24.0)
+            blur_mask_0_to_1 = comic_shadow_mask.astype(np.float32) / 255.0
+            comic_shadow_keep = (1.0 - (blur_mask_0_to_1 * 0.56)).astype(np.float32)
             comic_shadow_black = np.zeros((shadow_h, shadow_w, 3), dtype=np.uint8)
         except Exception:
             motion_mode = "punch_in_drift"
             comic_background = None
             comic_shadow_mask = None
             comic_shadow_black = None
+            comic_shadow_keep = None
     focus_x = canvas_w * 0.5
     focus_y = canvas_h * 0.5
     if motion_mode == "two_phase_beat":
@@ -13822,7 +13832,8 @@ def _render_parallax_slide_impl(
                     flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT101,
                 )
 
-                entry_u = min(1.0, max(0.0, t / 0.40))
+                elapsed_sec = frame_idx / max(1.0, float(fps))
+                entry_u = min(1.0, max(0.0, elapsed_sec / 0.42))
                 if entry_u <= 0.75:
                     panel_scale = 0.86 + 0.16 * (1.0 - (1.0 - entry_u / 0.75) ** 3)
                 else:
@@ -13845,7 +13856,7 @@ def _render_parallax_slide_impl(
                 panel = cv2.copyMakeBorder(
                     panel, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(28, 28, 28)
                 )
-                angle = comic_tilt * (1.0 - entry_ease)
+                angle = (-2.8 if comic_tilt < 0 else 2.8) * (1.0 - entry_ease)
                 rotated_w = panel.shape[1]
                 rotated_h = panel.shape[0]
                 panel_matrix = cv2.getRotationMatrix2D(
@@ -13858,17 +13869,15 @@ def _render_parallax_slide_impl(
                 )
                 center_x = output_w * 0.5 + entry_dx
                 center_y = output_h * 0.5 + entry_dy
-                shadow_x = int(round(center_x - (comic_panel_width + comic_shadow_pad * 2) * 0.5))
-                shadow_y = int(round(center_y - (comic_panel_height + comic_shadow_pad * 2) * 0.5))
+                shadow_x = int(round(center_x - (comic_panel_width + comic_shadow_pad * 2) * 0.5 + 6))
+                shadow_y = int(round(center_y - (comic_panel_height + comic_shadow_pad * 2) * 0.5 + 10))
                 shadow_h, shadow_w = comic_shadow_mask.shape
                 sx0, sy0 = max(0, shadow_x), max(0, shadow_y)
                 sx1, sy1 = min(output_w, shadow_x + shadow_w), min(output_h, shadow_y + shadow_h)
                 if sx1 > sx0 and sy1 > sy0:
-                    mask_roi = comic_shadow_mask[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
-                    black_roi = comic_shadow_black[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
+                    keep_roi = comic_shadow_keep[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
                     background_roi = composite[sy0:sy1, sx0:sx1]
-                    darkened_roi = cv2.addWeighted(background_roi, 0.62, black_roi, 0.38, 0.0)
-                    cv2.copyTo(darkened_roi, mask_roi, background_roi)
+                    background_roi[:] = (background_roi.astype(np.float32) * keep_roi[:, :, None]).astype(np.uint8)
 
                 card_x = int(round(center_x - rotated_w * 0.5))
                 card_y = int(round(center_y - rotated_h * 0.5))
@@ -14870,7 +14879,9 @@ def _render_crossfade_group(
         filters.append(
             f"[{i}:v]tpad=start_mode=clone:start_duration={transition:.3f},fps={FPS},settb=AVTB,format=yuv420p[p{i}]")
         next_label = f"xf{i}"
-        kind = "fadeblack" if str(spec.get("type", "dissolve")) == "fadeblack" else "fade"
+        kind = {"whip_left": "smoothleft", "whip_right": "smoothright",
+                "zoom_punch": "zoomin", "dissolve": "fade", "fadeblack": "fadeblack"}.get(
+                    str(spec.get("type", "dissolve")).lower(), "fade")
         offset = max(0.0, accumulated_duration - transition)
         filters.append(
             f"[{current_label}][p{i}]xfade=transition={kind}:duration={transition:.3f}:offset={offset:.3f}[{next_label}]")
@@ -14919,6 +14930,14 @@ def _render_crossfade_group(
                 encoder, exc, stderr_tail or "<empty>",
             )
     temp_output.unlink(missing_ok=True)
+    special_types = {"whip_left", "whip_right", "zoom_punch"}
+    if any(str((item or {}).get("type", "")).lower() in special_types for item in transitions):
+        fallback_specs = [dict(item or {}) for item in transitions]
+        for item in fallback_specs:
+            if str(item.get("type", "")).lower() in special_types:
+                item["type"] = "dissolve"
+        log.warning("[Transitions] Retrying unsupported dynamic xfade as fade before hard-cut fallback")
+        return _render_crossfade_group(input_paths, durations, output_path, temp_dir, preserve_audio, fallback_specs)
     return False
 
 
@@ -14969,7 +14988,7 @@ def concatenate_videos(
         for item in slides:
             current.append(item)
             boundary = spec_after(item[0]) if item[0] < last_source_index else {"type": "cut", "duration": 0.0}
-            if boundary["type"] in {"dissolve", "fadeblack"} and boundary["duration"] > 0:
+            if boundary["type"] in {"dissolve", "fadeblack", "whip_left", "whip_right", "zoom_punch"} and boundary["duration"] > 0:
                 run_path = current[0][1] if len(
                     current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
                 if len(current) > 1:
@@ -15394,11 +15413,12 @@ def apply_micro_sfx_to_video(
     if duration is None:
         return False
     pulse_duration = max(0.20, min(0.60, float(MICRO_SFX_DURATION)))
-    gain = max(0.0, min(0.08, float(MICRO_SFX_GAIN)))
+    gain = max(0.0, min(0.04, float(MICRO_SFX_GAIN)))
     frequency = max(35, min(120, int(MICRO_SFX_FREQUENCY)))
     pulses = []
+    last_pulse_time = -1e9
     for raw_time in sorted(set(round(float(value), 3) for value in event_times)):
-        if raw_time < 15.0 or duration - raw_time < 15.0:
+        if raw_time < 15.0 or duration - raw_time < 15.0 or raw_time - last_pulse_time < 22.0:
             continue
         end_time = min(duration - 0.02, raw_time + pulse_duration)
         actual_span = end_time - raw_time
@@ -15408,6 +15428,7 @@ def apply_micro_sfx_to_video(
             f"if(between(t,{raw_time:.3f},{end_time:.3f}),"
             f"sin(PI*(t-{raw_time:.3f})/{actual_span:.3f}),0)"
         )
+        last_pulse_time = raw_time
     if not pulses:
         return False
     envelope = "+".join(pulses)
@@ -17154,6 +17175,11 @@ def find_project_preview(folder: Path) -> Path | None:
                         score += _preview_visual_quality_score(candidate)
                         if is_scene_image:
                             score += 7.0
+                            scene_match = re.fullmatch(r"scene[_-]?(\d+)", stem)
+                            if scene_match:
+                                scene_number = int(scene_match.group(1))
+                                early_hook_bonus = {1: 18.0, 2: 15.0, 3: 12.0, 4: 10.0}
+                                score += early_hook_bonus.get(scene_number, 0.0)
                         generic_images.append((score, size, float(-len(rel.parts)), candidate))
                     except Exception:
                         continue
@@ -18382,22 +18408,35 @@ async def process_project(
                 scene_record["transition_dur"] = 0.0
                 continue
             next_scene = main_clips[scene_idx + 1]
-            if not bool(next_scene.get("scene_break", False)):
+            pause = float(next_scene.get("pause_before", 0.0) or 0.0)
+            next_start = float(next_scene.get("start", 0.0) or 0.0)
+            if str(next_scene.get("motion_mode", "")).lower() == "comic_panel_pop":
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
-            scene_break_count += 1
-            pause = float(next_scene.get("pause_before", 0.0) or 0.0)
-            next_start = float(next_scene.get("start", 0.0) or 0.0)
             fadeblack_allowed = scene_idx - last_fadeblack_scene >= 4 and next_start - last_fadeblack_time >= 50.0
-            if pause >= 0.8 and fadeblack_allowed:
+            if bool(next_scene.get("scene_break", False)):
+                scene_break_count += 1
+            if bool(next_scene.get("scene_break", False)) and pause >= 0.8 and fadeblack_allowed:
                 scene_record["transition_out"] = "fadeblack"
-                scene_record["transition_dur"] = round(random.uniform(0.45, 0.55), 3)
+                scene_record["transition_dur"] = round(random.uniform(0.45, 0.50), 3)
                 last_fadeblack_scene = scene_idx
                 last_fadeblack_time = next_start
             else:
-                scene_record["transition_out"] = "dissolve"
-                scene_record["transition_dur"] = round(random.uniform(0.35, 0.45), 3)
+                pattern = ("cut", "cut", "whip_left", "cut", "zoom_punch", "cut", "whip_right", "cut", "dissolve", "cut")
+                transition_type = pattern[scene_idx % len(pattern)]
+                previous_type = str(main_clips[scene_idx - 1].get("transition_out", "")) if scene_idx > 0 else ""
+                if transition_type == previous_type:
+                    transition_type = "whip_left" if transition_type == "cut" else "cut"
+                scene_record["transition_out"] = transition_type
+                if transition_type in {"whip_left", "whip_right"}:
+                    scene_record["transition_dur"] = round(0.26 + (scene_idx % 7) * 0.01, 3)
+                elif transition_type == "zoom_punch":
+                    scene_record["transition_dur"] = round(0.28 + (scene_idx % 7) * 0.01, 3)
+                elif transition_type == "dissolve":
+                    scene_record["transition_dur"] = round(0.38 + (scene_idx % 7) * 0.01, 3)
+                else:
+                    scene_record["transition_dur"] = 0.0
 
         state.data["main_clips"] = main_clips
 
@@ -18413,15 +18452,22 @@ async def process_project(
                 except (TypeError, ValueError, AttributeError):
                     continue
         for scene_record in main_clips:
-            if str(scene_record.get("transition_out", "cut")).lower() == "fadeblack":
+            if str(scene_record.get("transition_out", "cut")).lower() in {"fadeblack", "whip_left", "whip_right", "zoom_punch"}:
                 try:
                     boundary = float(scene_record.get("end", 0.0) or 0.0)
                     transition_duration = float(scene_record.get("transition_dur", 0.0) or 0.0)
                     event_time = boundary - max(0.0, transition_duration) * 0.5
                     if 15.0 < event_time < audio_duration - 15.0:
-                        sfx_events.append(round(event_time, 3))
+                        transition_name = str(scene_record.get("transition_out", "")).lower()
+                        include_sfx = transition_name == "fadeblack" or (
+                            int(hashlib.sha256(f"{scene_record.get('start', 0)}:{scene_record.get('end', 0)}".encode()).hexdigest()[:2], 16) % 3 == 0)
+                        if include_sfx:
+                            sfx_events.append(round(event_time, 3))
                 except (TypeError, ValueError):
                     continue
+        unique_sfx_events = sorted(set(sfx_events))
+        sfx_events = [event for index, event in enumerate(unique_sfx_events)
+                      if index == 0 or event - unique_sfx_events[index - 1] >= 22.0]
         stage4_signature_payload = {
             "timeline": timeline_signature,
             "chapters": chapter_plan,
@@ -19658,6 +19704,21 @@ async def process_project(
         state.data["story_text_delivery"] = str(story_text_target.resolve())
         state.save()
         log.info("✅ [Story Delivery] Текст истории сохранён рядом с финальным видео: %s", story_text_target)
+        try:
+            description_text = call_text_api(
+                f"Write a compact YouTube description in {narration_language_name(project_lang)}. "
+                "Give 2-3 lively spoiler-free teaser sentences based only on the title and opening premise, "
+                "then a concise transparent creator note stating that the script, editing, and visual adaptation "
+                "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
+                "Return only the description text. "
+                f"TITLE: {title[:240]}\\nOPENING: {story_body_for_delivery[:1200]}"
+            )
+            if description_text:
+                description_path = final_render_dir / "YouTube_Description.txt"
+                description_path.write_text(description_text.strip() + "\\n", encoding="utf-8")
+                log.info("[Story Delivery] YouTube description saved: %s", description_path)
+        except Exception as description_exc:
+            log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
 
         # Character references and character_bible are internal production assets, not deliverables.
         # Remove stale copies from previous pipeline versions, without touching source-project assets.
