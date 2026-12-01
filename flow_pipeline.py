@@ -5779,6 +5779,16 @@ Example shape:
                         break
             if isinstance(data, dict) and shot_count == 1:
                 data = [data]
+            elif isinstance(data, dict):
+                object_shots = list(data.values())
+                if object_shots and all(
+                    isinstance(item, dict) and "prompt" in item for item in object_shots
+                ):
+                    data = object_shots
+            if not isinstance(data, list):
+                raise ValueError("Storyboard JSON must contain an array of shots or an object of shot records")
+            if len(data) != shot_count:
+                raise ValueError(f"Storyboard contains {len(data)} shots; expected {shot_count}")
             if isinstance(data, list) and len(data) == shot_count:
                 # Respect the model's explicit shot IDs instead of assuming its
                 # JSON array order can never be shuffled.
