@@ -4395,7 +4395,10 @@ def _character_alias_candidates(
         "grandfather", "grandmother", "old man", "old woman", "donkey", "dog",
         "cat", "wolf", "bear", "мать", "отец", "сын", "брат", "сестра", "жена",
         "муж", "мальчик", "старик", "старуха", "осёл", "осел", "собака", "кот",
-        "волк", "медведь",
+        "волк", "медведь", "ослик", "лошадка", "собачка", "мальчишка",
+        "девушка", "старушка", "дедушка", "бабушка", "подросток", "юноша",
+        "всадник", "rider", "horseman", "stranger", "villager", "peasant",
+        "kid", "lad", "lass",
     }
     generic = {_normalize_character_match_text(value).casefold() for value in generic}
     entries = all_entries or [entry]
@@ -5604,6 +5607,77 @@ def _format_intro_timecode(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
+def _repair_intro_storyboard_json(raw: str) -> Any:
+    """Parse an LLM storyboard JSON array/object after repairing common formatting defects."""
+    source = str(raw or "").strip().lstrip("\ufeff")
+    source = re.sub(r"^\s*\x60{3}(?:json)?\s*", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*\x60{3}\s*$", "", source)
+
+    # Extract the first complete top-level JSON array or object, ignoring prose.
+    start = next((i for i, char in enumerate(source) if char in "[{"), -1)
+    if start < 0:
+        raise ValueError("LLM response does not contain a JSON array or object")
+    opening = source[start]
+    closing = "]" if opening == "[" else "}"
+    depth = 0
+    in_string = False
+    escaped = False
+    end = None
+    for index in range(start, len(source)):
+        char = source[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None:
+        raise ValueError("LLM response contains an unterminated JSON container")
+
+    candidate = source[start:end]
+    repaired_chars: list[str] = []
+    in_string = False
+    escaped = False
+    for char in candidate:
+        if in_string:
+            if escaped:
+                repaired_chars.append(char)
+                escaped = False
+            elif char == "\\":
+                repaired_chars.append(char)
+                escaped = True
+            elif char == '"':
+                repaired_chars.append(char)
+                in_string = False
+            elif ord(char) < 32:
+                repaired_chars.append({
+                    "\n": "\\n", "\r": "\\r", "\t": "\\t"
+                }.get(char, f"\\u{ord(char):04x}"))
+            else:
+                repaired_chars.append(char)
+        else:
+            repaired_chars.append(char)
+            if char == '"':
+                in_string = True
+
+    candidate = re.sub(r",\s*([}\]])", r"\1", "".join(repaired_chars))
+    try:
+        return json.loads(candidate)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return json.loads(candidate, strict=False)
+
+
 def generate_intro_storyboard_gemini(
         opening_text: str,
         characters: dict[str, Any] | None = None,
@@ -5697,10 +5771,15 @@ Example shape:
     res = call_text_api(prompt)
     if res:
         try:
-            match = re.search(r"\[.*\]", res, re.DOTALL)
-            if match:
-                data = json.loads(match.group(0))
-                if isinstance(data, list) and len(data) == shot_count:
+            data = _repair_intro_storyboard_json(res)
+            if isinstance(data, dict):
+                for key in ("shots", "storyboard", "frames", "clips", "prompts"):
+                    if isinstance(data.get(key), list):
+                        data = data[key]
+                        break
+            if isinstance(data, dict) and shot_count == 1:
+                data = [data]
+            if isinstance(data, list) and len(data) == shot_count:
                     # Respect the model's explicit shot IDs instead of assuming its
                     # JSON array order can never be shuffled.
                     ordered_data: list[dict[str, Any] | None] = [None] * shot_count
@@ -5745,7 +5824,10 @@ Example shape:
                         })
                     return normalized
         except Exception as exc:
-            log.warning("[Intro] Не удалось разобрать раскадровку из восьми кадров: %s", exc)
+            log.warning(
+                "[Intro] Не удалось разобрать раскадровку из %s кадров: %s",
+                shot_count, exc,
+            )
 
     # Deterministic fallback remains tied to the exact narration windows. It no longer
     # creates a generic establishing montage that can contradict the spoken words.
@@ -6317,8 +6399,8 @@ CLIPS:
             before = str(context.get("before", "") or "")
             after = str(context.get("after", "") or "")
             mode, description = parsed[global_index]
-            if mode == "NONE" and _scene_requires_visible_person(current, before, after, character_bible):
-                corrected_mode = _infer_scene_cast_mode(current, before, after, character_bible)
+            if mode == "NONE" and _scene_requires_visible_person(current, "", "", character_bible):
+                corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
                 log.warning(
                     "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
                     clip_number, corrected_mode,
@@ -7369,7 +7451,10 @@ class FlowAccountManager:
                 and now - self._chrome_snapshot_cache_at <= 2.5):
             return dict(self._chrome_snapshot_cache)
 
-        by_port: dict[int, list[str]] = {
+        by_port: dict[int, list[tuple[float, int]]] = {
+            int(profile["port"]): [] for profile in self.profiles
+        }
+        fallback_by_port: dict[int, list[tuple[float, int]]] = {
             int(profile["port"]): [] for profile in self.profiles
         }
         port_to_name = {
@@ -7395,7 +7480,15 @@ class FlowAccountManager:
                             created = info.get("create_time")
                             if created is None:
                                 created = proc.create_time()
-                            by_port[port].append(f'{int(info["pid"])}@{float(created):.3f}')
+                            identity = (float(created), int(info["pid"]))
+                            # Ignore transient renderer/GPU/utility/crashpad children.
+                            has_process_type = any(
+                                str(part).lstrip().startswith("--type=") for part in cmdline
+                            )
+                            if has_process_type:
+                                fallback_by_port[port].append(identity)
+                            else:
+                                by_port[port].append(identity)
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, TypeError, ValueError):
                     continue
                 except Exception:
@@ -7403,10 +7496,14 @@ class FlowAccountManager:
         except Exception as exc:
             log.debug("[Flow Account] Chrome process snapshot failed: %s", exc)
 
-        snapshot = {
-            port_to_name[port]: "|".join(sorted(tokens)) or None
-            for port, tokens in by_port.items()
-        }
+        snapshot = {}
+        for port, name in port_to_name.items():
+            identities = by_port[port]
+            if not identities and fallback_by_port[port]:
+                # Edge case: only child processes were visible for this port.
+                identities = [min(fallback_by_port[port])]
+            tokens = [f"{pid}@{created:.3f}" for created, pid in sorted(identities)]
+            snapshot[name] = "|".join(tokens) or None
         self._chrome_snapshot_cache = snapshot
         self._chrome_snapshot_cache_at = time.monotonic()
         return dict(snapshot)
@@ -18601,12 +18698,12 @@ async def process_project(
                 # Only the visible-shot prompt/shot plan determine who appears in this image.
                 # Do not use narration before/after or the already augmented full generation prompt:
                 # those may mention people who are not in an object-only close-up.
+                cast_mode = _scene_cast_mode(scene_plan_for_effect)
                 scene_reference_images = references_for_scene(
                     analysis.get("character_bible", {}),
+                    f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
-                    scene_plan_for_effect,
                 )
-                cast_mode = _scene_cast_mode(scene_plan_for_effect)
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
                     generation_prompt = (
