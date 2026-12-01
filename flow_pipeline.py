@@ -18539,6 +18539,7 @@ async def process_project(
                 "media_type": str(old.get("media_type", "image") or "image"),
                 "video_insert_assigned": bool(old.get("video_insert_assigned", False)),
                 "previous_media_type": str(old.get("media_type", "image") or "image"),
+                "previous_timeline_signature": str(old.get("timeline_signature", "") or ""),
                 "transition_out": "cut",
                 "transition_dur": 0.0,
                 "pause_before": float(semantic_by_index[idx].get("pause_before", 0.0) or 0.0),
@@ -18787,8 +18788,10 @@ async def process_project(
             # narrative re-selection. Never reuse the previous medium's MP4 as-is.
             for media_record in state.data["main_clips"]:
                 previous_type = str(media_record.pop("previous_media_type", "image") or "image")
+                previous_timeline = str(media_record.pop("previous_timeline_signature", "") or "")
                 current_type = str(media_record.get("media_type", "image") or "image")
-                if previous_type != current_type:
+                timeline_changed = bool(previous_timeline and previous_timeline != timeline_signature)
+                if previous_type != current_type or timeline_changed:
                     stale_output = Path(str(media_record.get("output_path", "") or ""))
                     if stale_output.is_file():
                         stale_output.unlink(missing_ok=True)
@@ -18802,6 +18805,7 @@ async def process_project(
             state.save()
         for scene_record in state.data.get("main_clips", []):
             scene_record.pop("previous_media_type", None)
+            scene_record.pop("previous_timeline_signature", None)
         # Veo clips should enter and leave on clean cuts; retain semantic fade-to-black breaks.
         for transition_index, transition_record in enumerate(state.data.get("main_clips", [])[:-1]):
             following_record = state.data["main_clips"][transition_index + 1]
