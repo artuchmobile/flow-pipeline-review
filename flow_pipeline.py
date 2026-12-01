@@ -13383,7 +13383,7 @@ def _scene_whisper_beat_offset(
                         candidates.append((boundary, gap, abs(boundary - midpoint)))
                 if re.search(r"[.!?…][\"'»)]*$", word_text.strip()):
                     candidates.append((word_end, 0.0, abs(word_end - midpoint)))
-        elif re.search(r"[.!?…][\"'»)]*$", str(segment.get("text", "")).strip()):
+        if re.search(r"[.!?…][\"'»)]*$", str(segment.get("text", "")).strip()):
             candidates.append((seg_end, 0.0, abs(seg_end - midpoint)))
         if segment_index + 1 < len(ordered_segments):
             next_start = ordered_segments[segment_index + 1][0]
