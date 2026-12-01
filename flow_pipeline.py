@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v23-calm-duration-zoom-smooth-beat"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v24-calm-pan-tts-5000-stabilized"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -403,15 +403,15 @@ PARALLAX_DEPTH_CONTRAST = 1.22  # modestly expand relative foreground/background
 PARALLAX_DISPLACEMENT_X = 56.0
 PARALLAX_DISPLACEMENT_Y = 28.0
 PARALLAX_ZOOM_AMOUNT = 0.225
-PARALLAX_PAN_AMOUNT_X = 30.0
-PARALLAX_PAN_AMOUNT_Y = 10.0
+PARALLAX_PAN_AMOUNT_X = 16.0
+PARALLAX_PAN_AMOUNT_Y = 5.0
 PARALLAX_LIVING_DEPTH_STRENGTH = 0.34
 PARALLAX_GENERAL_DEPTH_STRENGTH = 0.90
 PARALLAX_LANDSCAPE_DEPTH_STRENGTH = 1.12
 # Gentle, one-way yaw-like depth shift applied on top of zoom. These are deliberately
 # small because a single photo has no information about surfaces hidden behind objects.
-PARALLAX_CAMERA_TURN_X = 15.0
-PARALLAX_CAMERA_TURN_Y = 4.0
+PARALLAX_CAMERA_TURN_X = 8.0
+PARALLAX_CAMERA_TURN_Y = 2.0
 # One-direction motion profiles: push-in, pull-out, side pass, diagonal/orbit-like pass.
 # The side/orbit-like modes are still a 2.5D approximation, not a true 3D reconstruction.
 
@@ -1632,16 +1632,15 @@ def get_channel_tts_voice(channel_name: str) -> str:
     return GEMINI_VOICE_NAME
 
 
-# Keep narration requests sentence-aligned and preserve the stable 3000-character
-# Gemini TTS chunk size selected after voice-consistency listening tests.
-MAX_AUDIO_CHUNK_SIZE = 3000
+# Keep narration requests sentence-aligned while allowing up to 5000 characters per TTS chunk.
+MAX_AUDIO_CHUNK_SIZE = 5000
 TTS_MIN_ACTIVE_RATIO = 0.30
 TTS_MAX_CONTIGUOUS_SILENCE_S = 8.0
 
 # Gemini TTS edge-noise cleanup. Start trimming is adaptive (only if the first
 # samples look like low-level broadband hiss). Tail trimming is also adaptive and
 # never removes a fixed duration from every chunk, so spoken endings are preserved.
-TTS_EDGE_CLEANUP_VERSION = "adaptive-hiss-trim-v5-3000char-speech-compressor-silence-guard"
+TTS_EDGE_CLEANUP_VERSION = "adaptive-hiss-trim-v5-5000char-speech-compressor-silence-guard"
 TTS_EDGE_FRAME_MS = 5.0
 TTS_START_HISS_SCAN_MAX_MS = 50.0
 TTS_START_HISS_MIN_RUN_MS = 10.0
@@ -3441,31 +3440,30 @@ def audio_worker_gemini(q: Queue, chunk_list: list[str], chunk_dir: Path, retry_
 
 
 def master_voice_audio(input_wav: Path, output_wav: Path) -> bool:
-    """Master narration in one FFmpeg pass before Whisper transcription."""
+    """Apply the unified compressor/loudness master to the concatenated narration WAV."""
     if not input_wav.is_file():
         log.error("[Voice Master] Нет исходного аудио: %s", input_wav)
         return False
     ensure_directory(output_wav.parent)
     temp_output = output_wav.with_name(output_wav.stem + ".mastering.tmp.wav")
     temp_output.unlink(missing_ok=True)
-    pitch, tempo = random.uniform(*AUDIO_PITCH_JITTER), random.uniform(*AUDIO_TEMPO_JITTER)
-    ap1, ap2 = random.uniform(600.0, 950.0), random.uniform(2100.0, 2900.0)
-    eq1, eq2 = random.uniform(-0.8, 0.8), random.uniform(-0.8, 0.8)
-    chain = (f"aresample=44100,asetrate=44100*{pitch:.5f},aresample=44100,atempo={tempo / pitch:.5f},"
-             "highpass=f=65,lowpass=f=15000,"
-             f"allpass=f={ap1:.1f}:width_type=q:w=1.0,allpass=f={ap2:.1f}:width_type=q:w=1.0,"
-             f"equalizer=f=350:t=q:w=1.0:g={eq1:.3f},equalizer=f=3200:t=q:w=1.0:g={eq2:.3f},"
-             "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5")
-    fc = f"[0:a]{chain}[voice];anoisesrc=color=pink:sample_rate=44100:amplitude=0.0007[room];[voice][room]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[mix]"
-    cmd = [FFMPEG_BIN, "-y", "-i", str(input_wav), "-filter_complex", fc, "-map", "[mix]", "-vn", "-ar", "44100", "-ac",
-           "1", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
-           str(temp_output)]
+    audio_filter = (
+        "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:"
+        "knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5"
+    )
+    cmd = [
+        FFMPEG_BIN, "-y", "-i", str(input_wav),
+        "-af", audio_filter,
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
+        str(temp_output),
+    ]
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
         if not is_valid_audio(temp_output):
             raise RuntimeError("mastered WAV failed validation")
         temp_output.replace(output_wav)
-        log.info("[Voice Master] 44.1 kHz mono PCM готов; pitch=%.5f tempo=%.5f", pitch, tempo)
+        log.info("[Voice Master] 44.1 kHz mono PCM готов; compressor + loudnorm applied.")
         return True
     except Exception as exc:
         log.error("[Voice Master] Ошибка обработки %s: %s", input_wav.name, exc)
@@ -13568,6 +13566,7 @@ def choose_parallax_motion_profile(
         prev_modes: list[str] | None = None,
         has_prev_image: bool = False,
         beat_time_offset: float | None = None,
+        prev_pan_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Choose deterministic 2.5D movement; living subjects retain centered calibrated depth."""
     living, reason = scene_has_living_subject(record, scene_plan=scene_plan, characters=characters, image_path=None)
@@ -13595,20 +13594,40 @@ def choose_parallax_motion_profile(
     elif environment_scene:
         strength = 1.00
         zoom_amount = min(0.18, max(0.07, scene_seconds * rng.uniform(0.0135, 0.0170)))
-        pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
-        pan_multiplier = rng.uniform(0.45, 0.55)
     else:
         strength = 0.76
         zoom_amount = min(0.16, max(0.065, scene_seconds * rng.uniform(0.0125, 0.0155)))
-        pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
-        pan_multiplier = rng.uniform(0.45, 0.55)
-    pan_multiplier *= min(1.0, max(0.45, scene_seconds / 9.0))
+
+    # Avoid repeating the same horizontal direction family on adjacent rendered
+    # scenes. No vertical pan directions are selected; their movement stays subtle.
+    pan_options = ["left", "right", "diagonal_left", "diagonal_right", "center"]
+    previous_pan = str((prev_pan_dirs or [])[-1]).strip().lower() if prev_pan_dirs else ""
+    def _pan_family(value: str) -> str:
+        if value in {"left", "diagonal_left"}:
+            return "left"
+        if value in {"right", "diagonal_right"}:
+            return "right"
+        return "center" if value == "center" else value
+    previous_family = _pan_family(previous_pan)
+    available_pan_options = [
+        value for value in pan_options
+        if _pan_family(value) != previous_family
+    ] if previous_pan else list(pan_options)
+    if living:
+        pan_dir, pan_multiplier = "center", 0.0
+    else:
+        pan_dir = rng.choice(available_pan_options or pan_options)
+        if scene_seconds <= 6.0:
+            pan_multiplier = rng.uniform(0.20, 0.32)
+        else:
+            pan_multiplier = rng.uniform(0.35, 0.50)
+            pan_multiplier *= min(1.0, max(0.55, scene_seconds / 9.0))
     zoom_dir = str(forced_zoom_dir) if forced_zoom_dir in {"in", "out"} else rng.choice(["in", "out"])
     prior = list(prev_zooms or [])
     if forced_zoom_dir not in {"in", "out"} and len(prior) >= 2 and prior[-1] == prior[-2] == zoom_dir:
         zoom_dir = "out" if zoom_dir == "in" else "in"
     profile = "pull_out" if zoom_dir == "out" else "push_in"
-    turn_strength = rng.choice([0.62, 0.66, 0.70])
+    turn_strength = rng.choice([0.42, 0.48, 0.54])
     turn_direction = rng.choice([-1.0, 1.0])
 
     # A separate deterministic stream preserves the existing depth/zoom/pan choices.
@@ -13716,7 +13735,10 @@ def _render_parallax_slide_impl(
     # horizontal/vertical shift per depth layer, regardless of the scene category.
     # The low fixed amplitude and contrast-shaped depth map are meant to show
     # separation without relying on strong lateral camera panning.
-    turn_strength = max(0.0, min(1.0, float(turn_strength)))
+    turn_strength = max(0.0, min(0.58, float(turn_strength)))
+    scene_seconds = max(0.0, float(duration))
+    pan_cap = 0.32 if scene_seconds <= 6.0 else 0.55
+    pan_multiplier = min(pan_cap, max(0.0, float(pan_multiplier)))
     turn_dx = (depth_canvas - 0.5) * PARALLAX_CAMERA_TURN_X * turn_strength * (1.0 if turn_direction >= 0 else -1.0)
     turn_dy = (depth_canvas - 0.5) * PARALLAX_CAMERA_TURN_Y * turn_strength * (1.0 if turn_direction >= 0 else -1.0)
 
@@ -18921,6 +18943,7 @@ async def process_project(
         reserved_scene_output_paths = set(scene_output_path_owners)
 
         prev_motion_modes: list[str] = []
+        prev_pan_dirs: list[str] = []
         last_scene_image_path: Path | None = None
         for idx, record in enumerate(state.data["main_clips"]):
             previous_image_for_scene = last_scene_image_path
@@ -19176,6 +19199,9 @@ async def process_project(
                 cached_motion_mode = str(record.get("parallax_motion_mode", "") or "")
                 if cached_motion_mode:
                     prev_motion_modes.append(cached_motion_mode)
+                cached_pan_dir = str(record.get("parallax_pan_dir", "") or "").strip().lower()
+                if cached_pan_dir:
+                    prev_pan_dirs.append(cached_pan_dir)
                 state.save()
                 log.info(
                     "⏭️ [Resume] Scene %s/%s уже готова (render=%s).",
@@ -19498,6 +19524,7 @@ async def process_project(
                 prev_modes=prev_motion_modes,
                 has_prev_image=previous_image_path is not None,
                 beat_time_offset=beat_time_offset,
+                prev_pan_dirs=prev_pan_dirs,
             )
             motion_mode = str(motion_choice.get("motion_mode", "cinematic_breath"))
             record["parallax_motion_mode"] = motion_mode
@@ -19512,6 +19539,8 @@ async def process_project(
             parallax_strength = float(motion_choice["depth_strength"])
             zoom_dir = str(motion_choice["zoom_dir"])
             pan_dir = str(motion_choice["pan_dir"])
+            record["parallax_pan_dir"] = pan_dir
+            prev_pan_dirs.append(pan_dir)
             zoom_amount = float(motion_choice["zoom_amount"])
             pan_multiplier = float(motion_choice["pan_multiplier"])
             turn_strength = float(motion_choice["turn_strength"])
