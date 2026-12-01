@@ -5780,49 +5780,49 @@ Example shape:
             if isinstance(data, dict) and shot_count == 1:
                 data = [data]
             if isinstance(data, list) and len(data) == shot_count:
-                    # Respect the model's explicit shot IDs instead of assuming its
-                    # JSON array order can never be shuffled.
-                    ordered_data: list[dict[str, Any] | None] = [None] * shot_count
-                    for fallback_index, raw_item in enumerate(data, start=1):
-                        if not isinstance(raw_item, dict):
-                            raise ValueError("Storyboard item is not an object")
-                        try:
-                            shot_number = int(raw_item.get("shot", fallback_index))
-                        except (TypeError, ValueError):
-                            shot_number = fallback_index
-                        if not 1 <= shot_number <= shot_count or ordered_data[shot_number - 1] is not None:
-                            raise ValueError(f"Storyboard has invalid/duplicate shot number: {shot_number}")
-                        ordered_data[shot_number - 1] = raw_item
-                    if any(item is None for item in ordered_data):
-                        raise ValueError("Storyboard does not contain every shot number")
-                    data = [item for item in ordered_data if item is not None]
-                    normalized: list[dict[str, Any]] = []
-                    for index, item in enumerate(data, start=1):
-                        if not isinstance(item, dict) or not str(item.get("prompt", "")).strip():
-                            raise ValueError("Storyboard shot is missing a prompt")
-                        raw_prompt = str(item["prompt"]).strip()
-                        cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
-                        if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
-                            raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
-                        locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
-                                                                        max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
-                        locked_prompt = append_selected_visual_style(locked_prompt, "video")
-                        window = windows[index - 1] if windows else {}
-                        normalized.append({
-                            "shot": index,
-                            "cast": cast_mode,
-                            "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
-                            "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
-                            "narration_excerpt": str(window.get("text", "") or ""),
-                            "prompt": enforce_flow_intro_silent_visual_policy(
-                                enforce_flow_ambience_only_audio(
-                                    apply_visible_text_language_rule(
-                                        apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
-                                    )
-                                )
-                            ),
-                        })
-                    return normalized
+            # Respect the model's explicit shot IDs instead of assuming its
+            # JSON array order can never be shuffled.
+            ordered_data: list[dict[str, Any] | None] = [None] * shot_count
+            for fallback_index, raw_item in enumerate(data, start=1):
+                if not isinstance(raw_item, dict):
+                    raise ValueError("Storyboard item is not an object")
+                try:
+                    shot_number = int(raw_item.get("shot", fallback_index))
+                except (TypeError, ValueError):
+                    shot_number = fallback_index
+                if not 1 <= shot_number <= shot_count or ordered_data[shot_number - 1] is not None:
+                    raise ValueError(f"Storyboard has invalid/duplicate shot number: {shot_number}")
+                ordered_data[shot_number - 1] = raw_item
+            if any(item is None for item in ordered_data):
+                raise ValueError("Storyboard does not contain every shot number")
+            data = [item for item in ordered_data if item is not None]
+            normalized: list[dict[str, Any]] = []
+            for index, item in enumerate(data, start=1):
+                if not isinstance(item, dict) or not str(item.get("prompt", "")).strip():
+                    raise ValueError("Storyboard shot is missing a prompt")
+                raw_prompt = str(item["prompt"]).strip()
+                cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
+                if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
+                    raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
+                locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
+                                                                max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
+                locked_prompt = append_selected_visual_style(locked_prompt, "video")
+                window = windows[index - 1] if windows else {}
+                normalized.append({
+                    "shot": index,
+                    "cast": cast_mode,
+                    "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
+                    "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
+                    "narration_excerpt": str(window.get("text", "") or ""),
+                    "prompt": enforce_flow_intro_silent_visual_policy(
+                        enforce_flow_ambience_only_audio(
+                            apply_visible_text_language_rule(
+                                apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
+                            )
+                        )
+                    ),
+                })
+            return normalized
         except Exception as exc:
             log.warning(
                 "[Intro] Не удалось разобрать раскадровку из %s кадров: %s",
