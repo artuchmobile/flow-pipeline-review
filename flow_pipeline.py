@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v18-zoom-only-balanced-in-out-native-source-single-resample-fhd"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v19-camera-choreography-comic-panels"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -13337,6 +13337,67 @@ def scene_has_living_subject(
     return False, "no living-subject cue in visual prompt"
 
 
+def _scene_whisper_beat_offset(
+        segments: list[dict[str, Any]],
+        scene_start: float,
+        scene_end: float,
+) -> float | None:
+    """Return a scene-relative Whisper sentence/pause boundary in the central 32-68% window."""
+    duration = float(scene_end) - float(scene_start)
+    if duration < 0.5:
+        return None
+    lower = float(scene_start) + duration * 0.32
+    upper = float(scene_start) + duration * 0.68
+    midpoint = float(scene_start) + duration * 0.50
+    candidates: list[tuple[float, float, float]] = []
+    ordered_segments = []
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        try:
+            ordered_segments.append((float(segment.get("start", 0.0)),
+                                     float(segment.get("end", 0.0)), segment))
+        except (TypeError, ValueError):
+            continue
+    ordered_segments.sort(key=lambda item: (item[0], item[1]))
+    for segment_index, (seg_start, seg_end, segment) in enumerate(ordered_segments):
+        words = segment.get("words") or []
+        if isinstance(words, list) and words:
+            valid_words = []
+            for word in words:
+                if not isinstance(word, dict):
+                    continue
+                try:
+                    word_start = float(word.get("start", 0.0))
+                    word_end = float(word.get("end", word_start))
+                except (TypeError, ValueError):
+                    continue
+                valid_words.append((word_start, word_end, str(word.get("word", ""))))
+            valid_words.sort(key=lambda item: (item[0], item[1]))
+            for word_index, (word_start, word_end, word_text) in enumerate(valid_words):
+                if word_index + 1 < len(valid_words):
+                    next_start = valid_words[word_index + 1][0]
+                    gap = max(0.0, next_start - word_end)
+                    if gap >= 0.12:
+                        boundary = word_end + gap * 0.5
+                        candidates.append((boundary, gap, abs(boundary - midpoint)))
+                if re.search(r"[.!?…][\"'»)]*$", word_text.strip()):
+                    candidates.append((word_end, 0.0, abs(word_end - midpoint)))
+        elif re.search(r"[.!?…][\"'»)]*$", str(segment.get("text", "")).strip()):
+            candidates.append((seg_end, 0.0, abs(seg_end - midpoint)))
+        if segment_index + 1 < len(ordered_segments):
+            next_start = ordered_segments[segment_index + 1][0]
+            gap = max(0.0, next_start - seg_end)
+            if gap >= 0.12:
+                boundary = seg_end + gap * 0.5
+                candidates.append((boundary, gap, abs(boundary - midpoint)))
+    eligible = [item for item in candidates if lower <= item[0] <= upper]
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: (item[2], -item[1], item[0]))
+    return round(eligible[0][0] - float(scene_start), 3)
+
+
 def choose_parallax_motion_profile(
         record: dict,
         scene_plan: Any,
@@ -13345,6 +13406,10 @@ def choose_parallax_motion_profile(
         scene_index: int | None = None,
         prev_zooms: list[str] | None = None,
         forced_zoom_dir: str | None = None,
+        scene_duration: float = 8.0,
+        prev_modes: list[str] | None = None,
+        has_prev_image: bool = False,
+        beat_time_offset: float | None = None,
 ) -> dict[str, Any]:
     """Choose deterministic 2.5D movement; living subjects retain centered calibrated depth."""
     living, reason = scene_has_living_subject(record, scene_plan=scene_plan, characters=characters, image_path=None)
@@ -13385,6 +13450,41 @@ def choose_parallax_motion_profile(
     profile = "pull_out" if zoom_dir == "out" else "push_in"
     turn_strength = rng.choice([0.62, 0.66, 0.70])
     turn_direction = rng.choice([-1.0, 1.0])
+
+    # A separate deterministic stream preserves the existing depth/zoom/pan choices.
+    motion_rng = random.Random(seed ^ 0x5A17C3E9)
+    previous_modes = list(prev_modes or [])
+    eligible_modes = ["punch_in_drift", "cinematic_breath"]
+    if float(scene_duration) >= 7.5:
+        eligible_modes.append("two_phase_beat")
+    if bool(has_prev_image) and int(scene_index or 0) > 1 and (
+            not previous_modes or previous_modes[-1] != "comic_panel_pop"):
+        eligible_modes.append("comic_panel_pop")
+    draw = motion_rng.random()
+    if "comic_panel_pop" in eligible_modes and draw < 0.23:
+        motion_mode = "comic_panel_pop"
+    elif "two_phase_beat" in eligible_modes and draw < 0.50:
+        motion_mode = "two_phase_beat"
+    elif draw < 0.75:
+        motion_mode = "punch_in_drift"
+    else:
+        motion_mode = "cinematic_breath"
+    if previous_modes and motion_mode == previous_modes[-1]:
+        alternatives = [mode for mode in eligible_modes if mode != previous_modes[-1]]
+        if alternatives:
+            motion_mode = alternatives[motion_rng.randrange(len(alternatives))]
+        else:
+            motion_mode = "punch_in_drift" if previous_modes[-1] != "punch_in_drift" else "cinematic_breath"
+    beat_ratio = None
+    try:
+        candidate_ratio = float(beat_time_offset) / max(0.001, float(scene_duration))
+        if 0.30 <= candidate_ratio <= 0.70:
+            beat_ratio = candidate_ratio
+    except (TypeError, ValueError):
+        pass
+    if beat_ratio is None:
+        beat_ratio = random.Random(seed ^ 0xA1B2C3D4).uniform(0.45, 0.56)
+
     return {
         "living_subject": living,
         "reason": reason if living else (
@@ -13392,6 +13492,8 @@ def choose_parallax_motion_profile(
         "depth_strength": strength, "zoom_amount": zoom_amount, "profile": profile,
         "pan_dir": pan_dir, "zoom_dir": zoom_dir, "pan_multiplier": pan_multiplier,
         "turn_strength": turn_strength, "turn_direction": turn_direction,
+        "motion_mode": motion_mode, "motion_seed": seed,
+        "beat_ratio": beat_ratio if motion_mode == "two_phase_beat" else None,
     }
 
 
@@ -13411,6 +13513,10 @@ def _render_parallax_slide_impl(
         turn_strength: float = 0.45,
         turn_direction: float = 1.0,
         cancel_event: threading.Event | None = None,
+        motion_mode: str = "cinematic_breath",
+        prev_image_path: Path | None = None,
+        beat_time_offset: float | None = None,
+        seed: int | None = None,
 ) -> bool:
     """Render a still with a centered one-way zoom and the existing MiDaS 2.5D depth effect.
 
@@ -13501,10 +13607,74 @@ def _render_parallax_slide_impl(
     out_y_grid, out_x_grid = np.mgrid[0:output_h, 0:output_w].astype(np.float32)
     out_x_centered = out_x_grid - output_w * 0.5
     out_y_centered = out_y_grid - output_h * 0.5
-    rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
-    rotation_cos, rotation_sin = math.cos(rotation_angle), math.sin(rotation_angle)
-    rot_x_centered = out_x_centered * rotation_cos - out_y_centered * rotation_sin
-    rot_y_centered = out_x_centered * rotation_sin + out_y_centered * rotation_cos
+    base_rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
+    motion_mode = str(motion_mode or "cinematic_breath").strip().lower()
+    if motion_mode not in {"punch_in_drift", "two_phase_beat", "comic_panel_pop", "cinematic_breath"}:
+        motion_mode = "cinematic_breath"
+    motion_seed = int(seed) if seed is not None else int(
+        hashlib.md5(str(image_path).encode("utf-8", errors="ignore")).hexdigest()[:8], 16
+    )
+    motion_rng = random.Random(motion_seed ^ 0x31B7A42D)
+    breath_phase = motion_rng.uniform(0.0, math.tau)
+    punch_duration = motion_rng.uniform(0.38, 0.45)
+    comic_side = ("left", "right", "bottom")[motion_seed % 3]
+    comic_tilt = -1.2 if (motion_seed // 3) % 2 else 1.2
+    comic_background = None
+    comic_shadow_mask = None
+    comic_shadow_black = None
+    comic_panel_width = int(round(output_w * 0.85))
+    comic_panel_height = int(round(output_h * 0.85))
+    comic_shadow_pad = 34
+    if motion_mode == "comic_panel_pop":
+        try:
+            previous_image = _cv2_read_unicode(
+                Path(prev_image_path), cv2.IMREAD_COLOR, cv2, np
+            ) if prev_image_path is not None else None
+            if previous_image is None:
+                raise RuntimeError("previous scene still is unavailable")
+            comic_background = _resize_cover_cv2(previous_image, output_w, output_h, cv2)
+            comic_background = cv2.GaussianBlur(comic_background, (0, 0), sigmaX=30.0)
+            comic_background = np.clip(
+                comic_background.astype(np.float32) * 0.42, 0, 255
+            ).astype(np.uint8)
+            shadow_h = comic_panel_height + comic_shadow_pad * 2
+            shadow_w = comic_panel_width + comic_shadow_pad * 2
+            comic_shadow_mask = np.zeros((shadow_h, shadow_w), dtype=np.uint8)
+            cv2.rectangle(
+                comic_shadow_mask,
+                (comic_shadow_pad, comic_shadow_pad),
+                (comic_shadow_pad + comic_panel_width - 1, comic_shadow_pad + comic_panel_height - 1),
+                150, thickness=-1,
+            )
+            comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=18.0)
+            comic_shadow_black = np.zeros((shadow_h, shadow_w, 3), dtype=np.uint8)
+        except Exception:
+            motion_mode = "punch_in_drift"
+            comic_background = None
+            comic_shadow_mask = None
+            comic_shadow_black = None
+    focus_x = canvas_w * 0.5
+    focus_y = canvas_h * 0.5
+    if motion_mode == "two_phase_beat":
+        try:
+            depth_small = cv2.resize(depth_canvas, (96, 54), interpolation=cv2.INTER_AREA)
+            threshold = float(np.percentile(depth_small, 80.0))
+            weights = np.maximum(depth_small - threshold, 0.0)
+            weight_sum = float(weights.sum())
+            if weight_sum > 1e-6:
+                focus_grid_y, focus_grid_x = np.mgrid[0:54, 0:96].astype(np.float32)
+                focus_x_ratio = float((weights * focus_grid_x).sum() / weight_sum) / 95.0
+                focus_y_ratio = float((weights * focus_grid_y).sum() / weight_sum) / 53.0
+                focus_x = min(0.72, max(0.28, focus_x_ratio)) * canvas_w
+                focus_y = min(0.68, max(0.26, focus_y_ratio)) * canvas_h
+        except Exception:
+            focus_x, focus_y = canvas_w * 0.5, canvas_h * 0.5
+    try:
+        beat_ratio = float(beat_time_offset) / max(0.001, float(duration))
+        if not 0.30 <= beat_ratio <= 0.70:
+            raise ValueError("beat offset outside safe scene window")
+    except (TypeError, ValueError):
+        beat_ratio = random.Random(motion_seed ^ 0xA1B2C3D4).uniform(0.45, 0.56)
     temp_path = output_path.with_suffix(".parallax-temp.mp4")
     ensure_directory(output_path.parent)
 
@@ -13527,41 +13697,57 @@ def _render_parallax_slide_impl(
     video_filter = ",".join(vf_parts)
 
     def frame_iter():
+        scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(
+            0.06, min(0.26, float(zoom_amount))
+        )
+        output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.97
+        transition_ratio = min(1.0, punch_duration / max(0.001, float(duration)))
         for frame_idx in range(total_frames):
             t = frame_idx / max(1, total_frames - 1)
-            # Quintic smootherstep: zero velocity and acceleration at both ends.
-            # motion progresses only 0 -> 1 (never reverses across the midpoint),
-            # which avoids the apparent mid-shot snap in the previous -1 -> +1 path.
-            eased = t * t * (3.0 - 2.0 * t)
-            # Cubic smoothstep gives a natural S-curve with zero endpoint velocity.
-            motion = eased
-            # Single-direction depth motion only. Each depth layer moves gradually
-            # in the same direction for the entire clip; there is no arc that
-            # reverses around mid-shot. More conservative offsets limit rubbery
-            # distortion at object boundaries.
-            scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(0.06,
-                                                                                     min(0.26, float(zoom_amount)))
-            if zoom_dir == "out":
-                scale = 1.0 + scene_zoom_amount * (1.0 - eased)
+            ease_out = 1.0 - (1.0 - t) ** 3
+            if motion_mode == "punch_in_drift":
+                if t <= transition_ratio:
+                    local_u = min(1.0, max(0.0, t / max(1e-6, transition_ratio)))
+                    progress = 0.38 * (1.0 - (1.0 - local_u) ** 3)
+                else:
+                    tail_u = (t - transition_ratio) / max(1e-6, 1.0 - transition_ratio)
+                    tail_smooth = tail_u * tail_u * (3.0 - 2.0 * tail_u)
+                    progress = 0.38 + 0.62 * tail_smooth
+            elif motion_mode == "two_phase_beat":
+                transition_width = min(1.0, 0.85 / max(0.001, float(duration)))
+                transition_start = max(0.0, beat_ratio - transition_width * 0.5)
+                transition_u = min(
+                    1.0, max(0.0, (t - transition_start) / max(1e-6, transition_width))
+                )
+                progress = transition_u * transition_u * (3.0 - 2.0 * transition_u)
             else:
-                scale = 1.0 + scene_zoom_amount * eased
+                progress = ease_out
+            motion = progress
 
-            # IMPORTANT: use floating-point source coordinates for every output
-            # pixel. The previous implementation rounded crop width/height and
-            # camera position to integers, so zoom changed in visible 1-pixel
-            # steps every several frames ("staircase" motion). Remap directly
-            # to the 1920x1080 output grid with sub-pixel coordinates instead.
-            # Camera center drifts in one direction only; no sine/orbit term.
-            cam_cx = canvas_w * 0.5 + camera_move_x * eased * PARALLAX_PAN_AMOUNT_X * pan_multiplier
-            cam_cy = canvas_h * 0.5 + camera_move_y * eased * PARALLAX_PAN_AMOUNT_Y * pan_multiplier
+            if motion_mode == "two_phase_beat":
+                close_scale = 1.0 + scene_zoom_amount * 0.58
+                end_scale = 1.0 if zoom_dir == "out" else 1.0 + scene_zoom_amount
+                scale = close_scale + (end_scale - close_scale) * progress
+            elif zoom_dir == "out":
+                scale = 1.0 + scene_zoom_amount * (1.0 - progress)
+            else:
+                scale = 1.0 + scene_zoom_amount * progress
 
-            # Preserve headroom smoothly rather than shifting the crop by
-            # rounded integers. When a face/head sits near the top, bias the
-            # source window upward in proportion to the zoomed crop's height.
-            # Convert output FHD pixels to source-canvas pixels with the same scale on
-            # both axes. Using the smaller ratio fills the FHD frame while preserving
-            # aspect ratio (a few source pixels may be cropped horizontally).
-            output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.97
+            cam_cx = canvas_w * 0.5 + camera_move_x * progress * PARALLAX_PAN_AMOUNT_X * pan_multiplier
+            cam_cy = canvas_h * 0.5 + camera_move_y * progress * PARALLAX_PAN_AMOUNT_Y * pan_multiplier
+            if motion_mode == "two_phase_beat":
+                cam_cx = focus_x + (canvas_w * 0.5 - focus_x) * progress
+                cam_cy = focus_y + (canvas_h * 0.5 - focus_y) * progress
+
+            if motion_mode in {"punch_in_drift", "cinematic_breath"}:
+                cam_cx += math.sin(t * math.tau * 0.47 + breath_phase) * 4.0 * output_pixel_scale / scale
+                cam_cy += math.sin(t * math.tau * 0.33 + breath_phase * 1.37) * 3.5 * output_pixel_scale / scale
+                rotation_angle = math.radians(
+                    0.35 * math.sin(t * math.tau * 0.29 + breath_phase * 0.73)
+                )
+            else:
+                rotation_angle = base_rotation_angle
+
             if preserve_headroom:
                 visible_h = output_h * output_pixel_scale / scale
                 vertical_room = max(0.0, canvas_h - visible_h)
@@ -13573,14 +13759,30 @@ def _render_parallax_slide_impl(
             vertical_room = max(0.0, canvas_h - visible_h)
             cam_cx += camera_move_x * float(pan_multiplier) * horizontal_room * 0.12 * motion
             cam_cy += camera_move_y * float(pan_multiplier) * vertical_room * 0.12 * motion
-            map_x_out = cam_cx + rot_x_centered * output_pixel_scale / scale
-            map_y_out = cam_cy + rot_y_centered * output_pixel_scale / scale
-            map_x_out = map_x_out.astype(np.float32)
-            map_y_out = map_y_out.astype(np.float32)
 
-            # Sample the precomputed offset fields on the FHD camera view, then
-            # sample the native-resolution color image once. The final encoded frame
-            # is FHD, but no reduced-resolution color canvas is used before this step.
+            # Clamp the rotated crop plus breathing headroom to the source canvas.
+            rotation_cos = math.cos(rotation_angle)
+            rotation_sin = math.sin(rotation_angle)
+            half_extent_x = (
+                visible_w * 0.5 * abs(rotation_cos)
+                + visible_h * 0.5 * abs(rotation_sin)
+            )
+            half_extent_y = (
+                visible_h * 0.5 * abs(rotation_cos)
+                + visible_w * 0.5 * abs(rotation_sin)
+            )
+            margin = 7.0 * output_pixel_scale / max(0.75, scale)
+            min_cx, max_cx = half_extent_x + margin, canvas_w - half_extent_x - margin
+            min_cy, max_cy = half_extent_y + margin, canvas_h - half_extent_y - margin
+            cam_cx = min(max_cx, max(min_cx, cam_cx)) if min_cx <= max_cx else canvas_w * 0.5
+            cam_cy = min(max_cy, max(min_cy, cam_cy)) if min_cy <= max_cy else canvas_h * 0.5
+
+            # Dynamic rotation uses two linear combinations of cached coordinate grids.
+            rot_x_centered = out_x_centered * rotation_cos - out_y_centered * rotation_sin
+            rot_y_centered = out_x_centered * rotation_sin + out_y_centered * rotation_cos
+            map_x_out = (cam_cx + rot_x_centered * output_pixel_scale / scale).astype(np.float32)
+            map_y_out = (cam_cy + rot_y_centered * output_pixel_scale / scale).astype(np.float32)
+
             offset_x_view = cv2.remap(
                 offset_x, map_x_out, map_y_out,
                 interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
@@ -13593,10 +13795,80 @@ def _render_parallax_slide_impl(
             source_map_y = (map_y_out + offset_y_view * motion).astype(np.float32)
             frame = cv2.remap(
                 image_canvas, source_map_x, source_map_y,
-                # Cubic sampling is sharper than bilinear when mapping native pixels
-                # down to FHD, without the much higher cost of an 8x8 Lanczos kernel.
                 interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101,
             )
+
+            if motion_mode == "comic_panel_pop" and comic_background is not None:
+                bg_scale = 1.0 + 0.035 * progress
+                bg_matrix = cv2.getRotationMatrix2D(
+                    (output_w * 0.5, output_h * 0.5), 0.0, bg_scale
+                )
+                bg_matrix[0, 2] += math.sin(t * math.tau * 0.16 + breath_phase) * 7.0
+                bg_matrix[1, 2] += math.cos(t * math.tau * 0.13 + breath_phase) * 5.0
+                composite = cv2.warpAffine(
+                    comic_background, bg_matrix, (output_w, output_h),
+                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT101,
+                )
+
+                entry_u = min(1.0, max(0.0, t / 0.40))
+                if entry_u <= 0.75:
+                    panel_scale = 0.86 + 0.16 * (1.0 - (1.0 - entry_u / 0.75) ** 3)
+                else:
+                    settle_u = (entry_u - 0.75) / 0.25
+                    panel_scale = 1.02 - 0.02 * (1.0 - (1.0 - settle_u) ** 3)
+                entry_ease = 1.0 - (1.0 - entry_u) ** 3
+                if comic_side == "left":
+                    entry_dx, entry_dy = -output_w * 0.62 * (1.0 - entry_ease), 0.0
+                elif comic_side == "right":
+                    entry_dx, entry_dy = output_w * 0.62 * (1.0 - entry_ease), 0.0
+                else:
+                    entry_dx, entry_dy = 0.0, output_h * 0.62 * (1.0 - entry_ease)
+
+                scaled_w = max(2, int(round(comic_panel_width * panel_scale)))
+                scaled_h = max(2, int(round(comic_panel_height * panel_scale)))
+                panel = cv2.resize(frame, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
+                panel = cv2.copyMakeBorder(
+                    panel, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(245, 245, 245)
+                )
+                panel = cv2.copyMakeBorder(
+                    panel, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(28, 28, 28)
+                )
+                angle = comic_tilt * (1.0 - entry_ease)
+                rotated_w = panel.shape[1] + 44
+                rotated_h = panel.shape[0] + 44
+                panel_matrix = cv2.getRotationMatrix2D(
+                    (panel.shape[1] * 0.5, panel.shape[0] * 0.5), angle, 1.0
+                )
+                panel_matrix[0, 2] += 22.0
+                panel_matrix[1, 2] += 22.0
+                rotated_panel = cv2.warpAffine(
+                    panel, panel_matrix, (rotated_w, rotated_h),
+                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(28, 28, 28),
+                )
+                center_x = output_w * 0.5 + entry_dx
+                center_y = output_h * 0.5 + entry_dy
+                shadow_x = int(round(center_x - (comic_panel_width + comic_shadow_pad * 2) * 0.5))
+                shadow_y = int(round(center_y - (comic_panel_height + comic_shadow_pad * 2) * 0.5))
+                shadow_h, shadow_w = comic_shadow_mask.shape
+                sx0, sy0 = max(0, shadow_x), max(0, shadow_y)
+                sx1, sy1 = min(output_w, shadow_x + shadow_w), min(output_h, shadow_y + shadow_h)
+                if sx1 > sx0 and sy1 > sy0:
+                    mask_roi = comic_shadow_mask[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
+                    black_roi = comic_shadow_black[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
+                    background_roi = composite[sy0:sy1, sx0:sx1]
+                    darkened_roi = cv2.addWeighted(background_roi, 0.62, black_roi, 0.38, 0.0)
+                    cv2.copyTo(darkened_roi, mask_roi, background_roi)
+
+                card_x = int(round(center_x - rotated_w * 0.5))
+                card_y = int(round(center_y - rotated_h * 0.5))
+                cx0, cy0 = max(0, card_x), max(0, card_y)
+                cx1, cy1 = min(output_w, card_x + rotated_w), min(output_h, card_y + rotated_h)
+                if cx1 > cx0 and cy1 > cy0:
+                    composite[cy0:cy1, cx0:cx1] = rotated_panel[
+                        cy0 - card_y:cy1 - card_y, cx0 - card_x:cx1 - card_x
+                    ]
+                frame = composite
             yield np.ascontiguousarray(frame)
 
     last_error = None
@@ -13661,10 +13933,20 @@ def _render_parallax_slide_impl(
     raise RuntimeError(f"Не удалось закодировать 2.5D-слайд: {last_error}")
 
 
-def render_parallax_slide(*args, **kwargs) -> bool:
+def render_parallax_slide(
+        *args,
+        motion_mode: str = "cinematic_breath",
+        prev_image_path: Path | None = None,
+        beat_time_offset: float | None = None,
+        seed: int | None = None,
+        **kwargs,
+) -> bool:
     """Serialize MiDaS model access and 2.5D rendering across intro/scene callers."""
     with _DEPTH_RENDER_LOCK:
-        return _render_parallax_slide_impl(*args, **kwargs)
+        return _render_parallax_slide_impl(
+            *args, motion_mode=motion_mode, prev_image_path=prev_image_path,
+            beat_time_offset=beat_time_offset, seed=seed, **kwargs,
+        )
 
 
 @dataclass(frozen=True)
@@ -13683,6 +13965,10 @@ class ParallaxRenderTask:
     motion_profile: str
     turn_strength: float
     turn_direction: float
+    motion_mode: str = "cinematic_breath"
+    prev_image_path: Path | None = None
+    beat_time_offset: float | None = None
+    motion_seed: int = 0
 
 
 def _render_scene_parallax_task(
@@ -13704,6 +13990,8 @@ def _render_scene_parallax_task(
             zoom_amount=task.zoom_amount, pan_multiplier=task.pan_multiplier,
             motion_profile=task.motion_profile, turn_strength=task.turn_strength,
             turn_direction=task.turn_direction, cancel_event=cancel_event,
+            motion_mode=task.motion_mode, prev_image_path=task.prev_image_path,
+            beat_time_offset=task.beat_time_offset, seed=task.motion_seed,
         )
         if not rendered or not is_valid_video(temp_output):
             raise RuntimeError("MiDaS worker produced an invalid temporary MP4")
@@ -15973,6 +16261,7 @@ def create_silent_intro_fallback(
             characters=character_context,
             image_path=image_path,
             scene_index=max(0, int(shot_index) - 1),
+            scene_duration=float(FLOW_CLIP_SECONDS),
         )
         depth_path = state.work_dir / "depth_maps" / f"intro_{int(shot_index):02d}_depth.png"
         ensure_directory(depth_path.parent)
@@ -15991,6 +16280,8 @@ def create_silent_intro_fallback(
             motion_profile=str(motion_choice["profile"]),
             turn_strength=float(motion_choice["turn_strength"]),
             turn_direction=float(motion_choice["turn_direction"]),
+            motion_mode=str(motion_choice.get("motion_mode", "cinematic_breath")),
+            seed=int(motion_choice.get("motion_seed", 0)),
         )
         if not rendered or not is_valid_video(temp_output):
             raise RuntimeError("MiDaS 2.5D renderer returned an invalid clip")
@@ -18348,7 +18639,10 @@ async def process_project(
             scene_output_path_owners.setdefault(owner_key, []).append(owner_idx)
         reserved_scene_output_paths = set(scene_output_path_owners)
 
+        prev_motion_modes: list[str] = []
+        last_scene_image_path: Path | None = None
         for idx, record in enumerate(state.data["main_clips"]):
+            previous_image_for_scene = last_scene_image_path
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
             )))
@@ -18595,6 +18889,12 @@ async def process_project(
                         idx + 1, "; ".join(existing_quality_issues),
                     )
                 record["done"] = True
+                cached_scene_image = Path(str(record.get("image_path", "")))
+                if is_valid_image(cached_scene_image):
+                    last_scene_image_path = cached_scene_image
+                cached_motion_mode = str(record.get("parallax_motion_mode", "") or "")
+                if cached_motion_mode:
+                    prev_motion_modes.append(cached_motion_mode)
                 state.save()
                 log.info(
                     "⏭️ [Resume] Scene %s/%s уже готова (render=%s).",
@@ -18895,6 +19195,17 @@ async def process_project(
             # Choose depth strength and camera motion from the actual visual prompt.
             # No face detector is used for routing: it produced false positives.
             # Each scene gets a stable centered zoom direction without another Gemini call.
+            scene_duration = float(record.get(
+                "duration", float(record.get("end", 0.0)) - float(record.get("start", 0.0))
+            ) or 8.0)
+            beat_time_offset = _scene_whisper_beat_offset(
+                segments, float(record.get("start", 0.0)), float(record.get("end", 0.0))
+            )
+            previous_image_path = (
+                Path(previous_image_for_scene)
+                if previous_image_for_scene is not None and is_valid_image(Path(previous_image_for_scene))
+                else None
+            )
             motion_choice = choose_parallax_motion_profile(
                 record,
                 scene_plan=scene_plan_for_effect,
@@ -18902,7 +19213,16 @@ async def process_project(
                 image_path=image_path,
                 scene_index=idx,
                 forced_zoom_dir=planned_zoom_dirs[idx] if idx < len(planned_zoom_dirs) else None,
+                scene_duration=scene_duration,
+                prev_modes=prev_motion_modes,
+                has_prev_image=previous_image_path is not None,
+                beat_time_offset=beat_time_offset,
             )
+            motion_mode = str(motion_choice.get("motion_mode", "cinematic_breath"))
+            record["parallax_motion_mode"] = motion_mode
+            prev_motion_modes.append(motion_mode)
+            if is_valid_image(image_path):
+                last_scene_image_path = image_path
             living_subject = bool(motion_choice["living_subject"])
             living_reason = str(motion_choice["reason"])
             parallax_strength = float(motion_choice["depth_strength"])
@@ -18913,13 +19233,27 @@ async def process_project(
             turn_strength = float(motion_choice["turn_strength"])
             turn_direction = float(motion_choice["turn_direction"])
             motion_profile = str(motion_choice["profile"])
+            beat_for_log = (
+                float(beat_time_offset)
+                if beat_time_offset is not None
+                else float(motion_choice.get("beat_ratio") or 0.0) * scene_duration
+            )
             use_parallax_for_scene = bool(parallax_available)
             if parallax_available:
-                log.info(
-                    "🎚️ [Parallax] Scene %s: %s | profile=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
-                    idx + 1, living_reason, motion_profile, zoom_dir, zoom_amount * 100,
-                    pan_dir, parallax_strength, turn_strength, turn_direction,
-                )
+                if motion_mode == "two_phase_beat":
+                    log.info(
+                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | beat=%.2fs | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
+                        idx + 1, living_reason, motion_profile, motion_mode, beat_for_log,
+                        zoom_dir, zoom_amount * 100, pan_dir, parallax_strength,
+                        turn_strength, turn_direction,
+                    )
+                else:
+                    log.info(
+                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
+                        idx + 1, living_reason, motion_profile, motion_mode, zoom_dir,
+                        zoom_amount * 100, pan_dir, parallax_strength,
+                        turn_strength, turn_direction,
+                    )
             rendered_ok = False
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
             if use_parallax_for_scene:
@@ -18941,6 +19275,10 @@ async def process_project(
                     motion_profile=str(motion_profile),
                     turn_strength=float(turn_strength),
                     turn_direction=float(turn_direction),
+                    motion_mode=motion_mode,
+                    prev_image_path=previous_image_path,
+                    beat_time_offset=beat_time_offset,
+                    motion_seed=int(motion_choice.get("motion_seed", 0)),
                 )
                 future = parallax_executor.submit(
                     _render_scene_parallax_task, task, parallax_cancel_event
