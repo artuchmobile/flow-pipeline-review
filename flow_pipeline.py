@@ -753,25 +753,25 @@ def style_format_requirements(style_id: str | None = None) -> str:
 - Full-colour, richly pigmented hand-painted oil illustration with visible brushstrokes and subtle canvas/impasto texture; not a photograph or 3D render.
 - Use luminous saturated but period-appropriate colours; preserve gold, copper-red, blue, green and natural skin-tone variation. Never monochrome, grayscale, sepia, washed out, or nearly black-and-white.
 - Landscape widescreen 16:9, edge-to-edge. No black bars, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No text overlays, captions, logos, watermark or decorative typography. Physical writing must follow the narration-language rule."""
+- No text overlays, captions, logos, watermark or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     if style == "comic_explainer":
         return """MANDATORY FINAL IMAGE FORMAT — the selected 2D storytime explainer style takes priority over conflicting earlier wording:
 - Polished 2D YouTube storytime/comic-explainer illustration: simplified rounded characters, bold clean dark outlines, soft cel-shading with restrained gradients, readable expressions, warm cinematic lighting and balanced vivid colours. No photorealism, oil-painting texture, 3D/CGI, anime or manga.
 - Keep character identity stable while allowing outfits to change when the story calls for it. Never monochrome, grayscale, sepia, washed-out, or near-monochrome.
 - Landscape widescreen 16:9 edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule."""
+- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     if style == "cartoon_2d":
         return """MANDATORY FINAL IMAGE FORMAT — the selected cartoon style takes priority over conflicting earlier wording:
 - Full-colour 2D European animation / graphic-novel illustration with bold clean contours, crisp linework, vibrant cel-shading and consistent stylised character designs. Do not make it photorealistic, painterly oil art, or 3D/CGI.
 - Use vivid, readable colours and stable, natural character identity details. Never monochrome, grayscale, sepia, washed out, or near-monochrome.
 - Landscape widescreen 16:9, edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule."""
+- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     return """MANDATORY FINAL IMAGE FORMAT — these rules override any conflicting style cues above:
 - A true full-colour photorealistic image with natural, clearly visible realistic colours and believable skin tones. Never black-and-white, monochrome, grayscale, sepia, duotone, washed-out or near-monochrome.
 - Landscape widescreen 16:9 composition that fills the entire image canvas edge to edge. The scene itself occupies the whole frame.
 - NO black bars, NO side mattes, NO letterboxing or pillarboxing, NO border, NO frame, NO picture-inside-a-picture, NO film-strip or sprocket holes, NO faux film still, NO camera UI, NO timestamp, NO markings along the edges, NO vignette.
 - Do not draw a physical screen, framed photograph, cinema screen or image border. Show the scene directly as a clean full-bleed photograph.
-- Contemporary clean colour rendition: natural contrast and colour, not an archival or black-and-white treatment. No added text overlays, captions, logos, or watermarks. Physical writing must follow the narration-language rule."""
+- Contemporary clean colour rendition: natural contrast and colour, not an archival or black-and-white treatment. No added text overlays, captions, logos, or watermarks. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
 
 
 # ============================================================================
@@ -5442,17 +5442,25 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
     def can_add(index, selected_indices, pair_count):
         selected_set = set(selected_indices)
         proposed_set = selected_set | {index}
+        # Never allow a run of three consecutive video inserts.
         if any(all(position in proposed_set for position in (start, start + 1, start + 2))
                for start in (index - 2, index - 1, index)):
             return False
         adjacent = [j for j in selected_set if abs(j - index) == 1]
         if not adjacent:
-            return True, pair_count
-        position = index / max(1, clip_count - 1)
-        if (len(adjacent) == 1 and pair_count < 1 and MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR
-                and target_count >= 5 and 0.65 <= position <= 0.92
-                and all(0.65 <= j / max(1, clip_count - 1) <= 0.92 for j in adjacent)):
-            return True, pair_count + 1
+            return (True, pair_count)
+        # A single adjacent pair is permitted only wholly inside the climax zone.
+        # All other video inserts need at least one ordinary still scene between them.
+        climax_pair_allowed = (
+            len(adjacent) == 1
+            and pair_count < 1
+            and MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR
+            and target_count >= 5
+            and 0.68 <= index / max(1, clip_count - 1) <= 0.92
+            and all(0.68 <= j / max(1, clip_count - 1) <= 0.92 for j in adjacent)
+        )
+        if climax_pair_allowed:
+            return (True, pair_count + 1)
         return False
 
     selected = []
@@ -5469,13 +5477,25 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             "Choose the strongest scenes for physical action, atmosphere, travel, weather, conflict, "
             "turning points, or expressive character movement; avoid static exposition and close-up dialogue. "
             "Distribute picks across the full story with naturally irregular gaps of 1 to 4 calm still slides "
-            "between videos. Do not make a metronomic every-third-scene pattern. A maximum of two videos "
-            "consecutively is allowed only at the climax between 68% and 90% of the story; never choose "
-            "three consecutive videos. Return ONLY a JSON integer array, no explanation.\nCANDIDATES:\n"
+            "between videos. Do not make a metronomic every-third-scene pattern. Consecutive video pairs "
+            "(gap=1, with no still scene between them) are allowed ONLY in the climax zone, approximately "
+            "68% to 92% of the full story, and at most one such pair in the entire video when the planner "
+            "allows a climax pair. Everywhere else require a gap of at least 2 scene indexes (at least one "
+            "ordinary still scene between videos); prefer 1-4 ordinary still frames between inserts. Never "
+            "choose three consecutive videos. Return ONLY a JSON integer array, no explanation.\nCANDIDATES:\n"
             + "\n".join(candidate_lines)
         )
         match = re.search(r"\[[\s\S]*?\]", str(call_text_api(prompt) or ""))
-        proposed = json.loads(match.group(0)) if match else []
+        proposed = []
+        if match:
+            raw_array = re.sub(r",\s*\]", "]", match.group(0))
+            try:
+                proposed = json.loads(raw_array)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                # Recover integer choices from a malformed-but-recognizable array.
+                proposed = [int(x) for x in re.findall(r"-?\d+", raw_array)]
+        if not isinstance(proposed, list):
+            proposed = []
         for value in proposed:
             if not isinstance(value, int) or value not in candidate_by_index or value in selected:
                 continue
@@ -6634,6 +6654,7 @@ RULES:
 - Keep facial identity, wardrobe and environment coherent with the global context.
 - No split screen, no subtitles or graphic text overlays, no watermark, no logos, no borders, no letterboxing, no black bars, no film-strip edges, no date, no timecode, no decorative overlay.
 - If physical writing is essential within the scene, all readable wording must be in {visual_language}, the narration language; never default to English. Otherwise keep writing out of view.
+- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
 - AUDIO: preserve only subtle natural environmental ambience (wind, footsteps, fabric, wood creaks, rain, room tone) where appropriate. Absolutely no dialogue, conversations, spoken words, narrator, voice-over, singing, vocalizations, or music of any kind. No cinematic score or rhythmic soundtrack. Ambience must remain quiet and natural.
 - Do not switch visual styles mid-clip. Preserve the selected style consistently.
 
@@ -6728,6 +6749,7 @@ RULES:
 - Absolutely no monochrome, grayscale, black-and-white, sepia, blue-tinted monochrome or desaturated film look.
 - Absolutely no black side bars, black top/bottom bars, borders, frames, film strips, sprocket holes, camera UI, timestamps, subtitles, or graphic text overlays.
 - If a physical sign, notice, label, paper, book, or screen is essential to the current scene, any readable text must be in {visual_language}, the narration language; never use English by default. If writing is not relevant, do not include readable words.
+- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
 - Do not add artificial film grain, vignette, borders, or faux archival treatment unless demanded by the selected style.
 - Do not switch visual styles within the project; follow the selected style consistently.
 
