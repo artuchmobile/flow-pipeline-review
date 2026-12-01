@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v21-camera-choreography-comic-panels"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v22-calm-duration-zoom-no-comic"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -5267,9 +5267,14 @@ INTRO_SHORT_VIDEO_THRESHOLD_SEC = 420.0
 INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
 INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
-MAIN_VIDEO_INSERT_MIN_DUR = 7.2
+MAIN_VIDEO_INSERT_SHARE = 0.35
+MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35"
+MAIN_VIDEO_INSERT_MIN_CLIPS = 3
+MAIN_VIDEO_INSERT_MAX_CLIPS = 45
+MAIN_VIDEO_INSERT_MIN_DUR = 6.8
 MAIN_VIDEO_INSERT_MAX_DUR = 9.2
 MAIN_VIDEO_INSERT_TARGET_DUR = 8.0
+MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
 
 
 def plan_floating_intro(segments, audio_duration):
@@ -5350,72 +5355,205 @@ def _nearest_whisper_cut(segments, target, lo, hi):
 
 
 def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_duration):
-    if not ENABLE_MAIN_VIDEO_INSERTS or not main_clips or any(x.get("video_insert_assigned") for x in main_clips):
+    if not ENABLE_MAIN_VIDEO_INSERTS or float(MAIN_VIDEO_INSERT_SHARE) <= 0.0 or not main_clips:
         return main_clips
-    remaining = max(0.0, float(audio_duration) - float(intro_end_time))
-    zones = ([(0.12, 0.30), (0.70, 0.90)] if remaining < 360 else
-             ([(0.08, 0.22), (0.28, 0.43), (0.58, 0.73), (0.80, 0.94)] if remaining <= 900 else
-              [(0.05, 0.18), (0.22, 0.36), (0.43, 0.58), (0.64, 0.78), (0.82, 0.96)]))
-    candidates = [(i, c) for i, c in enumerate(main_clips) if
-                  float(c["end"]) - float(c["start"]) >= MAIN_VIDEO_INSERT_MIN_DUR]
+    for existing_clip in main_clips:
+        existing_clip["media_type"] = "image"
+
+    clip_count = len(main_clips)
+    candidates = [
+        (i, clip) for i, clip in enumerate(main_clips)
+        if float(clip.get("end", 0.0)) - float(clip.get("start", 0.0)) >= MAIN_VIDEO_INSERT_MIN_DUR
+    ]
+    if not candidates:
+        log.info("[Veo Inserts] Planned 0/%s video scenes (share=%.0f%%, climax_pair=False) | indices=[] | gaps=[]",
+                 clip_count, float(MAIN_VIDEO_INSERT_SHARE) * 100.0)
+        return main_clips
+
+    target_count = min(
+        len(candidates),
+        max(
+            min(MAIN_VIDEO_INSERT_MIN_CLIPS, len(candidates)),
+            min(MAIN_VIDEO_INSERT_MAX_CLIPS,
+                int(round(clip_count * float(MAIN_VIDEO_INSERT_SHARE)))),
+        ),
+    )
+    if target_count <= 0:
+        return main_clips
+
+    # Deterministic narrative ranking: prioritize visible action and changing atmosphere,
+    # while gently penalizing static exposition. Hash jitter breaks regular index rhythms.
+    action_re = re.compile(
+        r"\b(?:run|runs|running|ran|ride|rides|riding|rode|walk|walks|walking|"
+        r"climb|climbs|climbing|jump|jumps|jumping|fight|fights|fighting|strike|"
+        r"strikes|attack|attacks|escape|escapes|chase|chases|rush|rushing|"
+        r"turns|turning|opens|opening|falls|falling|throws|throwing|pulls|pushing|"
+        r"работает|бежит|бегут|скачет|едет|мчится|прыгает|взбирается|падает|"
+        r"бросает|толкает|удар|сраж|убегает|преслед|открывает|нес[её]т)\b", re.I)
+    motion_re = re.compile(
+        r"\b(?:move|moving|movement|wind|flow|waves|water|river|smoke|drift|"
+        r"cross|crossing|approach|approaches|depart|departure|travels|journey|"
+        r"движ|ветер|волна|теч[её]т|плыв|летит|путешеств|дорог|переход)\w*", re.I)
+    transport_re = re.compile(
+        r"\b(?:horse|horses|donkey|camel|elephant|wolf|dog|cat|bird|deer|"
+        r"animal|animals|wagon|cart|carriage|ship|boat|train|car|vehicle|"
+        r"лошад|ос[её]л|верблюд|слон|волк|собак|кошка|птиц|олень|животн|"
+        r"повоз|телег|карет|кораб|лодк|поезд|машин|транспорт)\w*", re.I)
+    weather_re = re.compile(
+        r"\b(?:fire|flame|burn|burning|rain|storm|thunder|lightning|snow|"
+        r"flood|wave|wind|dust|sandstorm|ash|огонь|пламя|горит|дожд|буря|"
+        r"гроза|молни|снег|наводнен|волна|ветер|пыль|пепел)\w*", re.I)
+    conflict_re = re.compile(
+        r"\b(?:suddenly|reveals|discovers|betrays|confronts|conflict|crisis|"
+        r"escape|rescue|danger|threat|turning point|surprise|shocks|"
+        r"вдруг|обнаруж|выясня|преда|сталкива|конфликт|кризис|спас|опасност|"
+        r"угроз|поворот|неожидан|шок)\w*", re.I)
+    emotion_re = re.compile(
+        r"\b(?:cries|weeps|smiles|laughs|trembles|gasps|screams|embraces|"
+        r"stares|reacts|fear|grief|joy|anger|tears|плачет|улыба|сме[её]тся|"
+        r"дрожит|вскрикива|обнима|смотрит|реагир|страх|горе|радост|гнев|сл[её]зы)\w*", re.I)
+    static_re = re.compile(
+        r"\b(?:explains|explaining|describes|description|discusses|discussion|"
+        r"conversation|dialogue|sits|sitting|stands|standing|remains still|"
+        r"объясня|рассказыва|описыва|обсужда|разговор|диалог|сидит|стоит|"
+        r"неподвиж|статич)\w*", re.I)
+
+    scored = []
+    for i, clip in candidates:
+        narrative = " ".join((str(clip.get("text", "")), str(clip.get("plan", ""))))
+        score = 0.0
+        score += 3.0 * len(action_re.findall(narrative))
+        score += 1.8 * len(motion_re.findall(narrative))
+        score += 2.4 * len(transport_re.findall(narrative))
+        score += 2.0 * len(weather_re.findall(narrative))
+        score += 2.2 * len(conflict_re.findall(narrative))
+        score += 1.5 * len(emotion_re.findall(narrative))
+        score -= 1.7 * len(static_re.findall(narrative))
+        position = i / max(1, clip_count - 1)
+        if 0.68 <= position <= 0.90:
+            score += 2.4
+        elif 0.65 <= position <= 0.92:
+            score += 1.0
+        digest = hashlib.sha256(f"{i}|{narrative}".encode("utf-8", errors="ignore")).hexdigest()
+        score += (int(digest[:4], 16) / 65535.0 - 0.5) * 0.65
+        scored.append((i, clip, score, position))
+    scored.sort(key=lambda item: (-item[2], item[0]))
+
+    def can_add(index, selected_indices, pair_count):
+        selected_set = set(selected_indices)
+        proposed_set = selected_set | {index}
+        if any(all(position in proposed_set for position in (start, start + 1, start + 2))
+               for start in (index - 2, index - 1, index)):
+            return False
+        adjacent = [j for j in selected_set if abs(j - index) == 1]
+        if not adjacent:
+            return True, pair_count
+        position = index / max(1, clip_count - 1)
+        if (len(adjacent) == 1 and pair_count < 1 and MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR
+                and target_count >= 5 and 0.65 <= position <= 0.92
+                and all(0.65 <= j / max(1, clip_count - 1) <= 0.92 for j in adjacent)):
+            return True, pair_count + 1
+        return False
+
     selected = []
-    for lo, hi in zones:
-        target = float(intro_end_time) + remaining * (lo + hi) / 2
-        eligible = [(i, c) for i, c in candidates if i not in selected and all(abs(i - j) >= 3 for j in selected)]
-        if eligible: selected.append(
-            min(eligible, key=lambda x: abs((float(x[1]["start"]) + float(x[1]["end"])) / 2 - target))[0])
+    pair_count = 0
+    candidate_by_index = {i: (clip, score, pos) for i, clip, score, pos in scored}
     try:
-        zone_text = "\n".join(
-            f"ZONE {zone_index + 1}: target={float(intro_end_time) + remaining * (lo + hi) / 2:.1f}s range={float(intro_end_time) + remaining * lo:.1f}-{float(intro_end_time) + remaining * hi:.1f}s"
-            for zone_index, (lo, hi) in enumerate(zones))
-        prompt = "Choose one scene index per narrative zone below. Prioritize physical movement, travel, nature/weather, crowds and location/era changes; avoid static dialogue and face closeups. Keep at least two image scenes between selected indexes. Return only a JSON integer array in zone order.\n" + zone_text + "\nCANDIDATES:\n" + "\n".join(
-            f'{i}: {c["start"]:.2f}-{c["end"]:.2f} {str(c.get("text", ""))[:180]}' for i, c in candidates[:80])
+        candidate_lines = [
+            f'{i}: score={score:.2f} time={float(clip["start"]):.1f}-{float(clip["end"]):.1f}s '
+            f'text={str(clip.get("text", ""))[:170]} plan={str(clip.get("plan", ""))[:130]}'
+            for i, clip, score, _ in scored[:180]
+        ]
+        prompt = (
+            f"Select exactly {target_count} integer scene indexes from CANDIDATES. "
+            "Choose the strongest scenes for physical action, atmosphere, travel, weather, conflict, "
+            "turning points, or expressive character movement; avoid static exposition and close-up dialogue. "
+            "Distribute picks across the full story with naturally irregular gaps of 1 to 4 calm still slides "
+            "between videos. Do not make a metronomic every-third-scene pattern. A maximum of two videos "
+            "consecutively is allowed only at the climax between 68% and 90% of the story; never choose "
+            "three consecutive videos. Return ONLY a JSON integer array, no explanation.\nCANDIDATES:\n"
+            + "\n".join(candidate_lines)
+        )
         match = re.search(r"\[[\s\S]*?\]", str(call_text_api(prompt) or ""))
         proposed = json.loads(match.group(0)) if match else []
-        valid = []
         for value in proposed:
-            if isinstance(value, int) and any(value == i for i, _ in candidates) and value not in valid and all(
-                    abs(value - j) >= 3 for j in valid):
-                valid.append(value)
-        if valid:
-            selected = valid[:len(zones)]
-            if len(selected) < len(zones):
-                for fallback_index, _ in candidates:
-                    if fallback_index not in selected and all(abs(fallback_index - j) >= 3 for j in selected):
-                        selected.append(fallback_index)
-                        if len(selected) >= len(zones): break
+            if not isinstance(value, int) or value not in candidate_by_index or value in selected:
+                continue
+            decision = can_add(value, selected, pair_count)
+            if decision:
+                selected.append(value)
+                pair_count = decision[1]
+            if len(selected) >= target_count:
+                break
     except Exception as exc:
-        log.warning("[Veo Inserts] LLM selection failed; using zone fallback: %s", exc)
+        log.warning("[Veo Inserts] Narrative LLM selection failed; using scored fallback: %s", exc)
+
+    # Fill shortfalls by closing the largest empty story gaps first, then score.
+    while len(selected) < target_count:
+        best = None
+        # First close the longest still-only interval (>6 slides) using its strongest
+        # candidate. This avoids leaving a large dead zone even when scores cluster.
+        boundaries = [-1] + sorted(selected) + [clip_count]
+        long_gaps = [
+            (right - left - 1, left, right)
+            for left, right in zip(boundaries, boundaries[1:])
+            if right - left - 1 > 6
+        ]
+        forced_gap = max(long_gaps, default=None)
+        for i, clip, score, position in scored:
+            if i in selected:
+                continue
+            if forced_gap and not (forced_gap[1] < i < forced_gap[2]):
+                continue
+            decision = can_add(i, selected, pair_count)
+            if not decision:
+                continue
+            left = max((j for j in selected if j < i), default=-1)
+            right = min((j for j in selected if j > i), default=clip_count)
+            midpoint = (left + right) * 0.5
+            balance = -abs(i - midpoint) * 0.10
+            rank = score + balance
+            if best is None or rank > best[0]:
+                best = (rank, i, decision[1])
+        if best is None:
+            break
+        selected.append(best[1])
+        pair_count = best[2]
+
+    selected.sort()
     remainder_by_index = {}
     merged_next_indices = set()
     for i in selected:
-        clip = main_clips[i];
-        start = float(clip["start"]);
+        clip = main_clips[i]
+        start = float(clip["start"])
         end = float(clip["end"])
         if end - start > MAIN_VIDEO_INSERT_MAX_DUR:
-            cut = _nearest_whisper_cut(segments, start + MAIN_VIDEO_INSERT_TARGET_DUR,
-                                       start + MAIN_VIDEO_INSERT_MIN_DUR, min(end, start + MAIN_VIDEO_INSERT_MAX_DUR))
-            if cut - start < MAIN_VIDEO_INSERT_MIN_DUR or cut - start > MAIN_VIDEO_INSERT_MAX_DUR: continue
+            cut = _nearest_whisper_cut(
+                segments, start + MAIN_VIDEO_INSERT_TARGET_DUR,
+                start + MAIN_VIDEO_INSERT_MIN_DUR, min(end, start + MAIN_VIDEO_INSERT_MAX_DUR)
+            )
+            if cut - start < MAIN_VIDEO_INSERT_MIN_DUR or cut - start > MAIN_VIDEO_INSERT_MAX_DUR:
+                continue
             remainder_end = end
             next_record = main_clips[i + 1] if i + 1 < len(main_clips) else None
             if remainder_end - cut < 5.5:
-                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 22.0: continue
+                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 22.0:
+                    continue
                 remainder_end = float(next_record["end"])
                 merged_next_indices.add(i + 1)
             remainder = dict(clip)
-            remainder["start"] = round(cut, 3);
-            remainder["end"] = round(remainder_end, 3);
+            remainder["start"] = round(cut, 3)
+            remainder["end"] = round(remainder_end, 3)
             remainder["duration"] = round(remainder_end - cut, 3)
-            remainder["media_type"] = "image";
-            remainder["done"] = False;
+            remainder["media_type"] = "image"
+            remainder["done"] = False
             remainder["video_insert_assigned"] = True
             remainder["scene_break"] = False
             remainder["text"] = get_text_for_timeslot(segments, cut, remainder_end)
             remainder["plan"] = str(next_record.get("plan", "")) if (
-                        i + 1 in merged_next_indices and next_record) else ""
+                i + 1 in merged_next_indices and next_record) else ""
             remainder["image_path"] = str(Path(clip["image_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.jpg"))
-            remainder["output_path"] = str(
-                Path(clip["output_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.mp4"))
+            remainder["output_path"] = str(Path(clip["output_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.mp4"))
             if i + 1 in merged_next_indices:
                 remainder["transition_out"] = next_record.get("transition_out", "cut")
                 remainder["transition_dur"] = float(next_record.get("transition_dur", 0.0) or 0.0)
@@ -5424,32 +5562,44 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
                 remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
             remainder["remainder_of_scene"] = i + 1
             remainder_by_index[i] = remainder
-            clip["end"] = round(cut, 3);
+            clip["end"] = round(cut, 3)
             clip["duration"] = round(cut - start, 3)
             clip["text"] = get_text_for_timeslot(segments, start, cut)
-            clip["transition_out"] = "cut";
+            clip["transition_out"] = "cut"
             clip["transition_dur"] = 0.0
         if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
             clip["media_type"] = "video"
+
     expanded = []
     for i, clip in enumerate(main_clips):
-        if i in merged_next_indices: continue
+        if i in merged_next_indices:
+            continue
         expanded.append(clip)
-        if i in remainder_by_index: expanded.append(remainder_by_index[i])
+        if i in remainder_by_index:
+            expanded.append(remainder_by_index[i])
     cursor = float(intro_end_time)
     for index, clip in enumerate(expanded):
         duration = max(0.05, float(clip["end"]) - float(clip["start"]))
-        clip["start"] = round(cursor, 3);
-        clip["end"] = round(cursor + duration, 3);
+        clip["start"] = round(cursor, 3)
+        clip["end"] = round(cursor + duration, 3)
         clip["duration"] = round(duration, 3)
-        clip["index"] = index;
+        clip["index"] = index
         clip["media_type"] = "video" if clip.get("media_type") == "video" else "image"
-        clip["video_insert_assigned"] = True;
+        clip["video_insert_assigned"] = True
         cursor = clip["end"]
     if expanded:
         delta = round(float(audio_duration) - float(expanded[-1]["end"]), 3)
         expanded[-1]["end"] = round(float(audio_duration), 3)
         expanded[-1]["duration"] = round(expanded[-1]["duration"] + delta, 3)
+    final_indices = [i for i, clip in enumerate(expanded) if clip.get("media_type") == "video"]
+    gaps = [b - a - 1 for a, b in zip(final_indices, final_indices[1:])]
+    has_climax_pair = any(gap == 0 and 0.65 <= (a / max(1, len(expanded)-1)) <= 0.92
+                          for a, b in zip(final_indices, final_indices[1:]) for gap in [b-a-1])
+    log.info(
+        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s",
+        len(final_indices), len(expanded), float(MAIN_VIDEO_INSERT_SHARE) * 100.0,
+        has_climax_pair, final_indices, gaps,
+    )
     return expanded
 
 
@@ -13435,20 +13585,22 @@ def choose_parallax_motion_profile(
     seed_source = f"{image_path.name}|{record.get('prompt', '')}|{scene_plan or ''}|{scene_index}"
     seed = int(hashlib.md5(seed_source.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
     rng = random.Random(seed)
+    scene_seconds = max(0.0, float(scene_duration or 0.0))
     if living:
         strength = 0.34
-        zoom_amount = rng.choice([0.20, 0.21, 0.22, 0.23])
+        zoom_amount = min(0.15, max(0.06, scene_seconds * rng.uniform(0.0115, 0.0145)))
         pan_dir, pan_multiplier = "center", 0.0
     elif environment_scene:
         strength = 1.00
-        zoom_amount = rng.choice([0.23, 0.24, 0.25, 0.26])
+        zoom_amount = min(0.18, max(0.07, scene_seconds * rng.uniform(0.0135, 0.0170)))
         pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
         pan_multiplier = rng.uniform(0.45, 0.55)
     else:
         strength = 0.76
-        zoom_amount = rng.choice([0.21, 0.22, 0.23, 0.24])
+        zoom_amount = min(0.16, max(0.065, scene_seconds * rng.uniform(0.0125, 0.0155)))
         pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
         pan_multiplier = rng.uniform(0.45, 0.55)
+    pan_multiplier *= min(1.0, max(0.45, scene_seconds / 9.0))
     zoom_dir = str(forced_zoom_dir) if forced_zoom_dir in {"in", "out"} else rng.choice(["in", "out"])
     prior = list(prev_zooms or [])
     if forced_zoom_dir not in {"in", "out"} and len(prior) >= 2 and prior[-1] == prior[-2] == zoom_dir:
@@ -13463,15 +13615,10 @@ def choose_parallax_motion_profile(
     eligible_modes = ["punch_in_drift", "cinematic_breath"]
     if float(scene_duration) >= 7.5:
         eligible_modes.append("two_phase_beat")
-    if bool(has_prev_image) and int(scene_index or 0) > 1 and (
-            not previous_modes or previous_modes[-1] != "comic_panel_pop"):
-        eligible_modes.append("comic_panel_pop")
     draw = motion_rng.random()
-    if "comic_panel_pop" in eligible_modes and draw < 0.23:
-        motion_mode = "comic_panel_pop"
-    elif "two_phase_beat" in eligible_modes and draw < 0.50:
+    if "two_phase_beat" in eligible_modes and draw < 0.34:
         motion_mode = "two_phase_beat"
-    elif draw < 0.75:
+    elif draw < 0.67:
         motion_mode = "punch_in_drift"
     else:
         motion_mode = "cinematic_breath"
@@ -13621,7 +13768,9 @@ def _render_parallax_slide_impl(
     rotation_temp = np.empty_like(out_x_centered)
     base_rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
     motion_mode = str(motion_mode or "cinematic_breath").strip().lower()
-    if motion_mode not in {"punch_in_drift", "two_phase_beat", "comic_panel_pop", "cinematic_breath"}:
+    if motion_mode == "comic_panel_pop":
+        motion_mode = "cinematic_breath"
+    if motion_mode not in {"punch_in_drift", "two_phase_beat", "cinematic_breath"}:
         motion_mode = "cinematic_breath"
     motion_seed = int(seed) if seed is not None else int(
         hashlib.md5(str(image_path).encode("utf-8", errors="ignore")).hexdigest()[:8], 16
@@ -13715,7 +13864,7 @@ def _render_parallax_slide_impl(
 
     def frame_iter():
         scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(
-            0.06, min(0.26, float(zoom_amount))
+            0.05, min(0.26, float(zoom_amount))
         )
         output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.95
         transition_ratio = min(1.0, punch_duration / max(0.001, float(duration)))
@@ -13739,7 +13888,7 @@ def _render_parallax_slide_impl(
             motion = 0.08 + 0.92 * progress if motion_mode == "two_phase_beat" else progress
 
             if motion_mode == "two_phase_beat":
-                close_scale = 1.0 + scene_zoom_amount * 0.58
+                close_scale = 1.0 + max(0.11, scene_zoom_amount * 0.90)
                 end_scale = 1.0 if zoom_dir == "out" else 1.0 + scene_zoom_amount
                 scale = close_scale + (end_scale - close_scale) * progress
             elif zoom_dir == "out":
@@ -18387,7 +18536,9 @@ async def process_project(
                 "duration": max(0.05, end - start),
                 "text": text_slot,
                 "scene_break": bool(semantic_by_index[idx].get("scene_break", False)),
-                "media_type": "image",
+                "media_type": str(old.get("media_type", "image") or "image"),
+                "video_insert_assigned": bool(old.get("video_insert_assigned", False)),
+                "previous_media_type": str(old.get("media_type", "image") or "image"),
                 "transition_out": "cut",
                 "transition_dur": 0.0,
                 "pause_before": float(semantic_by_index[idx].get("pause_before", 0.0) or 0.0),
@@ -18606,15 +18757,41 @@ async def process_project(
                     scene_record["prompt"] = ""
             state.save()
 
-        if not state.data.get("video_inserts_assigned"):
+        if (not state.data.get("video_inserts_assigned")
+                or state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION):
             for plan_idx, plan_record in enumerate(state.data["main_clips"]):
                 if not plan_record.get("plan") and plan_idx < len(state.data.get("scene_plan", [])):
                     plan_record["plan"] = state.data["scene_plan"][plan_idx]
-            state.data["main_clips"] = assign_main_video_insert_slots(state.data["main_clips"], segments,
-                                                                      intro_duration, audio_duration)
+            if not ENABLE_MAIN_VIDEO_INSERTS or float(MAIN_VIDEO_INSERT_SHARE) <= 0.0:
+                for disabled_record in state.data["main_clips"]:
+                    disabled_record["media_type"] = "image"
+            state.data["main_clips"] = assign_main_video_insert_slots(
+                state.data["main_clips"], segments, intro_duration, audio_duration
+            )
+            # A scene may switch between a prior Veo insert and a still render after
+            # narrative re-selection. Never reuse the previous medium's MP4 as-is.
+            for media_record in state.data["main_clips"]:
+                previous_type = str(media_record.pop("previous_media_type", "image") or "image")
+                current_type = str(media_record.get("media_type", "image") or "image")
+                if previous_type != current_type:
+                    stale_output = Path(str(media_record.get("output_path", "") or ""))
+                    if stale_output.is_file():
+                        stale_output.unlink(missing_ok=True)
+                    media_record["done"] = False
+                    media_record["video_insert_mastered"] = False
             state.data["scene_plan"] = [str(x.get("plan", "")) for x in state.data["main_clips"]]
             state.data["video_inserts_assigned"] = True
+            state.data["video_inserts_version"] = MAIN_VIDEO_INSERTS_VERSION
             state.save()
+        for scene_record in state.data.get("main_clips", []):
+            scene_record.pop("previous_media_type", None)
+        # Veo clips should enter and leave on clean cuts; retain semantic fade-to-black breaks.
+        for transition_index, transition_record in enumerate(state.data.get("main_clips", [])[:-1]):
+            following_record = state.data["main_clips"][transition_index + 1]
+            if (transition_record.get("media_type") == "video" or following_record.get("media_type") == "video"):
+                if str(transition_record.get("transition_out", "cut")).lower() != "fadeblack":
+                    transition_record["transition_out"] = "cut"
+                    transition_record["transition_dur"] = 0.0
         # 6. Flow Images -> Video Clips. Use adaptive 2.5D on every still image:
         # soft depth when visual cues suggest people/animals, full depth on landscapes.
         # Intro/Flow/Veo video files are never passed through this renderer.
@@ -18836,7 +19013,7 @@ async def process_project(
                         f"VISUAL MEDIUM FIRST: {style_lead}. "
                         "Keep this exact visual style strictly from the first frame to the last. "
                         "No talking head, no lip motion, no dialogue. "
-                        "Show physical movement, atmosphere, travel, nature/weather, or a location change matching ONLY this narration beat; "
+                        "Show natural, restrained cinematic motion (character posture, glance, subtle gesture, environment, weather, light, or physical action) matching ONLY this narration beat; "
                         "no text, logo or watermark.\n\n"
                         f"{visual_style_rules('video')}\n\n"
                         "NARRATION BEAT:\n"
