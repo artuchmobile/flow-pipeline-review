@@ -18757,8 +18757,23 @@ async def process_project(
                     scene_record["prompt"] = ""
             state.save()
 
+        video_insert_config = {
+            "enabled": bool(ENABLE_MAIN_VIDEO_INSERTS),
+            "share": float(MAIN_VIDEO_INSERT_SHARE),
+            "min_clips": int(MAIN_VIDEO_INSERT_MIN_CLIPS),
+            "max_clips": int(MAIN_VIDEO_INSERT_MAX_CLIPS),
+            "min_dur": float(MAIN_VIDEO_INSERT_MIN_DUR),
+            "max_dur": float(MAIN_VIDEO_INSERT_MAX_DUR),
+            "target_dur": float(MAIN_VIDEO_INSERT_TARGET_DUR),
+            "climax_pair": bool(MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR),
+        }
+        video_insert_plan_signature = hashlib.sha256(
+            json.dumps(video_insert_config, sort_keys=True).encode("utf-8")
+        ).hexdigest()
         if (not state.data.get("video_inserts_assigned")
-                or state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION):
+                or state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION
+                or state.data.get("video_inserts_plan_signature") != video_insert_plan_signature
+                or state.data.get("video_inserts_timeline_signature") != timeline_signature):
             for plan_idx, plan_record in enumerate(state.data["main_clips"]):
                 if not plan_record.get("plan") and plan_idx < len(state.data.get("scene_plan", [])):
                     plan_record["plan"] = state.data["scene_plan"][plan_idx]
@@ -18782,6 +18797,8 @@ async def process_project(
             state.data["scene_plan"] = [str(x.get("plan", "")) for x in state.data["main_clips"]]
             state.data["video_inserts_assigned"] = True
             state.data["video_inserts_version"] = MAIN_VIDEO_INSERTS_VERSION
+            state.data["video_inserts_plan_signature"] = video_insert_plan_signature
+            state.data["video_inserts_timeline_signature"] = timeline_signature
             state.save()
         for scene_record in state.data.get("main_clips", []):
             scene_record.pop("previous_media_type", None)
