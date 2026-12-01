@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v20-camera-choreography-comic-panels"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v21-camera-choreography-comic-panels"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -434,7 +434,7 @@ ENABLE_BACKGROUND_MUSIC = False
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-01-stage4-dynamic-transitions-micro-sfx-v2"
+STAGE4_VERSION = "2026-12-01-stage4-dynamic-transitions-micro-sfx-v3"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -13630,13 +13630,13 @@ def _render_parallax_slide_impl(
     breath_phase = motion_rng.uniform(0.0, math.tau)
     punch_duration = motion_rng.uniform(0.38, 0.45)
     comic_side = ("left", "right", "bottom")[motion_seed % 3]
-    comic_tilt = -1.2 if (motion_seed // 3) % 2 else 1.2
+    comic_tilt = -0.75 if (motion_seed // 3) % 2 else 0.75
     comic_background = None
     comic_shadow_mask = None
     comic_shadow_black = None
-    comic_shadow_keep = None
-    comic_panel_width = int(round(output_w * 0.85))
-    comic_panel_height = int(round(output_h * 0.85))
+    comic_shadow_keep_u8 = None
+    comic_panel_width = int(round(output_w * 0.92))
+    comic_panel_height = int(round(output_h * 0.92))
     comic_shadow_pad = 54
     if motion_mode == "comic_panel_pop":
         try:
@@ -13661,14 +13661,15 @@ def _render_parallax_slide_impl(
             )
             comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=24.0)
             blur_mask_0_to_1 = comic_shadow_mask.astype(np.float32) / 255.0
-            comic_shadow_keep = (1.0 - (blur_mask_0_to_1 * 0.56)).astype(np.float32)
+            keep_float = 1.0 - (blur_mask_0_to_1 * 0.56)
+            comic_shadow_keep_u8 = np.clip(np.round(keep_float * 256.0), 0, 256).astype(np.uint16)
             comic_shadow_black = np.zeros((shadow_h, shadow_w, 3), dtype=np.uint8)
         except Exception:
             motion_mode = "punch_in_drift"
             comic_background = None
             comic_shadow_mask = None
             comic_shadow_black = None
-            comic_shadow_keep = None
+            comic_shadow_keep_u8 = None
     focus_x = canvas_w * 0.5
     focus_y = canvas_h * 0.5
     if motion_mode == "two_phase_beat":
@@ -13722,13 +13723,7 @@ def _render_parallax_slide_impl(
             t = frame_idx / max(1, total_frames - 1)
             ease_out = 1.0 - (1.0 - t) ** 3
             if motion_mode == "punch_in_drift":
-                if t <= transition_ratio:
-                    local_u = min(1.0, max(0.0, t / max(1e-6, transition_ratio)))
-                    progress = 0.38 * (1.0 - (1.0 - local_u) ** 3)
-                else:
-                    tail_u = (t - transition_ratio) / max(1e-6, 1.0 - transition_ratio)
-                    tail_smooth = tail_u * tail_u * (3.0 - 2.0 * tail_u)
-                    progress = 0.38 + 0.62 * tail_smooth
+                progress = 0.30 * (1.0 - (1.0 - t) ** 2.4) + 0.70 * t
             elif motion_mode == "two_phase_beat":
                 transition_width = min(1.0, 0.85 / max(0.001, float(duration)))
                 transition_start = max(0.0, beat_ratio - transition_width * 0.5)
@@ -13736,6 +13731,9 @@ def _render_parallax_slide_impl(
                     1.0, max(0.0, (t - transition_start) / max(1e-6, transition_width))
                 )
                 progress = transition_u * transition_u * (3.0 - 2.0 * transition_u)
+            elif motion_mode == "cinematic_breath":
+                smooth = t * t * (3.0 - 2.0 * t)
+                progress = 0.65 * smooth + 0.35 * (1.0 - (1.0 - t) ** 1.8)
             else:
                 progress = ease_out
             motion = 0.08 + 0.92 * progress if motion_mode == "two_phase_beat" else progress
@@ -13833,30 +13831,26 @@ def _render_parallax_slide_impl(
                 )
 
                 elapsed_sec = frame_idx / max(1.0, float(fps))
-                entry_u = min(1.0, max(0.0, elapsed_sec / 0.42))
-                if entry_u <= 0.75:
-                    panel_scale = 0.86 + 0.16 * (1.0 - (1.0 - entry_u / 0.75) ** 3)
-                else:
-                    settle_u = (entry_u - 0.75) / 0.25
-                    panel_scale = 1.02 - 0.02 * (1.0 - (1.0 - settle_u) ** 3)
+                entry_u = min(1.0, max(0.0, elapsed_sec / 0.72))
                 entry_ease = 1.0 - (1.0 - entry_u) ** 3
+                panel_scale = 0.94 + 0.06 * entry_ease
                 if comic_side == "left":
-                    entry_dx, entry_dy = -output_w * 0.95 * (1.0 - entry_ease), 0.0
+                    entry_dx, entry_dy = -output_w * 0.07 * (1.0 - entry_ease), 0.0
                 elif comic_side == "right":
-                    entry_dx, entry_dy = output_w * 0.95 * (1.0 - entry_ease), 0.0
+                    entry_dx, entry_dy = output_w * 0.07 * (1.0 - entry_ease), 0.0
                 else:
-                    entry_dx, entry_dy = 0.0, output_h * 0.96 * (1.0 - entry_ease)
+                    entry_dx, entry_dy = 0.0, output_h * 0.07 * (1.0 - entry_ease)
 
                 scaled_w = max(2, int(round(comic_panel_width * panel_scale)))
                 scaled_h = max(2, int(round(comic_panel_height * panel_scale)))
                 panel = cv2.resize(frame, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
                 panel = cv2.copyMakeBorder(
-                    panel, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(245, 245, 245)
+                    panel, 5, 5, 5, 5, cv2.BORDER_CONSTANT, value=(244, 242, 236)
                 )
                 panel = cv2.copyMakeBorder(
-                    panel, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(28, 28, 28)
+                    panel, 3, 3, 3, 3, cv2.BORDER_CONSTANT, value=(24, 24, 24)
                 )
-                angle = (-2.8 if comic_tilt < 0 else 2.8) * (1.0 - entry_ease)
+                angle = comic_tilt * (1.0 - entry_ease)
                 rotated_w = panel.shape[1]
                 rotated_h = panel.shape[0]
                 panel_matrix = cv2.getRotationMatrix2D(
@@ -13875,18 +13869,43 @@ def _render_parallax_slide_impl(
                 sx0, sy0 = max(0, shadow_x), max(0, shadow_y)
                 sx1, sy1 = min(output_w, shadow_x + shadow_w), min(output_h, shadow_y + shadow_h)
                 if sx1 > sx0 and sy1 > sy0:
-                    keep_roi = comic_shadow_keep[sy0 - shadow_y:sy1 - shadow_y, sx0 - shadow_x:sx1 - shadow_x]
-                    background_roi = composite[sy0:sy1, sx0:sx1]
-                    background_roi[:] = (background_roi.astype(np.float32) * keep_roi[:, :, None]).astype(np.uint8)
+                    # Only the four exposed strips need shadow; the panel covers the center.
+                    strips = (
+                        (0, 0, shadow_w, comic_shadow_pad),
+                        (0, comic_shadow_pad + comic_panel_height, shadow_w, shadow_h),
+                        (0, comic_shadow_pad, comic_shadow_pad, comic_panel_height),
+                        (comic_shadow_pad + comic_panel_width, comic_shadow_pad, shadow_w, comic_panel_height),
+                    )
+                    for strip_x, strip_y, strip_w, strip_h in strips:
+                        tx0 = max(sx0, shadow_x + strip_x)
+                        ty0 = max(sy0, shadow_y + strip_y)
+                        tx1 = min(sx1, shadow_x + strip_x + strip_w)
+                        ty1 = min(sy1, shadow_y + strip_y + strip_h)
+                        if tx1 <= tx0 or ty1 <= ty0:
+                            continue
+                        mask_roi = comic_shadow_keep_u8[
+                            ty0 - shadow_y:ty1 - shadow_y,
+                            tx0 - shadow_x:tx1 - shadow_x,
+                        ]
+                        background_roi = composite[ty0:ty1, tx0:tx1]
+                        background_roi[:] = (
+                            (background_roi.astype(np.uint16) * mask_roi[:, :, None]) >> 8
+                        ).astype(np.uint8)
 
                 card_x = int(round(center_x - rotated_w * 0.5))
                 card_y = int(round(center_y - rotated_h * 0.5))
                 cx0, cy0 = max(0, card_x), max(0, card_y)
                 cx1, cy1 = min(output_w, card_x + rotated_w), min(output_h, card_y + rotated_h)
                 if cx1 > cx0 and cy1 > cy0:
-                    composite[cy0:cy1, cx0:cx1] = rotated_panel[
+                    card_roi = rotated_panel[
                         cy0 - card_y:cy1 - card_y, cx0 - card_x:cx1 - card_x
                     ]
+                    dest_roi = composite[cy0:cy1, cx0:cx1]
+                    alpha = min(1.0, max(0.0, elapsed_sec / 0.28))
+                    if alpha < 1.0:
+                        cv2.addWeighted(dest_roi, 1.0 - alpha, card_roi, alpha, 0.0, dst=dest_roi)
+                    else:
+                        dest_roi[:] = card_roi
                 frame = composite
             yield np.ascontiguousarray(frame)
 
@@ -18424,14 +18443,14 @@ async def process_project(
                 last_fadeblack_scene = scene_idx
                 last_fadeblack_time = next_start
             else:
-                pattern = ("cut", "cut", "whip_left", "cut", "zoom_punch", "cut", "whip_right", "cut", "dissolve", "cut")
+                pattern = ("cut", "cut", "whip_left", "cut", "cut", "dissolve", "cut", "whip_right", "cut", "cut")
                 transition_type = pattern[scene_idx % len(pattern)]
                 previous_type = str(main_clips[scene_idx - 1].get("transition_out", "")) if scene_idx > 0 else ""
                 if transition_type == previous_type:
                     transition_type = "whip_left" if transition_type == "cut" else "cut"
                 scene_record["transition_out"] = transition_type
                 if transition_type in {"whip_left", "whip_right"}:
-                    scene_record["transition_dur"] = round(0.26 + (scene_idx % 7) * 0.01, 3)
+                    scene_record["transition_dur"] = round(0.36 + (scene_idx % 7) * 0.01, 3)
                 elif transition_type == "zoom_punch":
                     scene_record["transition_dur"] = round(0.28 + (scene_idx % 7) * 0.01, 3)
                 elif transition_type == "dissolve":
