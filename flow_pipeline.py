@@ -388,7 +388,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v22-calm-duration-zoom-no-comic"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v23-calm-duration-zoom-smooth-beat"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -5354,8 +5354,10 @@ def _nearest_whisper_cut(segments, target, lo, hi):
     return min(candidates, key=lambda x: abs(x - target)) if candidates else min(hi, max(lo, target))
 
 
-def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_duration):
+def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_duration, force_replan: bool = False):
     if not ENABLE_MAIN_VIDEO_INSERTS or float(MAIN_VIDEO_INSERT_SHARE) <= 0.0 or not main_clips:
+        return main_clips
+    if not force_replan and any(x.get("video_insert_assigned") for x in main_clips):
         return main_clips
     for existing_clip in main_clips:
         existing_clip["media_type"] = "image"
@@ -13874,21 +13876,22 @@ def _render_parallax_slide_impl(
             if motion_mode == "punch_in_drift":
                 progress = 0.30 * (1.0 - (1.0 - t) ** 2.4) + 0.70 * t
             elif motion_mode == "two_phase_beat":
-                transition_width = min(1.0, 0.85 / max(0.001, float(duration)))
+                transition_width = min(0.65, 3.0 / max(0.001, float(duration)))
                 transition_start = max(0.0, beat_ratio - transition_width * 0.5)
                 transition_u = min(
                     1.0, max(0.0, (t - transition_start) / max(1e-6, transition_width))
                 )
-                progress = transition_u * transition_u * (3.0 - 2.0 * transition_u)
+                phase_smooth = transition_u * transition_u * (3.0 - 2.0 * transition_u)
+                progress = 0.35 * t + 0.65 * phase_smooth
             elif motion_mode == "cinematic_breath":
                 smooth = t * t * (3.0 - 2.0 * t)
                 progress = 0.65 * smooth + 0.35 * (1.0 - (1.0 - t) ** 1.8)
             else:
                 progress = ease_out
-            motion = 0.08 + 0.92 * progress if motion_mode == "two_phase_beat" else progress
+            motion = progress
 
             if motion_mode == "two_phase_beat":
-                close_scale = 1.0 + max(0.11, scene_zoom_amount * 0.90)
+                close_scale = 1.0 + max(0.09, scene_zoom_amount * 0.78)
                 end_scale = 1.0 if zoom_dir == "out" else 1.0 + scene_zoom_amount
                 scale = close_scale + (end_scale - close_scale) * progress
             elif zoom_dir == "out":
@@ -18771,10 +18774,13 @@ async def process_project(
         video_insert_plan_signature = hashlib.sha256(
             json.dumps(video_insert_config, sort_keys=True).encode("utf-8")
         ).hexdigest()
+        video_insert_signature_changed = (
+            state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION
+            or state.data.get("video_inserts_plan_signature") != video_insert_plan_signature
+            or state.data.get("video_inserts_timeline_signature") != timeline_signature
+        )
         if (not state.data.get("video_inserts_assigned")
-                or state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION
-                or state.data.get("video_inserts_plan_signature") != video_insert_plan_signature
-                or state.data.get("video_inserts_timeline_signature") != timeline_signature):
+                or video_insert_signature_changed):
             for plan_idx, plan_record in enumerate(state.data["main_clips"]):
                 if not plan_record.get("plan") and plan_idx < len(state.data.get("scene_plan", [])):
                     plan_record["plan"] = state.data["scene_plan"][plan_idx]
@@ -18782,7 +18788,8 @@ async def process_project(
                 for disabled_record in state.data["main_clips"]:
                     disabled_record["media_type"] = "image"
             state.data["main_clips"] = assign_main_video_insert_slots(
-                state.data["main_clips"], segments, intro_duration, audio_duration
+                state.data["main_clips"], segments, intro_duration, audio_duration,
+                force_replan=video_insert_signature_changed,
             )
             # A scene may switch between a prior Veo insert and a still render after
             # narrative re-selection. Never reuse the previous medium's MP4 as-is.
