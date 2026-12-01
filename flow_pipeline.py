@@ -13657,7 +13657,7 @@ def _render_parallax_slide_impl(
                 comic_shadow_mask,
                 (comic_shadow_pad, comic_shadow_pad),
                 (comic_shadow_pad + comic_panel_width - 1, comic_shadow_pad + comic_panel_height - 1),
-                150, thickness=-1,
+                255, thickness=-1,
             )
             comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=24.0)
             blur_mask_0_to_1 = comic_shadow_mask.astype(np.float32) / 255.0
