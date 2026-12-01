@@ -13609,6 +13609,7 @@ def _render_parallax_slide_impl(
     out_y_centered = out_y_grid - output_h * 0.5
     rot_x_centered = np.empty_like(out_x_centered)
     rot_y_centered = np.empty_like(out_y_centered)
+    rotation_temp = np.empty_like(out_x_centered)
     base_rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
     motion_mode = str(motion_mode or "cinematic_breath").strip().lower()
     if motion_mode not in {"punch_in_drift", "two_phase_beat", "comic_panel_pop", "cinematic_breath"}:
@@ -13724,7 +13725,7 @@ def _render_parallax_slide_impl(
                 progress = transition_u * transition_u * (3.0 - 2.0 * transition_u)
             else:
                 progress = ease_out
-            motion = progress
+            motion = 0.08 + 0.92 * progress if motion_mode == "two_phase_beat" else progress
 
             if motion_mode == "two_phase_beat":
                 close_scale = 1.0 + scene_zoom_amount * 0.58
@@ -13781,9 +13782,11 @@ def _render_parallax_slide_impl(
 
             # Dynamic rotation uses two linear combinations of cached coordinate grids.
             np.multiply(out_x_centered, rotation_cos, out=rot_x_centered)
-            np.subtract(rot_x_centered, out_y_centered * rotation_sin, out=rot_x_centered)
+            np.multiply(out_y_centered, rotation_sin, out=rotation_temp)
+            np.subtract(rot_x_centered, rotation_temp, out=rot_x_centered)
             np.multiply(out_x_centered, rotation_sin, out=rot_y_centered)
-            np.add(rot_y_centered, out_y_centered * rotation_cos, out=rot_y_centered)
+            np.multiply(out_y_centered, rotation_cos, out=rotation_temp)
+            np.add(rot_y_centered, rotation_temp, out=rot_y_centered)
             map_x_out = (cam_cx + rot_x_centered * output_pixel_scale / scale).astype(np.float32)
             map_y_out = (cam_cy + rot_y_centered * output_pixel_scale / scale).astype(np.float32)
 
