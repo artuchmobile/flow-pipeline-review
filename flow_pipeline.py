@@ -13592,6 +13592,9 @@ def _render_parallax_slide_impl(
     # map arithmetic on every frame while retaining the native-resolution color source.
     offset_x = (-depth_dx * move_x + turn_dx).astype(np.float32)
     offset_y = (-depth_dy * move_y + turn_dy).astype(np.float32)
+    # Reserve room for the largest depth-layer displacement as well as camera motion.
+    depth_margin_x = max(abs(float(offset_x.min())), abs(float(offset_x.max())))
+    depth_margin_y = max(abs(float(offset_y.min())), abs(float(offset_y.max())))
 
     total_frames = max(1, int(round(float(duration) * fps)))
     log.info(
@@ -13703,7 +13706,7 @@ def _render_parallax_slide_impl(
         scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(
             0.06, min(0.26, float(zoom_amount))
         )
-        output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.97
+        output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.95
         transition_ratio = min(1.0, punch_duration / max(0.001, float(duration)))
         for frame_idx in range(total_frames):
             t = frame_idx / max(1, total_frames - 1)
@@ -13774,9 +13777,11 @@ def _render_parallax_slide_impl(
                 visible_h * 0.5 * abs(rotation_cos)
                 + visible_w * 0.5 * abs(rotation_sin)
             )
-            margin = 7.0 * output_pixel_scale / max(0.75, scale)
-            min_cx, max_cx = half_extent_x + margin, canvas_w - half_extent_x - margin
-            min_cy, max_cy = half_extent_y + margin, canvas_h - half_extent_y - margin
+            breathing_margin = 7.0 * output_pixel_scale / max(0.75, scale)
+            margin_x = depth_margin_x + breathing_margin
+            margin_y = depth_margin_y + breathing_margin
+            min_cx, max_cx = half_extent_x + margin_x, canvas_w - half_extent_x - margin_x
+            min_cy, max_cy = half_extent_y + margin_y, canvas_h - half_extent_y - margin_y
             cam_cx = min(max_cx, max(min_cx, cam_cx)) if min_cx <= max_cx else canvas_w * 0.5
             cam_cy = min(max_cy, max(min_cy, cam_cy)) if min_cy <= max_cy else canvas_h * 0.5
 
