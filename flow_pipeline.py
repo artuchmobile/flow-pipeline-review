@@ -13607,6 +13607,8 @@ def _render_parallax_slide_impl(
     out_y_grid, out_x_grid = np.mgrid[0:output_h, 0:output_w].astype(np.float32)
     out_x_centered = out_x_grid - output_w * 0.5
     out_y_centered = out_y_grid - output_h * 0.5
+    rot_x_centered = np.empty_like(out_x_centered)
+    rot_y_centered = np.empty_like(out_y_centered)
     base_rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
     motion_mode = str(motion_mode or "cinematic_breath").strip().lower()
     if motion_mode not in {"punch_in_drift", "two_phase_beat", "comic_panel_pop", "cinematic_breath"}:
@@ -13778,8 +13780,10 @@ def _render_parallax_slide_impl(
             cam_cy = min(max_cy, max(min_cy, cam_cy)) if min_cy <= max_cy else canvas_h * 0.5
 
             # Dynamic rotation uses two linear combinations of cached coordinate grids.
-            rot_x_centered = out_x_centered * rotation_cos - out_y_centered * rotation_sin
-            rot_y_centered = out_x_centered * rotation_sin + out_y_centered * rotation_cos
+            np.multiply(out_x_centered, rotation_cos, out=rot_x_centered)
+            np.subtract(rot_x_centered, out_y_centered * rotation_sin, out=rot_x_centered)
+            np.multiply(out_x_centered, rotation_sin, out=rot_y_centered)
+            np.add(rot_y_centered, out_y_centered * rotation_cos, out=rot_y_centered)
             map_x_out = (cam_cx + rot_x_centered * output_pixel_scale / scale).astype(np.float32)
             map_y_out = (cam_cy + rot_y_centered * output_pixel_scale / scale).astype(np.float32)
 
@@ -13818,11 +13822,11 @@ def _render_parallax_slide_impl(
                     panel_scale = 1.02 - 0.02 * (1.0 - (1.0 - settle_u) ** 3)
                 entry_ease = 1.0 - (1.0 - entry_u) ** 3
                 if comic_side == "left":
-                    entry_dx, entry_dy = -output_w * 0.62 * (1.0 - entry_ease), 0.0
+                    entry_dx, entry_dy = -output_w * 0.95 * (1.0 - entry_ease), 0.0
                 elif comic_side == "right":
-                    entry_dx, entry_dy = output_w * 0.62 * (1.0 - entry_ease), 0.0
+                    entry_dx, entry_dy = output_w * 0.95 * (1.0 - entry_ease), 0.0
                 else:
-                    entry_dx, entry_dy = 0.0, output_h * 0.62 * (1.0 - entry_ease)
+                    entry_dx, entry_dy = 0.0, output_h * 0.96 * (1.0 - entry_ease)
 
                 scaled_w = max(2, int(round(comic_panel_width * panel_scale)))
                 scaled_h = max(2, int(round(comic_panel_height * panel_scale)))
