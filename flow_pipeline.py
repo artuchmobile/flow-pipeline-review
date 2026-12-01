@@ -13846,13 +13846,11 @@ def _render_parallax_slide_impl(
                     panel, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(28, 28, 28)
                 )
                 angle = comic_tilt * (1.0 - entry_ease)
-                rotated_w = panel.shape[1] + 44
-                rotated_h = panel.shape[0] + 44
+                rotated_w = panel.shape[1]
+                rotated_h = panel.shape[0]
                 panel_matrix = cv2.getRotationMatrix2D(
                     (panel.shape[1] * 0.5, panel.shape[0] * 0.5), angle, 1.0
                 )
-                panel_matrix[0, 2] += 22.0
-                panel_matrix[1, 2] += 22.0
                 rotated_panel = cv2.warpAffine(
                     panel, panel_matrix, (rotated_w, rotated_h),
                     flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
