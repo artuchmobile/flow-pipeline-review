@@ -18387,6 +18387,7 @@ async def process_project(
                 "account": old.get("account", ""),
                 "timeline_signature": timeline_signature,
                 "render_effect_version": old.get("render_effect_version", ""),
+                "parallax_motion_mode": old.get("parallax_motion_mode", ""),
                 # A semantic timeline refresh changes timing, not the existing Flow still.
                 # Reuse a valid cached image and only regenerate when the still is missing
                 # or a previous quality/safety checkpoint explicitly requested it.
@@ -18410,7 +18411,7 @@ async def process_project(
             next_scene = main_clips[scene_idx + 1]
             pause = float(next_scene.get("pause_before", 0.0) or 0.0)
             next_start = float(next_scene.get("start", 0.0) or 0.0)
-            if str(next_scene.get("motion_mode", "")).lower() == "comic_panel_pop":
+            if str(next_scene.get("parallax_motion_mode", next_scene.get("motion_mode", ""))).lower() == "comic_panel_pop":
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
@@ -19276,6 +19277,9 @@ async def process_project(
             )
             motion_mode = str(motion_choice.get("motion_mode", "cinematic_breath"))
             record["parallax_motion_mode"] = motion_mode
+            if motion_mode == "comic_panel_pop" and idx > 0:
+                main_clips[idx - 1]["transition_out"] = "cut"
+                main_clips[idx - 1]["transition_dur"] = 0.0
             prev_motion_modes.append(motion_mode)
             if is_valid_image(image_path):
                 last_scene_image_path = image_path
@@ -19711,11 +19715,11 @@ async def process_project(
                 "then a concise transparent creator note stating that the script, editing, and visual adaptation "
                 "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
                 "Return only the description text. "
-                f"TITLE: {title[:240]}\\nOPENING: {story_body_for_delivery[:1200]}"
+                f"TITLE: {title[:240]}\nOPENING: {story_body_for_delivery[:1200]}"
             )
             if description_text:
                 description_path = final_render_dir / "YouTube_Description.txt"
-                description_path.write_text(description_text.strip() + "\\n", encoding="utf-8")
+                description_path.write_text(description_text.strip() + "\n", encoding="utf-8")
                 log.info("[Story Delivery] YouTube description saved: %s", description_path)
         except Exception as description_exc:
             log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
