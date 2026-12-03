@@ -8428,6 +8428,11 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 10.0)
     """Close only Chrome processes whose exact profile path or CDP port matches."""
     processes = _chrome_processes_for_profile(profile)
     if not processes:
+        if cdp_alive(int(profile["port"])):
+            raise RuntimeError(
+                f"Chrome CDP {profile['port']} still responds for profile {profile.get('name', '?')}; "
+                "refusing to edit Local State before process shutdown."
+            )
         return 0
     stopped_count = len(processes)
     target_pids = {int(proc.pid) for proc in processes}
@@ -8476,10 +8481,12 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 10.0)
     _, still_alive = psutil.wait_procs(alive, timeout=3.0)
 
     remaining = _chrome_processes_for_profile(profile)
-    if still_alive or remaining:
+    cdp_still_alive = cdp_alive(int(profile["port"]))
+    if still_alive or remaining or cdp_still_alive:
         remaining_pids = sorted({int(proc.pid) for proc in remaining} | {int(proc.pid) for proc in still_alive})
         raise RuntimeError(
-            f"Chrome profile {profile.get('name', '?')} still has running processes after terminate/kill: {remaining_pids[:12]}"
+            f"Chrome profile {profile.get('name', '?')} did not fully stop after terminate/kill: "
+            f"pids={remaining_pids[:12]}, cdp_alive={cdp_still_alive}"
         )
 
     log.info(
