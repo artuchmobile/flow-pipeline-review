@@ -9453,11 +9453,16 @@ class FlowController:
         await self._dismiss_flow_cookie_consent("after Chrome QUIC restart")
         await self.ensure_mode("Video" if kind == "video" else "Image")
         await self.check_for_block_or_quota()
-        # A fresh Agent session prevents retrying into stale composer state. The normal
-        # generation loop re-enters the prompt and reattaches all requested reference images.
-        await self.start_new_agent_session()
         self.account_manager.refresh_browser_session_identity(profile)
         self.account_manager._invalidate_chrome_snapshot_cache()
+        # Persist the new Chrome identity with the project session so the next task
+        # does not create a duplicate History session after this recovery restart.
+        current_project_state = getattr(self.account_manager, "current_project_state", None)
+        if current_project_state is not None:
+            await self.ensure_new_agent_session_for_project(current_project_state)
+        else:
+            await self.start_new_agent_session()
+        # The normal generation loop re-enters the prompt and reattaches all requested references.
         log.info(
             "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; enable-quic=%s; "
             "повторная отправка %s будет выполнена штатным циклом с повторной загрузкой референсов.",
@@ -12099,6 +12104,10 @@ async def generate_flow_with_failover(
             (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)))
         if kind == "video" else FLOW_MAX_TOTAL_GENERATION_ATTEMPTS
     )
+    # Reserve two additional, finite prompt submissions for the two QUIC toggles.
+    # This preserves the existing failover budget so another profile can still be tried.
+    if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0:
+        max_target_attempts += max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
     profile_attempts = 0
     tried: set[str] = set()
     last_error: Exception | None = None
