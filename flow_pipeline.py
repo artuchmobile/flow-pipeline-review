@@ -109,6 +109,9 @@ FLOW_WINDOW_VISIBLE_GRAB_WIDTH = 300
 FLOW_WINDOW_VISIBLE_GRAB_HEIGHT = 60
 
 CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+ENABLE_FLOW_QUIC_TOGGLE_RECOVERY = True
+FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 2
+FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
 
 FLOW_HOME_URL = "https://flow.google.com/"
 
@@ -6906,6 +6909,10 @@ class FlowGenerationFailedError(FlowTechnicalError):
     """Flow displayed a generic generation-failed card; retry as a transient failure."""
 
 
+class FlowQuicRecoveryRetry(FlowTechnicalError):
+    """One QUIC toggle/restart succeeded; resend the same prompt and references."""
+
+
 class FlowAudioGenerationError(FlowTechnicalError):
     """Flow's audio synthesis failed while no usable video result was produced."""
 
@@ -7122,6 +7129,20 @@ class FlowSuspiciousActivityError(FlowPolicyBlockError):
 
 class FlowQuotaError(RuntimeError):
     pass
+
+
+def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bool:
+    """Only allow QUIC recovery for Flow's generic 'something went wrong' family."""
+    if isinstance(error_or_marker, (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError)):
+        return False
+    normalized = _normalize_flow_policy_text(str(error_or_marker))
+    generic_markers = (
+        "something went wrong",
+        "что то пошло не так",
+        "algo salio mal",
+        "cos poszlo nie tak",
+    )
+    return any(_normalize_flow_policy_text(marker) in normalized for marker in generic_markers)
 
 
 def sha256_file(path: Path) -> str:
@@ -8289,55 +8310,129 @@ def cdp_alive(port: int) -> bool:
         return False
 
 
+def _normalize_chrome_profile_path(value: str | Path) -> str:
+    """Normalize Windows user-data paths for exact command-line identity checks."""
+    raw = str(value or "").strip().strip('"').replace("/", "\\")
+    return ntpath.normcase(ntpath.normpath(raw)).rstrip("\\")
+
+
+def _is_chrome_executable_name(name: str) -> bool:
+    basename = ntpath.basename(str(name or "")).casefold()
+    return basename in {"chrome.exe", "chrome"}
+
+
+def _chrome_cmdline_matches_profile(
+        cmdline: list[str] | tuple[str, ...],
+        user_data_dir: str | Path | None = None,
+        port: int | None = None,
+) -> bool:
+    """Match only an exact --user-data-dir value or exact CDP port argument."""
+    expected_dir = _normalize_chrome_profile_path(user_data_dir) if user_data_dir else ""
+    expected_port = int(port) if port is not None else None
+    actual_dir = ""
+    actual_port = None
+    args = [str(value).strip().strip('"') for value in (cmdline or [])]
+    for index, arg in enumerate(args):
+        lowered = arg.casefold()
+        if lowered.startswith("--user-data-dir="):
+            actual_dir = _normalize_chrome_profile_path(arg.split("=", 1)[1])
+        elif lowered == "--user-data-dir" and index + 1 < len(args):
+            actual_dir = _normalize_chrome_profile_path(args[index + 1])
+        elif lowered.startswith("--remote-debugging-port="):
+            try:
+                actual_port = int(arg.split("=", 1)[1])
+            except (TypeError, ValueError):
+                actual_port = None
+    return bool(
+        (expected_dir and actual_dir == expected_dir)
+        or (expected_port is not None and actual_port == expected_port)
+    )
+
+
 def find_chrome_process_for_port(port: int) -> list[int]:
-    pids = []
-    marker = f"--remote-debugging-port={port}"
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            cmdline = proc.info.get("cmdline") or []
-            if any(marker in str(part) for part in cmdline):
-                pids.append(int(proc.info["pid"]))
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            if _chrome_cmdline_matches_profile(info.get("cmdline") or [], port=port):
+                pids.append(int(info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
         except Exception:
-            pass
+            continue
     return pids
 
 
 def find_chrome_process_for_profile(user_data_dir: str | Path) -> list[int]:
-    target = str(Path(user_data_dir)).replace("/", "\\").rstrip("\\").lower()
     pids: list[int] = []
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            cmdline = proc.info.get("cmdline") or []
-            joined = " ".join(str(part) for part in cmdline).replace("/", "\\").lower()
-            if target and target in joined:
-                pids.append(int(proc.info["pid"]))
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            if _chrome_cmdline_matches_profile(info.get("cmdline") or [], user_data_dir=user_data_dir):
+                pids.append(int(info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
         except Exception:
-            pass
+            continue
     return pids
 
 
-def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0) -> None:
-    """Close this dedicated Chrome profile gracefully to avoid crash-restore prompts."""
+def _chrome_processes_for_profile(profile: dict[str, Any]) -> list[psutil.Process]:
+    """Collect Chrome processes for exactly one configured user-data directory/CDP port."""
+    user_data_dir = profile.get("user_data_dir")
     port = int(profile["port"])
-    root_pids = set(find_chrome_process_for_port(port))
-    if not root_pids:
-        root_pids.update(find_chrome_process_for_profile(profile["user_data_dir"]))
-    if not root_pids:
-        return
+    matched: dict[int, psutil.Process] = {}
+    root_processes: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            cmdline = info.get("cmdline") or []
+            if not _chrome_cmdline_matches_profile(cmdline, user_data_dir=user_data_dir, port=port):
+                continue
+            matched[int(info["pid"])] = proc
+            if not any(str(part).lstrip().casefold().startswith("--type=") for part in cmdline):
+                root_processes.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
+        except Exception:
+            continue
 
-    # First ask visible Chrome windows to close normally (WM_CLOSE). Terminating
-    # Chrome's process tree directly marks the session as crashed on next start.
+    # Chrome renderer/GPU/utility children may inherit only the browser process tree.
+    # Include only chrome.exe descendants of the exact profile root, never other apps.
+    for root in root_processes:
+        try:
+            for child in root.children(recursive=True):
+                try:
+                    if _is_chrome_executable_name(child.name()):
+                        matched[int(child.pid)] = child
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+    return list(matched.values())
+
+
+def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 10.0) -> int:
+    """Close only Chrome processes whose exact profile path or CDP port matches."""
+    processes = _chrome_processes_for_profile(profile)
+    if not processes:
+        return 0
+    stopped_count = len(processes)
+    target_pids = {int(proc.pid) for proc in processes}
+
+    # Ask windows owned by this profile to close before terminating its process tree.
     if os.name == "nt":
         try:
             user32 = ctypes.windll.user32
             WM_CLOSE = 0x0010
-            tree_pids = set(root_pids)
-            for pid in list(root_pids):
-                try:
-                    tree_pids.update(child.pid for child in psutil.Process(pid).children(recursive=True))
-                except Exception:
-                    pass
-
             handles = []
             EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -8345,7 +8440,7 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0)
                 try:
                     pid = ctypes.c_ulong()
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    if int(pid.value) in tree_pids and user32.IsWindowVisible(hwnd):
+                    if int(pid.value) in target_pids and user32.IsWindowVisible(hwnd):
                         handles.append(hwnd)
                 except Exception:
                     pass
@@ -8357,43 +8452,94 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0)
                     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 except Exception:
                     pass
-        except Exception as e:
-            log.warning("[Chrome] Не удалось отправить WM_CLOSE для %s: %s", profile["name"], e)
+        except Exception as exc:
+            log.warning("[Chrome] WM_CLOSE не удалось отправить профилю %s: %s", profile.get("name", "?"), exc)
 
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        roots_alive = [pid for pid in root_pids if psutil.pid_exists(pid)]
-        if not roots_alive and not cdp_alive(port):
-            log.info("🧹 [Chrome] Профиль %s штатно закрыт", profile["name"])
-            return
-        time.sleep(0.25)
-
-    # Fallback only if a graceful window close did not work.
-    log.warning(
-        "[Chrome] Профиль %s не закрылся штатно за %.0fs; применяем аварийное завершение",
-        profile["name"], timeout,
-    )
-    processes = []
-    for pid in root_pids:
-        try:
-            proc = psutil.Process(pid)
-            processes.append(proc)
-            processes.extend(proc.children(recursive=True))
-        except Exception:
-            pass
-    unique = {proc.pid: proc for proc in processes}
-    for proc in unique.values():
+    # Give WM_CLOSE a brief opportunity to flush Chrome's profile state.
+    grace = max(0.0, min(2.0, float(timeout) / 4.0))
+    _, alive = psutil.wait_procs(processes, timeout=grace)
+    for proc in alive:
         try:
             proc.terminate()
-        except Exception:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    _, alive = psutil.wait_procs(list(unique.values()), timeout=3.0)
+    _, alive = psutil.wait_procs(alive, timeout=10.0)
     for proc in alive:
         try:
             proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    _, still_alive = psutil.wait_procs(alive, timeout=3.0)
+
+    remaining = _chrome_processes_for_profile(profile)
+    if still_alive or remaining:
+        remaining_pids = sorted({int(proc.pid) for proc in remaining} | {int(proc.pid) for proc in still_alive})
+        raise RuntimeError(
+            f"Chrome profile {profile.get('name', '?')} still has running processes after terminate/kill: {remaining_pids[:12]}"
+        )
+
+    log.info(
+        "[Chrome] Профиль %s закрыт; завершено процессов chrome.exe=%s.",
+        profile.get("name", "?"), stopped_count,
+    )
+    return stopped_count
+
+
+def toggle_chrome_quic_flag(user_data_dir: str | Path) -> str:
+    """Toggle chrome://flags/#enable-quic atomically in this profile's Local State."""
+    local_state_path = Path(user_data_dir) / "Local State"
+    local_state_path.parent.mkdir(parents=True, exist_ok=True)
+    if local_state_path.is_file():
+        try:
+            data = json.loads(local_state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось прочитать Chrome Local State: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("Chrome Local State должен содержать JSON-объект.")
+    else:
+        data = {}
+
+    browser = data.get("browser")
+    if not isinstance(browser, dict):
+        browser = {}
+        data["browser"] = browser
+    experiments = browser.get("enabled_labs_experiments")
+    if experiments is None:
+        experiments = []
+    if not isinstance(experiments, list):
+        raise RuntimeError("browser.enabled_labs_experiments в Local State имеет неожиданный тип.")
+
+    currently_disabled = any(
+        isinstance(item, str) and item == "enable-quic@2"
+        for item in experiments
+    )
+    preserved = [
+        item for item in experiments
+        if not (isinstance(item, str) and item.startswith("enable-quic@"))
+    ]
+    if currently_disabled:
+        new_state = "DEFAULT"
+        new_experiments = preserved
+    else:
+        new_state = "DISABLED"
+        new_experiments = preserved + ["enable-quic@2"]
+    browser["enabled_labs_experiments"] = new_experiments
+
+    temp_path = local_state_path.with_name(local_state_path.name + ".tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(local_state_path))
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
         except Exception:
             pass
-    log.info("🧹 [Chrome] Профиль %s остановлен", profile["name"])
+
+    return new_state
 
 
 def _calculate_flow_window_position(work_area: tuple[int, int, int, int]) -> tuple[int, int]:
@@ -8654,6 +8800,9 @@ class FlowController:
         # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
         # If the same card returns, let the normal retry/profile failover handle it.
         self._flow_generic_error_recovery_used = False
+        self._flow_quic_toggle_attempts_used = 0
+        self._flow_quic_extra_attempt_limit = 0
+        self._flow_quic_extra_attempts_granted = 0
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -8825,14 +8974,16 @@ class FlowController:
         await self.check_for_block_or_quota()
         move_profile_window_to_target(port)
 
-    async def disconnect(self, close_chrome: bool = False) -> None:
+    async def disconnect(self, close_chrome: bool = False) -> int:
         profile = self.profile
         browser = self.browser
+        stopped_processes = 0
 
         self.browser = None
         self.page = None
         self.profile = None
 
+        # Detach Playwright/CDP before touching Chrome processes or Local State.
         if browser is not None:
             try:
                 await browser.close()
@@ -8841,8 +8992,11 @@ class FlowController:
             self.account_manager._invalidate_chrome_snapshot_cache()
 
         if close_chrome and profile is not None:
-            await asyncio.to_thread(close_chrome_profile_process, profile)
+            stopped_processes = int(
+                await asyncio.to_thread(close_chrome_profile_process, profile) or 0
+            )
             self.account_manager._invalidate_chrome_snapshot_cache()
+        return stopped_processes
 
     async def body_text(self) -> str:
         try:
@@ -9238,6 +9392,68 @@ class FlowController:
         )
         return cleared, preserved
 
+    async def _recover_with_quic_toggle(self, kind: str, attempt_number: int) -> tuple[str, int]:
+        """Restart only the active Flow profile after atomically toggling its QUIC lab flag."""
+        profile = dict(self.profile or {})
+        if not profile or not profile.get("user_data_dir") or not profile.get("port"):
+            raise FlowTechnicalError("QUIC recovery: активный Chrome profile не определён.")
+
+        profile_name = str(profile.get("name", "unknown"))
+        previous_url = str(getattr(self.page, "url", "") or "")
+        if "flow.google.com" not in previous_url.casefold():
+            previous_url = ""
+
+        log.warning(
+            "[Flow QUIC Recovery] Профиль %s: переключение QUIC %s/%s после повторной общей ошибки Flow.",
+            profile_name, attempt_number, FLOW_QUIC_TOGGLE_MAX_ATTEMPTS,
+        )
+        stopped_processes = await self.disconnect(close_chrome=True)
+        # Windows can keep Local State locked briefly after the final chrome.exe exits.
+        await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
+        new_state = await asyncio.to_thread(
+            toggle_chrome_quic_flag, profile["user_data_dir"]
+        )
+        log.info(
+            "[Flow QUIC Recovery] Профиль %s: остановлено chrome.exe=%s; enable-quic=%s.",
+            profile_name, stopped_processes, new_state,
+        )
+
+        # Reuse the normal profile launcher and CDP connect path; no chrome://flags UI
+        # interaction is performed. connect() restores the Flow tab/project dynamically.
+        await self.connect(profile)
+        if previous_url and "/project/" in previous_url.casefold():
+            try:
+                if str(getattr(self.page, "url", "") or "") != previous_url:
+                    await self.page.goto(
+                        previous_url,
+                        wait_until="commit",
+                        timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+                    )
+                if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
+                    raise FlowTechnicalError("Не удалось восстановить исходную страницу проекта Flow.")
+            except Exception as exc:
+                if isinstance(exc, (FlowPolicyBlockError, FlowQuotaError, FlowGenerationRejectedError)):
+                    raise
+                raise FlowTechnicalError(
+                    f"QUIC recovery: не удалось открыть прежний проект Flow для {profile_name}: {exc}"
+                ) from exc
+
+        await self._dismiss_flow_cookie_consent("after Chrome QUIC restart")
+        await self.ensure_mode("Video" if kind == "video" else "Image")
+        await self.check_for_block_or_quota()
+        # A fresh Agent session prevents retrying into stale composer state. The normal
+        # generation loop re-enters the prompt and reattaches all requested reference images.
+        await self.start_new_agent_session()
+        self.account_manager.refresh_browser_session_identity(profile)
+        self.account_manager._invalidate_chrome_snapshot_cache()
+        log.info(
+            "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; enable-quic=%s; "
+            "повторная отправка %s будет выполнена штатным циклом с повторной загрузкой референсов.",
+            profile_name, new_state, kind,
+        )
+        return new_state, stopped_processes
+
+
     async def _recover_from_generic_flow_error(
             self, kind: str, marker: str, cooldown_seconds: float = 0.0,
     ) -> None:
@@ -9247,8 +9463,37 @@ class FlowController:
         if self._flow_generic_error_recovery_used:
             if is_rate_limit:
                 await asyncio.to_thread(rotate_adguard_windows_vpn, f"repeat {marker}")
+                raise FlowGenerationFailedError(
+                    f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
+                )
+
+            if (
+                ENABLE_FLOW_QUIC_TOGGLE_RECOVERY
+                and should_use_flow_quic_toggle_recovery(marker)
+                and self._flow_quic_toggle_attempts_used < min(
+                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                    max(0, int(self._flow_quic_extra_attempt_limit)),
+                )
+            ):
+                self._flow_quic_toggle_attempts_used += 1
+                quic_attempt = self._flow_quic_toggle_attempts_used
+                try:
+                    await self._recover_with_quic_toggle(kind, quic_attempt)
+                except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+                    raise
+                except Exception as exc:
+                    raise FlowGenerationFailedError(
+                        f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} failed for "
+                        f"{(self.profile or {}).get('name', 'active profile')}: {exc}"
+                    ) from exc
+                self._flow_quic_extra_attempts_granted += 1
+                raise FlowQuicRecoveryRetry(
+                    f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} completed; resend prompt."
+                )
+
             raise FlowGenerationFailedError(
-                f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
+                f"Flow снова показал '{marker}' после cookie/session reset; "
+                "доступный лимит QUIC-переключений/общих попыток исчерпан."
             )
         self._flow_generic_error_recovery_used = True
 
@@ -10937,7 +11182,7 @@ class FlowController:
 
     async def _generate_ready_tile_with_retry(
             self, kind: str, prompt: str, attempt_limit: int | None = None,
-            reference_images: list[Path] | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ):
         """Retry technical stalls and rewrite refused prompts into safer alternatives."""
         if kind == "video":
@@ -10970,6 +11215,13 @@ class FlowController:
         )
         configured_attempts = FLOW_GENERATION_RETRIES_PER_PROFILE + 1
         standard_attempt_limit = max(1, min(configured_attempts, int(attempt_limit or configured_attempts)))
+        base_standard_attempt_limit = standard_attempt_limit
+        self._flow_quic_toggle_attempts_used = 0
+        self._flow_quic_extra_attempt_limit = min(
+            max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+            max(0, int(quic_extra_attempts)),
+        )
+        self._flow_quic_extra_attempts_granted = 0
         prompt_submission_limit = standard_attempt_limit
         last_error = None
         self._last_prompt_attempts = 0
@@ -11187,6 +11439,25 @@ class FlowController:
                 await asyncio.sleep(0.8)
                 continue
 
+            except FlowQuicRecoveryRetry as e:
+                last_error = e
+                if self._flow_quic_extra_attempts_granted > standard_attempt_limit - base_standard_attempt_limit:
+                    raise FlowGenerationFailedError(
+                        "QUIC recovery completed but no bounded prompt-resubmission slot remains."
+                    ) from e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow QUIC Recovery] Профиль %s: повторная отправка %s после переключения QUIC "
+                    "(дополнительный лимит %s/%s; всего отправок с учётом стандартного лимита %s).",
+                    (self.profile or {}).get("name", "unknown"), kind,
+                    self._flow_quic_extra_attempts_granted,
+                    self._flow_quic_extra_attempt_limit,
+                    prompt_submission_limit,
+                )
+                await asyncio.sleep(0.8)
+                continue
+
             except FlowAudioGenerationError as e:
                 # This is not a normal transient failure. Do not resend the same
                 # sound-bearing prompt in the remaining technical retry slot; let
@@ -11280,7 +11551,7 @@ class FlowController:
 
     async def generate_video_to_file(
             self, prompt: str, final_path: Path, attempt_limit: int | None = None,
-            reference_images: list[Path] | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ) -> Path:
         """Generate a Flow video; prefer the upscaled download, then fall back to native.
 
@@ -11291,7 +11562,8 @@ class FlowController:
         """
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
-            "video", prompt, attempt_limit=attempt_limit, reference_images=reference_images
+            "video", prompt, attempt_limit=attempt_limit, reference_images=reference_images,
+            quic_extra_attempts=quic_extra_attempts,
         )
 
         async def reopen_menu():
@@ -11425,7 +11697,7 @@ class FlowController:
 
     async def generate_image_to_file(
             self, prompt: str, final_path: Path, attempt_limit: int | None = None,
-            reference_images: list[Path] | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ) -> Path:
         """Download a generated image at high resolution when available.
 
@@ -11437,7 +11709,8 @@ class FlowController:
         """
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
-            "image", prompt, attempt_limit=attempt_limit, reference_images=reference_images
+            "image", prompt, attempt_limit=attempt_limit, reference_images=reference_images,
+            quic_extra_attempts=quic_extra_attempts,
         )
 
         async def reopen_menu():
@@ -11948,6 +12221,14 @@ async def generate_flow_with_failover(
             min(2, remaining_budget) if _audio_rewrite_round > 0
             else min(FLOW_GENERATION_RETRIES_PER_PROFILE + 1, remaining_budget)
         )
+        quic_extra_attempts = (
+            min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                max(0, remaining_budget - per_profile_limit),
+            )
+            if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0
+            else 0
+        )
 
         try:
             # Open the requested media mode first so the Agent header is mounted.
@@ -11968,11 +12249,13 @@ async def generate_flow_with_failover(
 
             if kind == "video":
                 await controller.generate_video_to_file(
-                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images
+                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images,
+                    quic_extra_attempts=quic_extra_attempts,
                 )
             else:
                 await controller.generate_image_to_file(
-                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images
+                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images,
+                    quic_extra_attempts=quic_extra_attempts,
                 )
 
             submitted = max(1, int(controller._last_prompt_attempts or 1))
