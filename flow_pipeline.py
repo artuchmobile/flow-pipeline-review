@@ -7135,7 +7135,11 @@ def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bo
     """Only allow QUIC recovery for Flow's generic 'something went wrong' family."""
     if isinstance(error_or_marker, (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError)):
         return False
+    if isinstance(error_or_marker, FlowGenerationFailedError):
+        return True
     normalized = _normalize_flow_policy_text(str(error_or_marker))
+    if normalized.startswith("flowgenerationfailederror "):
+        return True
     generic_markers = (
         "something went wrong",
         "что то пошло не так",
@@ -9749,9 +9753,14 @@ class FlowController:
                     raise FlowAudioGenerationError(
                         f"Flow audio generation failed before a usable video result: {marker}"
                     )
-                # Other generic error cards remain transient technical failures.
-                raise FlowGenerationFailedError(
-                    f"Flow показал общую ошибку генерации {kind}: {marker}"
+                # Treat this technical generic-failure type the same way as the localized
+                # "Something went wrong" card: first do the existing Flow-only cookie/session
+                # reset; only a repeat after that reset can escalate to QUIC.
+                recovery_marker = f"FlowGenerationFailedError: {marker}"
+                await self._recover_from_generic_flow_error(kind, recovery_marker)
+                raise FlowTechnicalError(
+                    f"FlowGenerationFailedError: {marker}. Flow-only cookies and Agent session were "
+                    "reset; retry the same prompt before any QUIC escalation."
                 )
 
     async def check_for_block_or_quota(self) -> None:
