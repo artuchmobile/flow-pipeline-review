@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-11-30-INTRO-PARALLAX-SMOOTH-ZOOMPAN-FREEZE-CROP-V80"
+PIPELINE_VERSION = "2026-12-03-QUIC-RECOVERY-CLI-SWITCH-V81"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -110,8 +110,12 @@ FLOW_WINDOW_VISIBLE_GRAB_HEIGHT = 60
 
 CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 ENABLE_FLOW_QUIC_TOGGLE_RECOVERY = True
-FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 2
+# Apply transport overrides to the dedicated Flow Chrome process, not Local State.
+# First try Disabled, then restore Default (or reverse the order when already Disabled).
+FLOW_QUIC_RECOVERY_MODES = ("disabled", "default")
+FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = len(FLOW_QUIC_RECOVERY_MODES)
 FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
+FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS = 45
 
 FLOW_HOME_URL = "https://flow.google.com/"
 
@@ -1606,7 +1610,7 @@ def load_groq_keys() -> list[str]:
     return []
 
 
-USE_GEMINI_PROXY = False  # Gemini may use a proxy or direct route when disabled.
+USE_GEMINI_PROXY = True  # Gemini may use a proxy or direct route when disabled.
 USE_GROQ_PROXY = True  # Groq remains proxy-only, independently of the Gemini toggle.
 GEMINI_API_KEYS = load_gemini_keys()
 GEMINI_DEAD_KEYS_FILE = APP_DIR / "gemini_dead_keys.json"
@@ -8403,6 +8407,83 @@ def find_chrome_process_for_profile(user_data_dir: str | Path) -> list[int]:
     return pids
 
 
+def get_chrome_quic_mode_for_profile(profile: dict[str, Any]) -> str:
+    """Detect the active QUIC mode from the process args and legacy V80 profile state."""
+    for pid in find_chrome_process_for_port(int(profile["port"])):
+        try:
+            args = [str(arg).casefold().split("=", 1)[0] for arg in psutil.Process(pid).cmdline()]
+            if "--disable-quic" in args:
+                return "disabled"
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+
+    # V80 could persist Disabled in Local State. Detect that old setting so the
+    # first V81 recovery switches away from it instead of applying Disabled twice.
+    local_state_path = Path(profile["user_data_dir"]) / "Local State"
+    try:
+        if local_state_path.is_file():
+            state = json.loads(local_state_path.read_text(encoding="utf-8"))
+            experiments = ((state.get("browser") or {}).get("enabled_labs_experiments") or [])
+            if isinstance(experiments, list) and "enable-quic@2" in experiments:
+                return "disabled"
+    except Exception as exc:
+        log.debug("[Chrome QUIC] Не удалось прочитать legacy QUIC state профиля %s: %s",
+                  profile.get("name", "?"), str(exc)[:160])
+
+    # Normal launch is Chrome Default: no command-line or legacy Local State override.
+    return "default"
+
+
+def clear_legacy_chrome_quic_flag_override(user_data_dir: str | Path) -> bool:
+    """Remove only the stale QUIC lab entry left by V80, preserving every other setting."""
+    local_state_path = Path(user_data_dir) / "Local State"
+    if not local_state_path.is_file():
+        return False
+
+    try:
+        state = json.loads(local_state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось прочитать Chrome Local State для QUIC Default: {exc}") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("Chrome Local State должен содержать JSON-объект.")
+
+    browser = state.get("browser")
+    if not isinstance(browser, dict):
+        return False
+    experiments = browser.get("enabled_labs_experiments")
+    if experiments is None:
+        return False
+    if not isinstance(experiments, list):
+        raise RuntimeError("browser.enabled_labs_experiments в Chrome Local State имеет неожиданный тип.")
+
+    preserved = [
+        item for item in experiments
+        if not (isinstance(item, str) and item.startswith("enable-quic@"))
+    ]
+    if len(preserved) == len(experiments):
+        return False
+
+    browser["enabled_labs_experiments"] = preserved
+    temp_path = local_state_path.with_name(local_state_path.name + ".quic.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(local_state_path))
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    log.info("[Chrome QUIC] Удалён только устаревший V80 override из Local State: %s", local_state_path)
+    return True
+
+
 def _chrome_processes_for_profile(profile: dict[str, Any]) -> list[psutil.Process]:
     """Collect Chrome processes for exactly one configured user-data directory/CDP port."""
     user_data_dir = profile.get("user_data_dir")
@@ -8515,66 +8596,6 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0)
     return stopped_count
 
 
-def toggle_chrome_quic_flag(user_data_dir: str | Path) -> str:
-    """Toggle chrome://flags/#enable-quic atomically in this profile's Local State."""
-    local_state_path = Path(user_data_dir) / "Local State"
-    local_state_path.parent.mkdir(parents=True, exist_ok=True)
-    if local_state_path.is_file():
-        try:
-            data = json.loads(local_state_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"Не удалось прочитать Chrome Local State: {exc}") from exc
-        if not isinstance(data, dict):
-            raise RuntimeError("Chrome Local State должен содержать JSON-объект.")
-    else:
-        data = {}
-
-    if "browser" not in data:
-        browser = {}
-        data["browser"] = browser
-    else:
-        browser = data["browser"]
-        if not isinstance(browser, dict):
-            raise RuntimeError("browser в Chrome Local State имеет неожиданный тип; отказ от перезаписи данных.")
-    experiments = browser.get("enabled_labs_experiments")
-    if experiments is None:
-        experiments = []
-    if not isinstance(experiments, list):
-        raise RuntimeError("browser.enabled_labs_experiments в Local State имеет неожиданный тип.")
-
-    currently_disabled = any(
-        isinstance(item, str) and item == "enable-quic@2"
-        for item in experiments
-    )
-    preserved = [
-        item for item in experiments
-        if not (isinstance(item, str) and item.startswith("enable-quic@"))
-    ]
-    if currently_disabled:
-        new_state = "DEFAULT"
-        new_experiments = preserved
-    else:
-        new_state = "DISABLED"
-        new_experiments = preserved + ["enable-quic@2"]
-    browser["enabled_labs_experiments"] = new_experiments
-
-    temp_path = local_state_path.with_name(local_state_path.name + ".tmp")
-    try:
-        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(str(temp_path), str(local_state_path))
-    finally:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    return new_state
-
-
 def _calculate_flow_window_position(work_area: tuple[int, int, int, int]) -> tuple[int, int]:
     """Calculate the Chrome position while leaving its draggable top strip visible."""
     left, top, right, bottom = (int(value) for value in work_area)
@@ -8650,7 +8671,11 @@ def configure_chrome_suppress_prompts_policy() -> bool:
         return False
 
 
-def launch_chrome_profile(profile: dict[str, Any]) -> None:
+def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -> None:
+    quic_mode = str(quic_mode or "default").strip().casefold()
+    if quic_mode not in {"default", "disabled"}:
+        raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
+
     user_data_dir = Path(profile["user_data_dir"])
     user_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -8659,6 +8684,11 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
 
     # Apply current-user Chrome policies before the browser process is created.
     configure_chrome_suppress_prompts_policy()
+
+    if quic_mode == "default":
+        # Clean a possible persistent Disabled flag left by the former V80 code.
+        # No other Chrome experiments/settings are changed.
+        clear_legacy_chrome_quic_flag_override(user_data_dir)
 
     port = int(profile["port"])
     proxy_port = get_flow_proxy_port(profile)
@@ -8677,6 +8707,10 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
         "--disable-session-crashed-bubble",
         "--hide-crash-restore-bubble",
     ]
+    if quic_mode == "disabled":
+        # Chromium's --disable-quic is the restart-safe equivalent of setting
+        # chrome://flags/#enable-quic to Disabled. Default is no override.
+        cmd.append("--disable-quic")
     if proxy_port:
         cmd.extend([
             f"--proxy-server=http://127.0.0.1:{proxy_port}",
@@ -8693,6 +8727,11 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
         FLOW_WINDOW_WIDTH,
         FLOW_WINDOW_HEIGHT,
         FLOW_WINDOW_OFFSCREEN_MODE,
+    )
+    log.info(
+        "[Chrome QUIC] Профиль %s запускается в режиме %s%s.",
+        profile["name"], quic_mode.upper(),
+        " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
     )
 
     subprocess.Popen(
@@ -8836,6 +8875,8 @@ class FlowController:
         self._flow_quic_toggle_attempts_used = 0
         self._flow_quic_extra_attempt_limit = 0
         self._flow_quic_extra_attempts_granted = 0
+        self._flow_quic_mode_active = "default"
+        self._flow_quic_recovery_modes_for_target = FLOW_QUIC_RECOVERY_MODES
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -8909,7 +8950,10 @@ class FlowController:
             f"{FLOW_PAGE_NAVIGATION_ATTEMPTS} попыток; current_url={current_url}{detail}"
         )
 
-    async def connect(self, profile: dict[str, Any]) -> None:
+    async def connect(
+        self, profile: dict[str, Any], quic_mode: str = "default",
+        restore_url: str | None = None, cdp_timeout: int = 35,
+    ) -> None:
         self.account_manager._invalidate_chrome_snapshot_cache()
         port = int(profile["port"])
         profile_name = profile["name"]
@@ -8928,10 +8972,12 @@ class FlowController:
             if not AUTO_LAUNCH_CHROME:
                 raise FlowTechnicalError(f"CDP {port} недоступен и AUTO_LAUNCH_CHROME=False")
 
-            launch_chrome_profile(profile)
+            launch_chrome_profile(profile, quic_mode=quic_mode)
             self.account_manager._invalidate_chrome_snapshot_cache()
-            if not wait_for_cdp(port, 35):
-                raise FlowTechnicalError(f"Chrome {profile_name} не поднял CDP {port}")
+            if not wait_for_cdp(port, max(1, int(cdp_timeout))):
+                raise FlowTechnicalError(
+                    f"Chrome {profile_name} не поднял CDP {port} за {max(1, int(cdp_timeout))}s"
+                )
 
         try:
             self.browser = await self.playwright.chromium.connect_over_cdp(
@@ -8941,7 +8987,32 @@ class FlowController:
             raise FlowTechnicalError(f"CDP connect {profile_name}: {e}") from e
 
         self.profile = profile
+        self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
         context = self.browser.contexts[0]
+
+        # A QUIC recovery restart should return to the exact project URL that
+        # produced the error, not open whichever project happens to be first.
+        if restore_url and "flow.google.com" in str(restore_url).casefold():
+            flow_pages = [p for p in context.pages if "flow.google.com" in p.url.casefold() and not p.is_closed()]
+            usable_pages = [p for p in context.pages if not p.is_closed()]
+            self.page = flow_pages[-1] if flow_pages else (
+                usable_pages[0] if usable_pages else await context.new_page()
+            )
+            if str(self.page.url or "") != restore_url:
+                await self.page.goto(
+                    restore_url,
+                    wait_until="commit",
+                    timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+                )
+            if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
+                raise FlowTechnicalError(
+                    f"Chrome recovery: не удалось восстановить исходную вкладку Flow {restore_url!r}."
+                )
+            await asyncio.sleep(2)
+            await self.check_for_block_or_quota()
+            move_profile_window_to_target(port)
+            log.info("[Chrome] Восстановлена исходная вкладка Flow: %s", self.page.url)
+            return
 
         flow_pages = [p for p in context.pages if "flow.google.com" in p.url.lower()]
 
@@ -9428,10 +9499,26 @@ class FlowController:
         return cleared, preserved
 
     async def _recover_with_quic_toggle(self, kind: str, attempt_number: int) -> tuple[str, int]:
-        """Restart only the active Flow profile after atomically toggling its QUIC lab flag."""
+        """Restart only this Flow profile with a command-line QUIC mode override."""
         profile = dict(self.profile or {})
         if not profile or not profile.get("user_data_dir") or not profile.get("port"):
             raise FlowTechnicalError("QUIC recovery: активный Chrome profile не определён.")
+
+        recovery_modes = tuple(getattr(
+            self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES
+        ))
+        mode_index = int(attempt_number) - 1
+        if mode_index < 0 or mode_index >= len(recovery_modes):
+            raise FlowTechnicalError(
+                f"QUIC recovery: попытка {attempt_number} вне списка режимов {recovery_modes!r}."
+            )
+        quic_mode = str(recovery_modes[mode_index]).casefold()
+        if quic_mode not in {"disabled", "default"}:
+            raise FlowTechnicalError(f"QUIC recovery: неизвестный режим {quic_mode!r}.")
+        if not AUTO_LAUNCH_CHROME:
+            raise FlowTechnicalError(
+                "QUIC recovery требует перезапуска Chrome, но AUTO_LAUNCH_CHROME=False."
+            )
 
         profile_name = str(profile.get("name", "unknown"))
         previous_url = str(getattr(self.page, "url", "") or "")
@@ -9439,71 +9526,55 @@ class FlowController:
             previous_url = ""
 
         log.warning(
-            "[Flow QUIC Recovery] Профиль %s: переключение QUIC %s/%s после повторной общей ошибки Flow.",
-            profile_name, attempt_number, FLOW_QUIC_TOGGLE_MAX_ATTEMPTS,
+            "[Flow QUIC Recovery] Профиль %s: перезапуск %s/%s с QUIC=%s%s после повторной общей ошибки Flow.",
+            profile_name, attempt_number, len(recovery_modes), quic_mode.upper(),
+            " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
         )
         stopped_processes = await self.disconnect(close_chrome=True)
-        # Windows can keep Local State locked briefly after the final chrome.exe exits.
+        # Allow Windows/Chrome to finish releasing the profile before relaunch.
         await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
-        new_state = await asyncio.to_thread(
-            toggle_chrome_quic_flag, profile["user_data_dir"]
-        )
-        log.info(
-            "[Flow QUIC Recovery] Профиль %s: остановлено chrome.exe=%s; enable-quic=%s.",
-            profile_name, stopped_processes, new_state,
-        )
 
-        # Reuse the normal profile launcher and CDP connect path; no chrome://flags UI
-        # interaction is performed. connect() restores the Flow tab/project dynamically.
         try:
-            await self.connect(profile)
+            # connect() reuses normal startup/CDP readiness and restores the exact
+            # project URL, avoiding an unrelated project-list click after restart.
+            await self.connect(
+                profile,
+                quic_mode=quic_mode,
+                restore_url=previous_url or None,
+                cdp_timeout=FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS,
+            )
         except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
             raise
         except Exception:
-            # connect() may fail before self.profile is assigned; do not leave a
-            # half-started browser holding this profile's Local State/session.
+            # Do not leave a partially-started Chrome process holding this profile.
             if self.profile is None:
                 try:
                     await asyncio.to_thread(close_chrome_profile_process, profile)
                 except Exception:
                     pass
             raise
-        if previous_url and "/project/" in previous_url.casefold():
-            try:
-                if str(getattr(self.page, "url", "") or "") != previous_url:
-                    await self.page.goto(
-                        previous_url,
-                        wait_until="commit",
-                        timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
-                    )
-                if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
-                    raise FlowTechnicalError("Не удалось восстановить исходную страницу проекта Flow.")
-            except Exception as exc:
-                if isinstance(exc, (FlowPolicyBlockError, FlowQuotaError, FlowGenerationRejectedError)):
-                    raise
-                raise FlowTechnicalError(
-                    f"QUIC recovery: не удалось открыть прежний проект Flow для {profile_name}: {exc}"
-                ) from exc
 
+        # Record the actual process state after CDP attach, not merely the requested mode.
+        self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
         await self._dismiss_flow_cookie_consent("after Chrome QUIC restart")
         await self.ensure_mode("Video" if kind == "video" else "Image")
         await self.check_for_block_or_quota()
         self.account_manager.refresh_browser_session_identity(profile)
         self.account_manager._invalidate_chrome_snapshot_cache()
-        # Persist the new Chrome identity with the project session so the next task
-        # does not create a duplicate History session after this recovery restart.
+
+        # A new Chrome process needs a new project-scoped Agent session identity.
         current_project_state = getattr(self.account_manager, "current_project_state", None)
         if current_project_state is not None:
             await self.ensure_new_agent_session_for_project(current_project_state)
         else:
             await self.start_new_agent_session()
-        # The normal generation loop re-enters the prompt and reattaches all requested references.
+
         log.info(
-            "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; enable-quic=%s; "
-            "повторная отправка %s будет выполнена штатным циклом с повторной загрузкой референсов.",
-            profile_name, new_state, kind,
+            "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; активный QUIC=%s; "
+            "повторная отправка %s пойдёт штатным циклом с повторной загрузкой референсов.",
+            profile_name, self._flow_quic_mode_active.upper(), kind,
         )
-        return new_state, stopped_processes
+        return self._flow_quic_mode_active, stopped_processes
 
 
     async def _recover_from_generic_flow_error(
@@ -9530,6 +9601,12 @@ class FlowController:
             ):
                 self._flow_quic_toggle_attempts_used += 1
                 quic_attempt = self._flow_quic_toggle_attempts_used
+                recovery_modes = getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES)
+                selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
+                log.warning(
+                    "[Flow QUIC Recovery] %s: проверяю режим %s (%s/%s).",
+                    profile_name, str(selected_mode).upper(), quic_attempt, len(recovery_modes),
+                )
                 try:
                     await self._recover_with_quic_toggle(kind, quic_attempt)
                 except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
@@ -11280,6 +11357,17 @@ class FlowController:
             max(0, int(quic_extra_attempts)),
         )
         self._flow_quic_extra_attempts_granted = 0
+        active_quic_mode = (
+            get_chrome_quic_mode_for_profile(self.profile)
+            if isinstance(self.profile, dict) and self.profile.get("port")
+            else str(getattr(self, "_flow_quic_mode_active", "default") or "default")
+        )
+        self._flow_quic_mode_active = active_quic_mode
+        # Try the other mode first, then return to the original mode. This also
+        # handles profiles left Disabled by a previous target or Python restart.
+        self._flow_quic_recovery_modes_for_target = tuple(
+            mode for mode in FLOW_QUIC_RECOVERY_MODES if mode != active_quic_mode
+        ) + (active_quic_mode,)
         prompt_submission_limit = standard_attempt_limit
         last_error = None
         self._last_prompt_attempts = 0
