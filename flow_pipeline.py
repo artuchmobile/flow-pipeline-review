@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-03-V87-RHYTHM-XFADE-SYNC-PROMPT-SUBTITLE-FIX"
+PIPELINE_VERSION = "2026-12-03-V87.2-CHARACTER-INTRO-FIDELITY"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -4134,7 +4134,7 @@ def analyze_character_bible(transcription: str) -> dict[str, Any]:
 You are a documentary casting director creating a CONTINUITY BIBLE for a fictional/historical story.
 Return ONLY valid JSON with this schema:
 {{
-  "version": 5,
+  "version": 6,
   "characters": [
     {{
       "id": "STABLE_UPPER_SNAKE_CASE_ID",
@@ -4143,7 +4143,7 @@ Return ONLY valid JSON with this schema:
       "name": "Name Exactly As In Story",
       "aliases": ["exact story spelling", "Latin/English transliteration if the story uses another script", "specific recurring role label used by prompts"],
       "kind": "human or animal (choose exactly one)",
-      "age_or_stage": "exact story age if stated; otherwise not specified",
+      "age_or_stage": "exact story age or a narrow explicit age range; include developmental body proportions (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face, never a young adult)",
       "face_or_head": "stable facial/head geometry and distinguishing traits",
       "skin_tone_or_coat": "stable skin tone for a human or coat colour for an animal",
       "hair_or_mane": "stable hair/braid/beard or mane/tail description",
@@ -4151,7 +4151,7 @@ Return ONLY valid JSON with this schema:
       "build_or_body": "stable build/body/markings; preserve pregnancy only if explicitly stated in the story and only as a respectful, non-medical adult appearance",
       "wardrobe_or_equipment": "default/base clothing and equipment plus scene-specific outfit changes when story, weather, time, or activity calls for them",
       "distinctive_features": "permanent marks, scars, freckles, socks/white blaze etc.",
-      "continuity_lock": "one concise identity description that excludes wardrobe and other scene-dependent details"
+      "continuity_lock": "one concise identity description including exact age/range, build and proportions, exact species (for animals), coat and permanent markings; exclude wardrobe and scene-dependent details"
     }}
   ]
 }}
@@ -4161,7 +4161,10 @@ Rules:
 - Identify the single central PROTAGONIST explicitly with narrative_role="protagonist". If the story is narrated in first person, identify the narrator/"I" as the protagonist even if the script never gives that person a proper name. In that case include a character entry named "The Narrator" or a concise role-based name, and add grounded aliases for the narrator's specific occupation/role used in visuals (e.g. "the young mechanic" only if the story supports it). Do not create a narrator if the story is actually about a different central person.
 - Use narrative_role="narrator" only when the first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
-- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
+- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal species, coat or markings.
+- AGE + BODY ARE HARD-LOCKED: when the story states an age, preserve it exactly. When age is not stated, choose one narrow plausible age range (normally no wider than 2-3 years) and concrete body proportions. Do not use vague labels such as only "young", "teen", "adult", or "elderly". For minors explicitly encode child/adolescent anatomy (for example "11-12-year-old boy, narrow childlike shoulders, youthful face, short adolescent proportions, never a young adult") and repeat the same age range and build in continuity_lock. Never age a child upward between scenes.
+- ANIMAL IDENTITY IS A HARD LOCK: name the exact story species/type whenever identifiable; never substitute mule/donkey for horse or another species. Preserve coat colour, size, mane/tail and unique markings (for example a large black horse with a white forehead star) in coat, distinctive_features and continuity_lock across adjacent scenes.
+- Keep age range and body type concrete enough to prevent a child from becoming a young adult or an animal from becoming another species.
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
 - Lock identity traits: skin tone, face shape, eye colour, hair colour/style, age, build, and permanent marks. Treat wardrobe/equipment as a default reference, not as identity. Follow explicit outfit changes in the story; also allow sensible changes for clear time jumps, weather, location, occupation, or activity. Keep the outfit consistent across adjacent shots in the same continuous event and never change it arbitrarily. For animals, coat colour and markings are fixed; tack, blankets, or harness may vary when the story requires it.
 - Do not add characters that aren't in the story. If a detail is not applicable, use "not applicable"; if a fact is unclear, choose one stable visual choice rather than changing it scene by scene.
@@ -4176,7 +4179,7 @@ STORY:
         "Use double quotes for all keys and strings, escape quotes and line breaks inside strings, "
         "close every array/object, and include no markdown fences, comments, or trailing commas."
     )
-    data = {"version": 5, "characters": []}
+    data = {"version": 6, "characters": []}
     parse_error = "empty model response"
     for attempt in range(1, 4):
         response = call_text_api(prompt if attempt == 1 else strict_prompt)
@@ -4237,10 +4240,10 @@ STORY:
                 primary_count += 1
                 if primary_count > MAX_PRIMARY_CHARACTER_REFERENCES:
                     item["visual_reference_priority"] = "supporting"
-        return {"version": 5, "characters": cleaned[:11]}
+        return {"version": 6, "characters": cleaned[:11]}
     except Exception as exc:
         log.exception("[Character Bible] Ошибка нормализации извлечённых персонажей: %s", exc)
-        return {"version": 5, "characters": cleaned[:11] if "cleaned" in locals() else []}
+        return {"version": 6, "characters": cleaned[:11] if "cleaned" in locals() else []}
 
 
 # Built from the current project's character bible. This lets the scene lock match
@@ -5988,13 +5991,37 @@ def generate_intro_storyboard_gemini(
                 "chronologically; never invent specific actions or events.\n" + str(opening_text or "")[:2200]
         )
 
+    shot1_window = windows[0] if windows else {}
+    shot1_excerpt = str(shot1_window.get("text", "") or "").strip()
+    later_names = []
+    for character_name in (characters or {}):
+        normalized_name = str(character_name).strip()
+        if not normalized_name:
+            continue
+        appears_later = any(
+            re.search(r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
+                      str(window.get("text", "") or ""), re.I)
+            for window in windows[1:]
+        )
+        appears_in_first = bool(re.search(
+            r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
+            shot1_excerpt, re.I,
+        ))
+        if appears_later and not appears_in_first:
+            later_names.append(normalized_name)
+    later_only_name_block = ", ".join(later_names) if later_names else "(none explicitly named)"
+
     prompt = f"""
 You are an elite visual director working in this selected style: {visual_style_description("video")}.
 Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
 Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
 
 OPENING 15-SECOND HOOK RULE:
-The first one or two clips (00:00–00:16) must immediately earn attention by visibly presenting the key person, animal, object, conflict, or striking contrast already established in the opening narration. Do not spend these first 16 seconds on an anonymous empty landscape or repeated CAST=NONE establishing shots when the words have already introduced a concrete hero, animal, conflict, or meaningful object. Show only what the words in that shot have actually introduced; never invent a character or reveal a later event early. Apply the required CAST classification exactly, and keep every visible mouth closed and still.
+The first one or two clips (00:00–00:16) should earn attention through concrete imagery already established by their own words. Do not reveal future events.
+SHOT 1 SPOILER FIREWALL — STRICT AND HIGHER PRIORITY THAN THE GENERAL HOOK RULE:
+SHOT 1 is exactly the first Whisper window {_format_intro_timecode(float(shot1_window.get("start", 0.0) or 0.0))}-{_format_intro_timecode(float(shot1_window.get("end", FLOW_CLIP_SECONDS) or FLOW_CLIP_SECONDS))}, normally 00:00–00:08. Its visual content MUST be derived exclusively from these words: {shot1_excerpt or '[NO SPOKEN WORDS IN SHOT 1]'}.
+Absolutely do NOT show, hint at, foreshadow, silhouette, reflect, place in the background, or include any person, antagonist, animal, or plot-significant object whose first mention/introduction occurs only in SHOT 2–8. Names known to occur only later: {later_only_name_block}. This ban includes their clothing, signature props, weapons, vehicles, tracks, shadows, portraits and identifying marks. Never borrow from later windows or the general opening summary to enrich SHOT 1.
+For SHOT 1, use only a subject/place/object that is directly supported by its exact first-window words. If no person/animal/plot object has yet been introduced, use an evocative but literal environment/detail only. Later shots may introduce later entities only when their own narration windows reach them. Keep all visible mouths closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -6024,6 +6051,7 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 
 RULES:
 {visual_style_rules("video")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
 - Never use modern or contemporary elements unless the story explicitly takes place today.
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
@@ -6139,6 +6167,13 @@ Example shape:
                 f"or relationship conveyed by these words, in {place_hint}, {era_hint}. "
                 "Do not add another event or unrelated cutaway. Use one restrained continuous action."
             )
+            if index == 0:
+                shot_core += (
+                    " SHOT 1 SPOILER FIREWALL: show only subjects directly supported by this first 00:00-00:08 "
+                    "narration window; never include a person, animal, antagonist, signature prop or plot object "
+                    "first introduced in any later shot."
+                )
+            shot_core += " " + FLOW_VISUAL_FIDELITY_RULES
         else:
             shot_core = (
                 f"Create a quiet continuity shot in {place_hint}, {era_hint}, consistent with the immediately "
@@ -6506,6 +6541,24 @@ def generate_scene_plan(
                 f"NEXT CONTEXT (continuity only): {after or '(none)'}"
             )
 
+        bible_entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+        bible_lines = []
+        for entry in bible_entries if isinstance(bible_entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            bible_lines.append(
+                "- {name} [{kind}]: age/stage={age}; build={build}; coat/skin={coat}; marks={marks}; "
+                "continuity_lock={lock}".format(
+                    name=entry.get("name", "unnamed"),
+                    kind=entry.get("kind", "human"),
+                    age=entry.get("age_or_stage", "not specified"),
+                    build=entry.get("build_or_body", "not specified"),
+                    coat=entry.get("skin_tone_or_coat", "not specified"),
+                    marks=entry.get("distinctive_features", "not specified"),
+                    lock=entry.get("continuity_lock", "not specified"),
+                )
+            )
+        character_bible_block = "\\n".join(bible_lines) or "(no recurring-character bible entries)"
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme.
@@ -6518,6 +6571,12 @@ Allowed markers:
 - CAST=SUPPORTING: a named/identifiable secondary character is visibly performing the current beat; keep the protagonist out of frame.
 - CAST=BOTH: the current beat genuinely shows the protagonist interacting with a relevant secondary character.
 - CAST=NONE: a specific object, place, animal, document, vehicle, or environment is the actual focal subject, and no human action/dialogue is happening in this beat.
+
+CANONICAL CHARACTER AGE / SPECIES BIBLE (binding for every clip):
+{character_bible_block}
+
+VISUAL FIDELITY LOCKS:
+{FLOW_VISUAL_FIDELITY_RULES}
 
 DIRECTORIAL PRIORITIES:
 1. Narration-to-image fidelity is the top priority. If the current narration describes a person speaking, answering, asking, meeting, entering, opening something, handing something over, looking at someone, reacting, or performing another visible action, show the relevant person(s) and that action. Do not replace a narrated dialogue/action with an empty room, generic scenery, or unrelated symbolic object.
@@ -6715,6 +6774,18 @@ CLIPS:
     return plans
 
 
+FLOW_VISUAL_FIDELITY_RULES = """
+VISUAL FIDELITY / ANTI-ARTIFACT LOCKS — obey literally for this exact narration window:
+- AGE + BODY LOCK: keep each recurring person within the exact age or narrow age range in the character bible, with unchanged build and proportions. For minors show unmistakably child/adolescent anatomy (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face and adolescent proportions); NEVER render a child as a young adult or silently increase age between shots.
+- ANIMAL SPECIES LOCK: depict the exact named species/type and its permanent coat/markings. A horse remains a horse (never a mule or donkey); preserve identifying details such as size, mane and a white forehead star in every adjacent shot.
+- HISTORICAL / RURAL ROAD LOCK: when the era is historical/non-modern or a road is rural/mountainous, use unpaved dirt, dust or gravel only; strictly NO modern asphalt, paved highway, painted road-lane markings or modern power lines.
+- NATURAL FACE SHADOW LOCK: a hat brim or backlight may shade a face, but render natural soft shadow with visible realistic facial contours and jawline; NEVER turn the face into a flat solid-black void (#000000), black mask or featureless oval in daylight.
+- LITERAL NEGATION LOCK: obey words such as empty, bare, stripped, fallen, missing, dry, broken, exhausted, absent and explicit "no/not". Show the stated absence or depleted state literally (an empty/bare pepper bundle is empty or withered, not a full juicy bunch); do not replace negated details with attractive invented abundance.
+- TIME-OF-DAY LOCK: follow the exact stated time and light. When the current text says night/darkness, render true dim night lighting and believable night shadows; do not add daylight, a bright daytime window or sunrise unless the current words explicitly say so.
+- Do not invent a species, marking, person, road surface, prop, weather condition or lighting source that contradicts the current words or established character bible.
+""".strip()
+
+
 def generate_video_prompt(
         clip_index: int,
         segment_text: str,
@@ -6755,6 +6826,7 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("video")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Keep colour, lighting, texture and motion consistent with the selected style.
 - Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -6788,7 +6860,7 @@ Return ONLY the final video prompt, 70-120 words.
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
-        f"{plan_entry}. Period-appropriate lighting, story-accurate subjects, "
+        f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Period-appropriate lighting, story-accurate subjects, "
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
     )
@@ -6846,6 +6918,7 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("image")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -6873,7 +6946,7 @@ Return ONLY the final image prompt, 40-75 words.
     else:
         base_prompt = (
             f"{visual_style_description('image').capitalize()} of {segment_text[:350]}, "
-            f"{plan_entry}. Rich readable colours, clear focal subject, "
+            f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Rich readable colours, clear focal subject, "
             f"edge-to-edge 16:9 composition, no frames or monochrome treatment."
         )
     # Prompt prefetch runs in a worker thread. Defer the mutable, global alias-index
@@ -19937,6 +20010,14 @@ async def process_project(
                     f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
                 )
+                # The project's selected channel etalon is mandatory on every main-scene
+                # protagonist/BOTH frame, even when alias matching misses the unnamed narrator.
+                if cast_mode in {"PROTAGONIST", "BOTH"}:
+                    project_hero_path, _project_hero_entry = get_project_hero_etalon(analysis)
+                    if project_hero_path and is_valid_image(project_hero_path):
+                        hero_key = str(project_hero_path.resolve()).casefold()
+                        if not any(str(path.resolve()).casefold() == hero_key for path in scene_reference_images):
+                            scene_reference_images.insert(0, project_hero_path)
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
                     generation_prompt = (
