@@ -7132,12 +7132,30 @@ class FlowQuotaError(RuntimeError):
 
 
 def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bool:
-    """Only allow QUIC recovery for Flow's generic 'something went wrong' family."""
-    if isinstance(error_or_marker, (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError)):
+    """Allow only generic generation failures; policy, quota, audio and media-kind errors are excluded."""
+    if isinstance(error_or_marker, (
+        FlowGenerationRejectedError,
+        FlowPolicyBlockError,
+        FlowQuotaError,
+        FlowAudioGenerationError,
+        FlowWrongMediaKindError,
+    )):
+        return False
+    normalized = _normalize_flow_policy_text(str(error_or_marker))
+    excluded_markers = (
+        "flowgenerationrejectederror",
+        "flowpolicyblockerror",
+        "flowquotaerror",
+        "third party content provider",
+        "third party rights holder",
+        "content policy",
+        "policy refusal",
+        "quota",
+    )
+    if any(_normalize_flow_policy_text(marker) in normalized for marker in excluded_markers):
         return False
     if isinstance(error_or_marker, FlowGenerationFailedError):
         return True
-    normalized = _normalize_flow_policy_text(str(error_or_marker))
     if normalized.startswith("flowgenerationfailederror "):
         return True
     generic_markers = (
