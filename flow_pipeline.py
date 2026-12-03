@@ -8442,7 +8442,7 @@ def _chrome_processes_for_profile(profile: dict[str, Any]) -> list[psutil.Proces
     return list(matched.values())
 
 
-def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 10.0) -> int:
+def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0) -> int:
     """Close only Chrome processes whose exact profile path or CDP port matches."""
     processes = _chrome_processes_for_profile(profile)
     if not processes:
@@ -8482,8 +8482,9 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 10.0)
         except Exception as exc:
             log.warning("[Chrome] WM_CLOSE не удалось отправить профилю %s: %s", profile.get("name", "?"), exc)
 
-    # Give WM_CLOSE a brief opportunity to flush Chrome's profile state.
-    grace = max(0.0, min(2.0, float(timeout) / 4.0))
+    # Preserve the existing graceful-close window used by normal profile rotation;
+    # only terminate after Chrome has had its full shutdown/Local State flush interval.
+    grace = max(0.0, float(timeout))
     _, alive = psutil.wait_procs(processes, timeout=grace)
     for proc in alive:
         try:
