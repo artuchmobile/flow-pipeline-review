@@ -3622,7 +3622,51 @@ def proofread_whisper_segments(
             return src_word[:1].upper() + src_word[1:]
         return src_word
 
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    opcodes = matcher.get_opcodes()
+
+    def _starts_new_sentence(target: dict[str, Any]) -> bool:
+        """Use punctuation immediately before the token, including the prior Whisper segment."""
+        segment_index = int(target["segment"])
+        prefix = seg_joined_texts.get(segment_index, "")[:int(target["start"])].rstrip()
+        if prefix:
+            return bool(re.search(r"[.!?…][\"'”’»)]*$", prefix))
+        previous_texts = [
+            str(seg_joined_texts.get(index, "") or "").rstrip()
+            for index in range(segment_index - 1, -1, -1)
+            if str(seg_joined_texts.get(index, "") or "").strip()
+        ]
+        if not previous_texts:
+            return True
+        return bool(re.search(r"[.!?…][\"'”’»)]*$", previous_texts[0]))
+
+    for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == "equal":
+            # Whisper occasionally capitalizes an ordinary noun mid-sentence.
+            # Restore lowercase only when source narration itself is lowercase and
+            # this token is not at a sentence boundary; real source proper nouns stay capitalized.
+            for offset in range(min(i2 - i1, j2 - j1)):
+                source_raw = str(source_tokens[i1 + offset][1])
+                target = whisper_tokens[j1 + offset]
+                if (
+                    source_raw
+                    and source_raw.islower()
+                    and target["norm"] == source_tokens[i1 + offset][0]
+                    and target["raw"] != source_raw
+                    and not _starts_new_sentence(target)
+                ):
+                    segment_index = int(target["segment"])
+                    if target["word_index"] is not None:
+                        word_edits.setdefault((segment_index, target["word_index"]), []).append(
+                            (target["w_start"], target["w_end"], source_raw)
+                        )
+                    else:
+                        text_edits.setdefault(segment_index, []).append(
+                            (target["start"], target["end"], source_raw)
+                        )
+                    changed_segments.add(segment_index)
+                    token_edits += 1
+            continue
+
         if tag != "replace" or not (1 <= i2 - i1 <= 2 and 1 <= j2 - j1 <= 2):
             continue
         targets = whisper_tokens[j1:j2]
@@ -3631,7 +3675,28 @@ def proofread_whisper_segments(
         old_joined = "".join(item["norm"] for item in targets)
         new_joined = "".join(item[0] for item in source_tokens[i1:i2])
         similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
-        if similarity < 0.82 or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
+        short_particle_join = (
+            i2 - i1 == 2
+            and j2 - j1 == 1
+            and 1 <= len(str(source_tokens[i1][0])) <= 3
+            and opcode_index > 0
+            and opcode_index + 1 < len(opcodes)
+            and opcodes[opcode_index - 1][0] == "equal"
+            and opcodes[opcode_index + 1][0] == "equal"
+        )
+        if short_particle_join:
+            shared_bigrams = any(
+                new_joined[pos:pos + 2] in old_joined
+                for pos in range(max(0, len(new_joined) - 1))
+            )
+            edge_match = bool(old_joined and new_joined and (
+                old_joined[0] == new_joined[0] or old_joined[-1] == new_joined[-1]
+            ))
+            if similarity < 0.62 or not (edge_match or shared_bigrams):
+                continue
+        elif similarity < 0.82:
+            continue
+        if old_joined == new_joined and (i2 - i1) == (j2 - j1):
             continue
         segment_index = targets[0]["segment"]
         current = seg_joined_texts[segment_index]
