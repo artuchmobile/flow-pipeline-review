@@ -8528,10 +8528,13 @@ def toggle_chrome_quic_flag(user_data_dir: str | Path) -> str:
     else:
         data = {}
 
-    browser = data.get("browser")
-    if not isinstance(browser, dict):
+    if "browser" not in data:
         browser = {}
         data["browser"] = browser
+    else:
+        browser = data["browser"]
+        if not isinstance(browser, dict):
+            raise RuntimeError("browser в Chrome Local State имеет неожиданный тип; отказ от перезаписи данных.")
     experiments = browser.get("enabled_labs_experiments")
     if experiments is None:
         experiments = []
@@ -8912,7 +8915,9 @@ class FlowController:
         user_data_dir = profile["user_data_dir"]
 
         if not cdp_alive(port):
-            running_pids = find_chrome_process_for_profile(user_data_dir)
+            running_pids = find_chrome_process_for_port(port)
+            if not running_pids:
+                running_pids = find_chrome_process_for_profile(user_data_dir)
             if running_pids:
                 raise FlowTechnicalError(
                     f"Профиль {profile_name} уже открыт (PID {running_pids[0]}), "
@@ -12143,6 +12148,7 @@ async def generate_flow_with_failover(
     if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0:
         max_target_attempts += max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
     profile_attempts = 0
+    quic_toggle_attempts_used = 0
     tried: set[str] = set()
     last_error: Exception | None = None
 
@@ -12279,7 +12285,7 @@ async def generate_flow_with_failover(
         )
         quic_extra_attempts = (
             min(
-                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
                 max(0, remaining_budget - per_profile_limit),
             )
             if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0
@@ -12536,6 +12542,15 @@ async def generate_flow_with_failover(
                 pass
             manager.active_controller = None
             manager.active_profile_name = None
+
+        finally:
+            # The two configured QUIC toggles are a target-wide reserve. Do not spend
+            # those extra slots repeatedly on every profile and accidentally reduce
+            # the ordinary cross-profile failover budget.
+            quic_toggle_attempts_used += min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
+                max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
+            )
 
         await asyncio.sleep(1)
 
