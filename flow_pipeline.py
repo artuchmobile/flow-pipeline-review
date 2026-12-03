@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-03-QUIC-RECOVERY-CLI-SWITCH-V81"
+PIPELINE_VERSION = "2026-12-03-V87-RHYTHM-XFADE-SYNC-PROMPT-SUBTITLE-FIX"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -57,7 +57,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v6-safe-children-pregnancy-adaptive-model-split-retry"
+SCENE_PLAN_VERSION = "contextual-action-priority-v7-age-species-literal-detail-rhythm-split"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -343,7 +343,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v1-whisper-silence-aligned"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v2-first-shot-spoiler-firewall-continuity-lock"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -365,7 +365,7 @@ ENABLE_SUBTITLE_KARAOKE = False
 # are not anti-detection measures and do not make repetitive material eligible for YPP.
 # Restored visual-variation / Ken Burns parameters from the original montage.
 SLIDE_MIN_DUR = 6.0
-SLIDE_MAX_DUR = 13.5
+SLIDE_MAX_DUR = 9.5
 AUDIO_PITCH_JITTER = (0.988, 1.012)
 AUDIO_TEMPO_JITTER = (0.995, 1.005)
 CROP_PERCENT_RANGE = (0.015, 0.045)
@@ -386,9 +386,9 @@ TRANSITION_DURATION_RANGE = (0.25, 0.40)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-whip-zoom-dissolve-fadeblack-v2"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-45-dissolve-40-dynamic-15-fadeblack-xfade-comp-v3"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
-SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v79-short-scenes"
+SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v87-max-9s5"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
 # 2.5D depth parallax is applied to still-image scenes rendered into video clips,
@@ -5273,11 +5273,11 @@ INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
 INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
-MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35"
+MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-rhythm-safe"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
-MAIN_VIDEO_INSERT_MAX_DUR = 9.2
+MAIN_VIDEO_INSERT_MAX_DUR = SLIDE_MAX_DUR
 MAIN_VIDEO_INSERT_TARGET_DUR = 8.0
 MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
 
@@ -5554,7 +5554,7 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
         clip = main_clips[i]
         start = float(clip["start"])
         end = float(clip["end"])
-        if end - start > MAIN_VIDEO_INSERT_MAX_DUR:
+        if end - start > MAIN_VIDEO_INSERT_MAX_DUR + 0.05:
             cut = _nearest_whisper_cut(
                 segments, start + MAIN_VIDEO_INSERT_TARGET_DUR,
                 start + MAIN_VIDEO_INSERT_MIN_DUR, min(end, start + MAIN_VIDEO_INSERT_MAX_DUR)
@@ -5563,11 +5563,6 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
                 continue
             remainder_end = end
             next_record = main_clips[i + 1] if i + 1 < len(main_clips) else None
-            if remainder_end - cut < 5.5:
-                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 22.0:
-                    continue
-                remainder_end = float(next_record["end"])
-                merged_next_indices.add(i + 1)
             remainder = dict(clip)
             remainder["start"] = round(cut, 3)
             remainder["end"] = round(remainder_end, 3)
@@ -5577,30 +5572,25 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             remainder["video_insert_assigned"] = True
             remainder["scene_break"] = False
             remainder["text"] = get_text_for_timeslot(segments, cut, remainder_end)
-            remainder["plan"] = str(next_record.get("plan", "")) if (
-                i + 1 in merged_next_indices and next_record) else ""
+            remainder["plan"] = ""
+            remainder["_needs_scene_plan_rebuild"] = True
+            clip["_needs_scene_plan_rebuild"] = True
             remainder["image_path"] = str(Path(clip["image_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.jpg"))
             remainder["output_path"] = str(Path(clip["output_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.mp4"))
-            if i + 1 in merged_next_indices:
-                remainder["transition_out"] = next_record.get("transition_out", "cut")
-                remainder["transition_dur"] = float(next_record.get("transition_dur", 0.0) or 0.0)
-            else:
-                remainder["transition_out"] = clip.get("transition_out", "cut")
-                remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
+            remainder["transition_out"] = clip.get("transition_out", "cut")
+            remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
             remainder["remainder_of_scene"] = i + 1
             remainder_by_index[i] = remainder
             clip["end"] = round(cut, 3)
             clip["duration"] = round(cut - start, 3)
             clip["text"] = get_text_for_timeslot(segments, start, cut)
-            clip["transition_out"] = "cut"
-            clip["transition_dur"] = 0.0
+            clip["transition_out"] = "dissolve"
+            clip["transition_dur"] = round(random.uniform(0.25, 0.35), 3)
         if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
             clip["media_type"] = "video"
 
     expanded = []
     for i, clip in enumerate(main_clips):
-        if i in merged_next_indices:
-            continue
         expanded.append(clip)
         if i in remainder_by_index:
             expanded.append(remainder_by_index[i])
@@ -5610,22 +5600,71 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
         clip["start"] = round(cursor, 3)
         clip["end"] = round(cursor + duration, 3)
         clip["duration"] = round(duration, 3)
+        clip["text"] = get_text_for_timeslot(segments, cursor, cursor + duration)
+        clip["planned_start"] = round(cursor, 3)
+        clip["planned_end"] = round(cursor + duration, 3)
         clip["index"] = index
         clip["media_type"] = "video" if clip.get("media_type") == "video" else "image"
         clip["video_insert_assigned"] = True
         cursor = clip["end"]
     if expanded:
         delta = round(float(audio_duration) - float(expanded[-1]["end"]), 3)
-        expanded[-1]["end"] = round(float(audio_duration), 3)
-        expanded[-1]["duration"] = round(expanded[-1]["duration"] + delta, 3)
+        if abs(delta) <= 0.10:
+            adjusted_duration = max(0.05, float(expanded[-1]["duration"]) + delta)
+            if adjusted_duration <= SLIDE_MAX_DUR + 0.05:
+                expanded[-1]["end"] = round(float(audio_duration), 3)
+                expanded[-1]["duration"] = round(adjusted_duration, 3)
+                expanded[-1]["text"] = get_text_for_timeslot(
+                    segments, float(expanded[-1]["start"]), float(audio_duration)
+                )
+        elif delta > 0.10:
+            # Do not stretch the last slide to absorb a large residual. Preserve the narration clock.
+            cursor = float(expanded[-1]["end"])
+            remaining = delta
+            while remaining > 0.05:
+                duration = min(SLIDE_MAX_DUR, remaining)
+                if remaining - duration < 4.5 and duration > 5.5:
+                    duration = round(remaining * 0.5, 3)
+                end_time = min(float(audio_duration), cursor + duration)
+                extra_index = len(expanded)
+                source = dict(expanded[-1])
+                source.update({
+                    "start": round(cursor, 3), "end": round(end_time, 3),
+                    "duration": round(end_time - cursor, 3), "index": extra_index,
+                    "media_type": "image", "done": False, "prompt": "", "plan": "",
+                    "needs_regeneration": True, "_needs_scene_plan_rebuild": True,
+                    "scene_break": False, "video_insert_assigned": True,
+                    "text": get_text_for_timeslot(segments, cursor, end_time),
+                    "image_path": str(Path(str(source["image_path"])).with_name(
+                        f"scene_timeline_remainder_{extra_index + 1:04d}.jpg")),
+                    "output_path": str(Path(str(source["output_path"])).with_name(
+                        f"scene_timeline_remainder_{extra_index + 1:04d}.mp4")),
+                })
+                expanded.append(source)
+                cursor = end_time
+                remaining = max(0.0, float(audio_duration) - cursor)
+        else:
+            # The planned intervals exceeded the audio clock; trim only the final slot.
+            last = expanded[-1]
+            last_duration = float(last["duration"]) + delta
+            if last_duration < 0.05:
+                raise RuntimeError(
+                    f"[Veo Inserts] Planned main timeline exceeds audio clock by {-delta:.3f}s; cannot safely trim its last scene."
+                )
+            last["duration"] = round(last_duration, 3)
+            last["end"] = round(float(audio_duration), 3)
+            last["text"] = get_text_for_timeslot(segments, float(last["start"]), float(audio_duration))
     final_indices = [i for i, clip in enumerate(expanded) if clip.get("media_type") == "video"]
     gaps = [b - a - 1 for a, b in zip(final_indices, final_indices[1:])]
     has_climax_pair = any(gap == 0 and 0.65 <= (a / max(1, len(expanded)-1)) <= 0.92
                           for a, b in zip(final_indices, final_indices[1:]) for gap in [b-a-1])
+    max_slide_duration = max((float(x.get("end", 0.0)) - float(x.get("start", 0.0)) for x in expanded), default=0.0)
+    if max_slide_duration > SLIDE_MAX_DUR + 0.10:
+        raise RuntimeError(f"[Veo Inserts] Slot exceeded rhythm ceiling: {max_slide_duration:.3f}s")
     log.info(
-        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s",
+        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s | max_slot=%.3fs",
         len(final_indices), len(expanded), float(MAIN_VIDEO_INSERT_SHARE) * 100.0,
-        has_climax_pair, final_indices, gaps,
+        has_climax_pair, final_indices, gaps, max_slide_duration,
     )
     return expanded
 
@@ -13195,8 +13234,12 @@ def fit_semantic_scene_count(
         candidates = []
         for i in range(len(result) - 1):
             combined = float(result[i + 1]["end"]) - float(result[i]["start"])
-            pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
-            candidates.append((pause, abs(combined - 15.0), i))
+            # Preserve the old scene count only when a merge cannot recreate long still holds.
+            if combined <= min(10.5, SLIDE_MAX_DUR + 1.0):
+                pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
+                candidates.append((pause, abs(combined - 8.5), i))
+        if not candidates:
+            break
         _, _, index = min(candidates)
         result[index]["end"] = result[index + 1]["end"]
         result[index]["_sentence_to"] = result[index + 1].get("_sentence_to")
@@ -13353,30 +13396,51 @@ def plan_semantic_scene_intervals(
             for pidx, piece in enumerate(pieces):
                 repaired.append({"from": piece[0]["id"], "to": piece[-1]["id"],
                                  "scene_break": bool(group.get("scene_break", False)) if pidx == 0 else False})
-        # Merge tiny groups with the preceding group to avoid flash-scene cuts.
+        # Merge a short remainder only when the resulting still remains within the rhythm ceiling.
         merged = []
         pending_short = None
         for group in repaired:
             chunk = [x for x in units if group["from"] <= x["id"] <= group["to"]]
             dur = float(chunk[-1]["end"]) - float(chunk[0]["start"])
             if dur < 6.5:
-                prev_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"])) if merged else 0.0
-                if merged and (float(chunk[-1]["end"]) - prev_start) <= max_dur:
+                prev_start = (
+                    float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
+                    if merged else 0.0
+                )
+                combined_with_previous = float(chunk[-1]["end"]) - prev_start
+                if merged and combined_with_previous <= min(10.5, max_dur + 1.0):
                     merged[-1]["to"] = group["to"]
                 elif pending_short is None:
                     pending_short = dict(group)
                 else:
-                    pending_short["to"] = group["to"]
+                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+                    pending_end = float(chunk[-1]["end"])
+                    if pending_end - pending_start <= min(10.5, max_dur + 1.0):
+                        pending_short["to"] = group["to"]
+                    else:
+                        merged.append(pending_short)
+                        pending_short = dict(group)
             else:
                 if pending_short is not None:
-                    group = dict(group)
-                    group["from"] = pending_short["from"]
-                    group["scene_break"] = pending_short.get("scene_break", False)
+                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+                    combined_pending = float(chunk[-1]["end"]) - pending_start
+                    if combined_pending <= min(10.5, max_dur + 1.0):
+                        group = dict(group)
+                        group["from"] = pending_short["from"]
+                        group["scene_break"] = pending_short.get("scene_break", False)
+                    else:
+                        merged.append(pending_short)
                     pending_short = None
                 merged.append(dict(group))
         if pending_short is not None:
+            pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+            pending_end = float(next(x["end"] for x in units if x["id"] == pending_short["to"]))
             if merged:
-                merged[-1]["to"] = pending_short["to"]
+                previous_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
+                if pending_end - previous_start <= min(10.5, max_dur + 1.0):
+                    merged[-1]["to"] = pending_short["to"]
+                else:
+                    merged.append(pending_short)
             else:
                 merged.append(pending_short)
         all_groups.extend(merged)
@@ -18954,7 +19018,7 @@ async def process_project(
             )
         elif USE_DYNAMIC_SLIDE_INTERVALS:
             semantic_scenes = plan_semantic_scene_intervals(
-                segments, audio_duration, intro_duration, min_dur=6.0, target_dur=10.0, max_dur=13.5
+                segments, audio_duration, intro_duration, min_dur=5.8, target_dur=8.5, max_dur=SLIDE_MAX_DUR
             )
             # Existing projects keep their previous scene count so semantic timing
             # never increases the number of Flow image requests.
@@ -18963,18 +19027,40 @@ async def process_project(
                 semantic_scenes = fit_semantic_scene_count(semantic_scenes, segments, prior_count, intro_duration,
                                                            audio_duration)
             if prior_count and len(semantic_scenes) != prior_count:
-                log.warning(
-                    "[Semantic Planning] Не удалось безопасно подогнать границы к прежнему числу сцен (%s); сохраняю прежний таймлайн, чтобы не увеличивать квоты Flow.",
-                    prior_count)
                 old_records_for_count = state.data.get("main_clips", [])
-                semantic_scenes = [
-                    {"start": float(item[0]), "end": float(item[1]),
-                     "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(
-                         old_records_for_count) else False,
-                     "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(
-                         old_records_for_count) else 0.0}
-                    for i, item in enumerate(saved_intervals) if item is not None
-                ]
+                legacy_has_overlong_slides = any(
+                    float(item[1]) - float(item[0]) > min(10.5, SLIDE_MAX_DUR + 1.0)
+                    for item in saved_intervals if item is not None
+                )
+                semantic_has_safe_clock = bool(semantic_scenes) and all(
+                    0.0 < float(item["end"]) - float(item["start"]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
+                    for item in semantic_scenes
+                )
+                if legacy_has_overlong_slides and semantic_has_safe_clock:
+                    log.warning(
+                        "[Semantic Planning] Старый таймлайн содержит статичные окна >10.5s; "
+                        "сохраняю новую разбивку (%s вместо %s сцен), чтобы устранить зависания.",
+                        len(semantic_scenes), prior_count,
+                    )
+                else:
+                    log.warning(
+                        "[Semantic Planning] Не удалось подогнать сцены к прежнему числу (%s); "
+                        "сохраняю прежний таймлайн только если все его окна не длиннее 10.5s.",
+                        prior_count,
+                    )
+                    legacy_intervals_safe = all(
+                        float(item[1]) - float(item[0]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
+                        for item in saved_intervals if item is not None
+                    )
+                    if legacy_intervals_safe:
+                        semantic_scenes = [
+                            {"start": float(item[0]), "end": float(item[1]),
+                             "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(
+                                 old_records_for_count) else False,
+                             "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(
+                                 old_records_for_count) else 0.0}
+                            for i, item in enumerate(saved_intervals) if item is not None
+                        ]
             intervals = [(float(x["start"]), float(x["end"])) for x in semantic_scenes]
             if not intervals:
                 intervals = calculate_dynamic_slide_intervals(audio_duration, start_time=intro_duration)
