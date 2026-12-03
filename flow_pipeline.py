@@ -9420,7 +9420,19 @@ class FlowController:
 
         # Reuse the normal profile launcher and CDP connect path; no chrome://flags UI
         # interaction is performed. connect() restores the Flow tab/project dynamically.
-        await self.connect(profile)
+        try:
+            await self.connect(profile)
+        except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+            raise
+        except Exception:
+            # connect() may fail before self.profile is assigned; do not leave a
+            # half-started browser holding this profile's Local State/session.
+            if self.profile is None:
+                try:
+                    await asyncio.to_thread(close_chrome_profile_process, profile)
+                except Exception:
+                    pass
+            raise
         if previous_url and "/project/" in previous_url.casefold():
             try:
                 if str(getattr(self.page, "url", "") or "") != previous_url:
@@ -9467,6 +9479,7 @@ class FlowController:
                     f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
                 )
 
+            profile_name = str((self.profile or {}).get("name", "unknown"))
             if (
                 ENABLE_FLOW_QUIC_TOGGLE_RECOVERY
                 and should_use_flow_quic_toggle_recovery(marker)
@@ -9484,7 +9497,7 @@ class FlowController:
                 except Exception as exc:
                     raise FlowGenerationFailedError(
                         f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} failed for "
-                        f"{(self.profile or {}).get('name', 'active profile')}: {exc}"
+                        f"{profile_name}: {exc}"
                     ) from exc
                 self._flow_quic_extra_attempts_granted += 1
                 raise FlowQuicRecoveryRetry(
@@ -11441,7 +11454,7 @@ class FlowController:
 
             except FlowQuicRecoveryRetry as e:
                 last_error = e
-                if self._flow_quic_extra_attempts_granted > standard_attempt_limit - base_standard_attempt_limit:
+                if standard_attempt_limit - base_standard_attempt_limit >= self._flow_quic_extra_attempt_limit:
                     raise FlowGenerationFailedError(
                         "QUIC recovery completed but no bounded prompt-resubmission slot remains."
                     ) from e
