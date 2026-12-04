@@ -21,6 +21,7 @@ import urllib.request
 import unicodedata
 import numpy as np
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,8 +33,10 @@ import requests
 from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
-PIPELINE_VERSION = "2026-11-27-UNIFIED-MASTERING-CLEAN-EXPORT-V75"
+
+PIPELINE_VERSION = "2026-12-03-V87.2-CHARACTER-INTRO-FIDELITY"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
 # ============================================================================
 # CONFIG
@@ -54,7 +57,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v6-safe-children-pregnancy-adaptive-model-split-retry"
+SCENE_PLAN_VERSION = "contextual-action-priority-v7-age-species-literal-detail-rhythm-split"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -88,6 +91,7 @@ def get_channel_hero_skin_override(channel_name: str) -> str:
             return str(prompt or "").strip()
     return ""
 
+
 # ------------------------------------------------------------
 # Flow browser
 # ------------------------------------------------------------
@@ -105,6 +109,13 @@ FLOW_WINDOW_VISIBLE_GRAB_WIDTH = 300
 FLOW_WINDOW_VISIBLE_GRAB_HEIGHT = 60
 
 CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+ENABLE_FLOW_QUIC_TOGGLE_RECOVERY = True
+# Apply transport overrides to the dedicated Flow Chrome process, not Local State.
+# First try Disabled, then restore Default (or reverse the order when already Disabled).
+FLOW_QUIC_RECOVERY_MODES = ("disabled", "default")
+FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = len(FLOW_QUIC_RECOVERY_MODES)
+FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
+FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS = 45
 
 FLOW_HOME_URL = "https://flow.google.com/"
 
@@ -120,42 +131,76 @@ FLOW_PROMPT_BOX_WAIT_SECONDS = 90.0
 
 FLOW_PROFILES = [
     # Все профили имеют уникальные user_data_dir и CDP-порты; все включённые профили поддерживают изображения и видео.
-    {"name": "pro_01", "user_data_dir": r"C:\FlowAccounts\pro_01", "port": 9333, "enabled": True, "supports_video": True},
-    {"name": "pro_02", "user_data_dir": r"C:\FlowAccounts\pro_02", "port": 9334, "enabled": True, "supports_video": True},
-    {"name": "pro_03", "user_data_dir": r"C:\FlowAccounts\pro_03", "port": 9335, "enabled": True, "supports_video": True},
-    {"name": "pro_04", "user_data_dir": r"C:\FlowAccounts\pro_04", "port": 9336, "enabled": True, "supports_video": True},
-    {"name": "pro_01_test", "user_data_dir": r"C:\FlowAccounts\pro_01_test", "port": 9341, "enabled": True, "supports_video": True},
-    {"name": "pro_01_clean", "user_data_dir": r"C:\FlowAccounts\pro_01_clean", "port": 9342, "enabled": True, "supports_video": True},
-    {"name": "pro_02_clean", "user_data_dir": r"C:\FlowAccounts\pro_02_clean", "port": 9344, "enabled": True, "supports_video": True},
-    {"name": "pro_06", "user_data_dir": r"C:\FlowAccounts\pro_06", "port": 9345, "enabled": True, "supports_video": True},
-    {"name": "pro_07", "user_data_dir": r"C:\FlowAccounts\pro_07", "port": 9346, "enabled": True, "supports_video": True},
-    {"name": "pro_08", "user_data_dir": r"C:\FlowAccounts\pro_08", "port": 9347, "enabled": True, "supports_video": True},
-    {"name": "pro_05", "user_data_dir": r"C:\FlowAccounts\pro_05", "port": 9337, "enabled": True, "supports_video": False},
-    {"name": "pro_09", "user_data_dir": r"C:\FlowAccounts\pro_09", "port": 9348, "enabled": True, "supports_video": True},
-    {"name": "pro_10", "user_data_dir": r"C:\FlowAccounts\pro_10", "port": 9349, "enabled": True, "supports_video": True},
-    {"name": "pro_11", "user_data_dir": r"C:\FlowAccounts\pro_11", "port": 9350, "enabled": True, "supports_video": True},
-    {"name": "pro_12", "user_data_dir": r"C:\FlowAccounts\pro_12", "port": 9351, "enabled": True, "supports_video": True},
-    {"name": "pro_13", "user_data_dir": r"C:\FlowAccounts\pro_13", "port": 9352, "enabled": False, "supports_video": False},
-    {"name": "pro_14", "user_data_dir": r"C:\FlowAccounts\pro_14", "port": 9353, "enabled": True, "supports_video": True},
-    {"name": "pro_15", "user_data_dir": r"C:\FlowAccounts\pro_15", "port": 9354, "enabled": True, "supports_video": True},
-    {"name": "pro_16", "user_data_dir": r"C:\FlowAccounts\pro_16", "port": 9355, "enabled": True, "supports_video": True},
-    {"name": "pro_17", "user_data_dir": r"C:\FlowAccounts\pro_17", "port": 9356, "enabled": True, "supports_video": True},
-    {"name": "pro_18", "user_data_dir": r"C:\FlowAccounts\pro_18", "port": 9357, "enabled": True, "supports_video": True},
-    {"name": "pro_19", "user_data_dir": r"C:\FlowAccounts\pro_19", "port": 9358, "enabled": True, "supports_video": True},
-    {"name": "pro_20", "user_data_dir": r"C:\FlowAccounts\pro_20", "port": 9359, "enabled": True, "supports_video": False},
-    {"name": "pro_21", "user_data_dir": r"C:\FlowAccounts\pro_21", "port": 9360, "enabled": True, "supports_video": True},
-    {"name": "pro_22", "user_data_dir": r"C:\FlowAccounts\pro_22", "port": 9361, "enabled": True, "supports_video": True},
-    {"name": "pro_23", "user_data_dir": r"C:\FlowAccounts\pro_23", "port": 9362, "enabled": True, "supports_video": True},
-    {"name": "pro_24", "user_data_dir": r"C:\FlowAccounts\pro_24", "port": 9363, "enabled": True, "supports_video": True},
-    {"name": "pro_25", "user_data_dir": r"C:\FlowAccounts\pro_25", "port": 9364, "enabled": True, "supports_video": True},
-    {"name": "pro_26", "user_data_dir": r"C:\FlowAccounts\pro_26", "port": 9365, "enabled": True, "supports_video": False},
-    {"name": "pro_27", "user_data_dir": r"C:\FlowAccounts\pro_27", "port": 9366, "enabled": True, "supports_video": True},
-    {"name": "pro_28", "user_data_dir": r"C:\FlowAccounts\pro_28", "port": 9367, "enabled": True, "supports_video": True},
-    {"name": "pro_29", "user_data_dir": r"C:\FlowAccounts\pro_29", "port": 9368, "enabled": True, "supports_video": True},
-    {"name": "pro_30", "user_data_dir": r"C:\FlowAccounts\pro_30", "port": 9369, "enabled": True, "supports_video": True},
+    {"name": "pro_01", "user_data_dir": r"C:\FlowAccounts\pro_01", "port": 9333, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_02", "user_data_dir": r"C:\FlowAccounts\pro_02", "port": 9334, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_03", "user_data_dir": r"C:\FlowAccounts\pro_03", "port": 9335, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_04", "user_data_dir": r"C:\FlowAccounts\pro_04", "port": 9336, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_01_test", "user_data_dir": r"C:\FlowAccounts\pro_01_test", "port": 9341, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_01_clean", "user_data_dir": r"C:\FlowAccounts\pro_01_clean", "port": 9342, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_02_clean", "user_data_dir": r"C:\FlowAccounts\pro_02_clean", "port": 9344, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_06", "user_data_dir": r"C:\FlowAccounts\pro_06", "port": 9345, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_07", "user_data_dir": r"C:\FlowAccounts\pro_07", "port": 9346, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_08", "user_data_dir": r"C:\FlowAccounts\pro_08", "port": 9347, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_05", "user_data_dir": r"C:\FlowAccounts\pro_05", "port": 9337, "enabled": True,
+     "supports_video": False},
+    {"name": "pro_09", "user_data_dir": r"C:\FlowAccounts\pro_09", "port": 9348, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_10", "user_data_dir": r"C:\FlowAccounts\pro_10", "port": 9349, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_11", "user_data_dir": r"C:\FlowAccounts\pro_11", "port": 9350, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_12", "user_data_dir": r"C:\FlowAccounts\pro_12", "port": 9351, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_13", "user_data_dir": r"C:\FlowAccounts\pro_13", "port": 9352, "enabled": False,
+     "supports_video": False},
+    {"name": "pro_14", "user_data_dir": r"C:\FlowAccounts\pro_14", "port": 9353, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_15", "user_data_dir": r"C:\FlowAccounts\pro_15", "port": 9354, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_16", "user_data_dir": r"C:\FlowAccounts\pro_16", "port": 9355, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_17", "user_data_dir": r"C:\FlowAccounts\pro_17", "port": 9356, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_18", "user_data_dir": r"C:\FlowAccounts\pro_18", "port": 9357, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_19", "user_data_dir": r"C:\FlowAccounts\pro_19", "port": 9358, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_20", "user_data_dir": r"C:\FlowAccounts\pro_20", "port": 9359, "enabled": True,
+     "supports_video": False},
+    {"name": "pro_21", "user_data_dir": r"C:\FlowAccounts\pro_21", "port": 9360, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_22", "user_data_dir": r"C:\FlowAccounts\pro_22", "port": 9361, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_23", "user_data_dir": r"C:\FlowAccounts\pro_23", "port": 9362, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_24", "user_data_dir": r"C:\FlowAccounts\pro_24", "port": 9363, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_25", "user_data_dir": r"C:\FlowAccounts\pro_25", "port": 9364, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_26", "user_data_dir": r"C:\FlowAccounts\pro_26", "port": 9365, "enabled": True,
+     "supports_video": False},
+    {"name": "pro_27", "user_data_dir": r"C:\FlowAccounts\pro_27", "port": 9366, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_28", "user_data_dir": r"C:\FlowAccounts\pro_28", "port": 9367, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_29", "user_data_dir": r"C:\FlowAccounts\pro_29", "port": 9368, "enabled": True,
+     "supports_video": True},
+    {"name": "pro_30", "user_data_dir": r"C:\FlowAccounts\pro_30", "port": 9369, "enabled": True,
+     "supports_video": True},
 ]
 
 FLOW_PROXY_PORTS = []  # все окна Flow на одном порту с общим FLOW-POOL
+
 
 def get_flow_proxy_port(profile: dict[str, Any]) -> int | None:
     if not FLOW_PROXY_PORTS:
@@ -165,8 +210,9 @@ def get_flow_proxy_port(profile: dict[str, Any]) -> int | None:
         return int(explicit)
     return int(FLOW_PROXY_PORTS[0])
 
+
 CLASH_API_URL = "http://127.0.0.1:9097"  # подставьте порт из External Controller
-CLASH_API_SECRET = "flow1234"                    # подставьте Secret, если задан
+CLASH_API_SECRET = "flow1234"  # подставьте Secret, если задан
 CLASH_FLOW_GROUP = "FLOW-POOL"
 CLASH_FLOW_PROXIES = ["MyProxy", "MyProxy2", "MyVDSina"]
 _clash_flow_proxy_idx = 0
@@ -197,28 +243,34 @@ def rotate_clash_flow_proxy(reason: str = "rate limit") -> str | None:
             proxies=no_proxy,
         )
         if r.status_code not in (200, 204):
-            log.warning("[Clash Rotate] Не удалось переключить %s -> %s (HTTP %s: %s)", CLASH_FLOW_GROUP, target, r.status_code, r.text[:200])
+            log.warning("[Clash Rotate] Не удалось переключить %s -> %s (HTTP %s: %s)", CLASH_FLOW_GROUP, target,
+                        r.status_code, r.text[:200])
             return None
 
         # Закрываем только активные keep-alive соединения Flow, чтобы Chrome сразу пошёл через новый IP
         closed = 0
         try:
-            conns = requests.get(f"{CLASH_API_URL}/connections", headers=headers, timeout=5, proxies=no_proxy).json().get("connections") or []
+            conns = requests.get(f"{CLASH_API_URL}/connections", headers=headers, timeout=5,
+                                 proxies=no_proxy).json().get("connections") or []
             for conn in conns:
                 host = str((conn.get("metadata") or {}).get("host", "")).lower()
-                if any(dom in host for dom in ("flow.google", "flow-content.google", "labs.google", "aisandbox-pa.googleapis.com")):
+                if any(dom in host for dom in
+                       ("flow.google", "flow-content.google", "labs.google", "aisandbox-pa.googleapis.com")):
                     cid = conn.get("id")
                     if cid:
-                        requests.delete(f"{CLASH_API_URL}/connections/{cid}", headers=headers, timeout=3, proxies=no_proxy)
+                        requests.delete(f"{CLASH_API_URL}/connections/{cid}", headers=headers, timeout=3,
+                                        proxies=no_proxy)
                         closed += 1
         except Exception:
             pass
 
-        log.info("🔄 [Clash Rotate] Переключил %s -> %s (причина: %s; сброшено Flow-соединений: %s)", CLASH_FLOW_GROUP, target, reason, closed)
+        log.info("🔄 [Clash Rotate] Переключил %s -> %s (причина: %s; сброшено Flow-соединений: %s)", CLASH_FLOW_GROUP,
+                 target, reason, closed)
         return target
     except Exception as exc:
         log.warning("[Clash Rotate] Ошибка обращения к API Clash Verge: %s", exc)
         return None
+
 
 AUTO_LAUNCH_CHROME = True
 MOVE_WINDOW_WHEN_SWITCHING = True
@@ -229,7 +281,7 @@ FORCE_FLOW_PROFILE_FOR_TEST = None
 # Explicit Flow policy refusals are detected early and routed through Gemini's
 # safe-prompt rewrite loop, with a separate maximum of 99 submitted prompt attempts.
 FLOW_IMAGE_GENERATION_TIMEOUT = 180
-FLOW_VIDEO_GENERATION_TIMEOUT = 360
+FLOW_VIDEO_GENERATION_TIMEOUT = 180
 FLOW_IMAGE_OUTPUT_READY_TIMEOUT = 120
 FLOW_VIDEO_OUTPUT_READY_TIMEOUT = 240
 FLOW_IMAGE_PRE_RETRY_GRACE_SECONDS = 5
@@ -291,7 +343,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "eight-shot-64s-v9-whisper-timecoded-semantic-alignment"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v2-first-shot-spoiler-firewall-continuity-lock"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -299,6 +351,7 @@ ENABLE_FLOW_INTRO_DEFAULT = True
 # ------------------------------------------------------------
 
 FPS = 30
+MAX_ALIGNMENT_PAD_SECONDS = 1.5  # Never hide missing montage content with a long cloned tail.
 HW_ENCODER = "h264_nvenc"
 ENCODER_PRESET = "p5"
 
@@ -308,19 +361,20 @@ SUBTITLE_FONT_SIZE = 25
 SUBTITLE_MARGIN_V = 16
 ENABLE_SUBTITLE_KARAOKE = False
 
-
 # Legitimate creative variation for viewing quality and narrative pacing. These settings
 # are not anti-detection measures and do not make repetitive material eligible for YPP.
 # Restored visual-variation / Ken Burns parameters from the original montage.
-SLIDE_MIN_DUR = 14.0
-SLIDE_MAX_DUR = 16.0
+SLIDE_MIN_DUR = 6.0
+SLIDE_MAX_DUR = 9.5
 AUDIO_PITCH_JITTER = (0.988, 1.012)
 AUDIO_TEMPO_JITTER = (0.995, 1.005)
 CROP_PERCENT_RANGE = (0.015, 0.045)
 FILM_GRAIN_STRENGTH = (1, 2)
 ENABLE_PARALLAX_FILM_GRAIN = True
-FFMPEG_CLEAN_META_VIDEO = ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact"]
-FFMPEG_CLEAN_META_AV = ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact"]
+FFMPEG_CLEAN_META_VIDEO = ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v",
+                           "+bitexact"]
+FFMPEG_CLEAN_META_AV = ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+                        "-flags:a", "+bitexact"]
 COLOR_CONTRAST_JITTER = (0.985, 1.025)
 COLOR_BRIGHTNESS_JITTER = (-0.012, 0.018)
 COLOR_SATURATION_JITTER = (0.96, 1.04)
@@ -332,16 +386,17 @@ TRANSITION_DURATION_RANGE = (0.25, 0.40)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-fadeblack-v1"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-45-dissolve-40-dynamic-15-fadeblack-xfade-comp-v3"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
-SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v1"
+SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v87-max-9s5"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
-# 2.5D depth parallax is applied only to still-image scenes rendered into slides.
-# Intro/Flow/Veo videos are concatenated as videos and are never processed here.
+# 2.5D depth parallax is applied to still-image scenes rendered into video clips,
+# including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
+# video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v18-zoom-only-balanced-in-out-native-source-single-resample-fhd"
-PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-zoom-only-v2"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v24-calm-pan-tts-5000-stabilized"
+PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
 # Keep source imagery at its common generated-native resolution until the final FHD sample.
@@ -355,15 +410,15 @@ PARALLAX_DEPTH_CONTRAST = 1.22  # modestly expand relative foreground/background
 PARALLAX_DISPLACEMENT_X = 56.0
 PARALLAX_DISPLACEMENT_Y = 28.0
 PARALLAX_ZOOM_AMOUNT = 0.225
-PARALLAX_PAN_AMOUNT_X = 30.0
-PARALLAX_PAN_AMOUNT_Y = 10.0
+PARALLAX_PAN_AMOUNT_X = 16.0
+PARALLAX_PAN_AMOUNT_Y = 5.0
 PARALLAX_LIVING_DEPTH_STRENGTH = 0.34
 PARALLAX_GENERAL_DEPTH_STRENGTH = 0.90
 PARALLAX_LANDSCAPE_DEPTH_STRENGTH = 1.12
 # Gentle, one-way yaw-like depth shift applied on top of zoom. These are deliberately
 # small because a single photo has no information about surfaces hidden behind objects.
-PARALLAX_CAMERA_TURN_X = 15.0
-PARALLAX_CAMERA_TURN_Y = 4.0
+PARALLAX_CAMERA_TURN_X = 8.0
+PARALLAX_CAMERA_TURN_Y = 2.0
 # One-direction motion profiles: push-in, pull-out, side pass, diagonal/orbit-like pass.
 # The side/orbit-like modes are still a 2.5D approximation, not a true 3D reconstruction.
 
@@ -372,6 +427,8 @@ _DEPTH_MODEL = None
 _DEPTH_TRANSFORM = None
 _DEPTH_DEVICE = None
 _DEPTH_MODEL_ERROR: str | None = None
+# All MiDaS model access and 2.5D render invocations share one lock.
+_DEPTH_RENDER_LOCK = threading.RLock()
 _PARALLAX_FALLBACK_LOGGED = False
 
 # Keep natural environmental ambience from Flow intro clips at approximately 15%
@@ -381,6 +438,15 @@ _PARALLAX_FALLBACK_LOGGED = False
 FLOW_INTRO_AUDIO_GAIN = 0.15
 FLOW_INTRO_AUDIO_PEAK_LIMIT = 0.15  # cap the ambience peak at 15% full scale
 ENABLE_BACKGROUND_MUSIC = False
+
+# Stage 4 documentary chapter cards and restrained transition micro-SFX.
+# Micro-SFX are deliberately quiet and only mixed when background music is OFF.
+STAGE4_VERSION = "2026-12-01-stage4-dynamic-transitions-micro-sfx-v3"
+ENABLE_CHAPTER_TITLE_CARDS = False
+ENABLE_MICRO_SFX = True
+MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
+MICRO_SFX_FREQUENCY = 58  # low, soft thump; avoids sharp/high-frequency transients
+MICRO_SFX_DURATION = 0.34  # seconds per accent
 FLOW_VIDEO_AUDIO_POLICY_MARKER = "FLOW VIDEO AUDIO POLICY —"
 FLOW_VIDEO_AUDIO_POLICY = """FLOW VIDEO AUDIO POLICY — Prefer silence or only soft, natural location ambience (quiet wind, leaves, or room tone). No music, speech, singing, whistling, or sharp sound effects."""
 # One bounded recovery path for Flow's audio backend failures. After Gemini rewrites
@@ -467,6 +533,7 @@ def enforce_flow_video_output(prompt: str, retry_after_image: bool = False) -> s
     directive = FLOW_VIDEO_OUTPUT_RETRY_DIRECTIVE if retry_after_image else FLOW_VIDEO_OUTPUT_DIRECTIVE
     return f"{directive}\n\n{base}".strip() if base else directive
 
+
 # Project-level visual style selector; realism remains the default.
 VISUAL_STYLE_OPTIONS = {
     "realistic": "Реализм — документальная фотография (по умолчанию)",
@@ -500,9 +567,10 @@ def visual_style_label(style_id: str | None = None) -> str:
 def visual_style_description(media_kind: str = "image", style_id: str | None = None) -> str:
     style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
     if style == "colorful_painterly":
-        core = ("richly coloured hand-painted historical oil-painting illustration on canvas, visible confident brushstrokes, "
-                "subtle impasto texture, luminous saturated pigments, warm golds, copper reds, deep blues and natural greens, "
-                "dramatic chiaroscuro with readable shadow detail, unmistakably hand-painted surfaces, believable anatomy and recognisable faces")
+        core = (
+            "richly coloured hand-painted historical oil-painting illustration on canvas, visible confident brushstrokes, "
+            "subtle impasto texture, luminous saturated pigments, warm golds, copper reds, deep blues and natural greens, "
+            "dramatic chiaroscuro with readable shadow detail, unmistakably hand-painted surfaces, believable anatomy and recognisable faces")
         if media_kind == "video":
             return "gently animated " + core
         return core
@@ -518,9 +586,10 @@ def visual_style_description(media_kind: str = "image", style_id: str | None = N
             return "bold 2D YouTube storytime thumbnail illustration, simplified expressive character, thick dark outlines, soft cel shading, warm cinematic colours and one clear focal idea"
         return core
     if style == "cartoon_2d":
-        core = ("vibrant 2D European animation and graphic-novel illustration, bold clean ink outlines, crisp contours, "
-                "flat cel-shading with gentle gradient accents, expressive but consistent character designs, richly saturated colours, "
-                "clear silhouettes, stylised yet coherent anatomy, illustrated backgrounds, clean comic-book rendering")
+        core = (
+            "vibrant 2D European animation and graphic-novel illustration, bold clean ink outlines, crisp contours, "
+            "flat cel-shading with gentle gradient accents, expressive but consistent character designs, richly saturated colours, "
+            "clear silhouettes, stylised yet coherent anatomy, illustrated backgrounds, clean comic-book rendering")
         if media_kind == "video":
             return "gently animated " + core
         if media_kind == "thumbnail":
@@ -537,41 +606,48 @@ def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -
     style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
     if style == "colorful_painterly":
         motion = " For video, gently animate the painted scene without changing its style." if media_kind == "video" else " Keep this as one still illustration, not a sequence or collage."
-        return ("- VISUAL STYLE (override conflicting style wording): richly coloured classical oil-painting illustration, visible "
-                "brushstrokes and tactile canvas/impasto texture, luminous saturated pigments, warm golds, copper reds, deep blues "
-                "and natural greens, dramatic chiaroscuro with readable shadow detail, painterly realism. Keep faces recognisable, "
-                "age accurate and anatomy natural." + motion + " Not photorealistic, not live-action, not a photograph, not 3D/CGI, not cartoon or anime.")
+        return (
+                    "- VISUAL STYLE (override conflicting style wording): richly coloured classical oil-painting illustration, visible "
+                    "brushstrokes and tactile canvas/impasto texture, luminous saturated pigments, warm golds, copper reds, deep blues "
+                    "and natural greens, dramatic chiaroscuro with readable shadow detail, painterly realism. Keep faces recognisable, "
+                    "age accurate and anatomy natural." + motion + " Not photorealistic, not live-action, not a photograph, not 3D/CGI, not cartoon or anime.")
     if style == "comic_explainer":
         if media_kind == "video":
-            extra = (" Animate with smooth restrained 2D motion; keep linework and facial identity stable, avoid frame flicker, morphing, "
-                     "sliding facial features, and style changes.")
+            extra = (
+                " Animate with smooth restrained 2D motion; keep linework and facial identity stable, avoid frame flicker, morphing, "
+                "sliding facial features, and style changes.")
         elif media_kind == "thumbnail":
-            extra = (" For a thumbnail, use one readable story-specific focal subject, a bold silhouette, clear facial expression, "
-                     "warm/cool cinematic contrast and no typography or collage.")
+            extra = (
+                " For a thumbnail, use one readable story-specific focal subject, a bold silhouette, clear facial expression, "
+                "warm/cool cinematic contrast and no typography or collage.")
         else:
             extra = " Use one still landscape illustration, not a sequence or collage."
-        return ("- VISUAL STYLE (override conflicting style wording): polished 2D YouTube storytime / comic-explainer illustration; "
-                "simplified rounded character designs, bold consistent dark outlines, clean readable linework, soft cel-shading with "
-                "subtle gradient accents, expressive but coherent faces, warm cinematic lighting and cool shadow separation, vivid balanced "
-                "colours, detailed-but-simplified backgrounds, strong readable silhouettes, medium/wide storytelling composition, full-bleed "
-                "landscape 16:9. Preserve the same character identity and art direction across scenes. Not photorealistic, not an oil painting, "
-                "not 3D/CGI, not anime or manga." + extra)
+        return (
+                    "- VISUAL STYLE (override conflicting style wording): polished 2D YouTube storytime / comic-explainer illustration; "
+                    "simplified rounded character designs, bold consistent dark outlines, clean readable linework, soft cel-shading with "
+                    "subtle gradient accents, expressive but coherent faces, warm cinematic lighting and cool shadow separation, vivid balanced "
+                    "colours, detailed-but-simplified backgrounds, strong readable silhouettes, medium/wide storytelling composition, full-bleed "
+                    "landscape 16:9. Preserve the same character identity and art direction across scenes. Not photorealistic, not an oil painting, "
+                    "not 3D/CGI, not anime or manga." + extra)
     if style == "cartoon_2d":
         if media_kind == "video":
-            extra = (" Animate with restrained, smooth 2D motion; keep outlines stable, avoid flicker, face morphing, sliding facial features, "
-                     "or switching art styles between frames.")
+            extra = (
+                " Animate with restrained, smooth 2D motion; keep outlines stable, avoid flicker, face morphing, sliding facial features, "
+                "or switching art styles between frames.")
         elif media_kind == "thumbnail":
-            extra = (" For a thumbnail, use one strong story-accurate focal subject, expressive but consistent faces, bold silhouette and "
-                     "high readable contrast; no typography or collage.")
+            extra = (
+                " For a thumbnail, use one strong story-accurate focal subject, expressive but consistent faces, bold silhouette and "
+                "high readable contrast; no typography or collage.")
         else:
             extra = " Keep this as one still illustration, not a sequence or collage."
-        return ("- VISUAL STYLE (override conflicting style wording): clean 2D European animation / graphic-novel illustration, "
-                "bold consistent black or dark ink outlines, crisp contours, vibrant flat cel-shading with restrained gradient accents, "
-                "rich saturated but controlled colours, clear silhouettes, stylised yet coherent anatomy, expressive and recognisable "
-                "faces, consistent character design, layered illustrated backgrounds, full-bleed landscape 16:9 composition. Preserve each "
-                "character's canonical age, face shape, hair, skin tone and distinguishing features. Not photorealistic, not an oil painting, "
-                "not 3D/CGI, not anime or manga."
-                + extra)
+        return (
+                    "- VISUAL STYLE (override conflicting style wording): clean 2D European animation / graphic-novel illustration, "
+                    "bold consistent black or dark ink outlines, crisp contours, vibrant flat cel-shading with restrained gradient accents, "
+                    "rich saturated but controlled colours, clear silhouettes, stylised yet coherent anatomy, expressive and recognisable "
+                    "faces, consistent character design, layered illustrated backgrounds, full-bleed landscape 16:9 composition. Preserve each "
+                    "character's canonical age, face shape, hair, skin tone and distinguishing features. Not photorealistic, not an oil painting, "
+                    "not 3D/CGI, not anime or manga."
+                    + extra)
     if media_kind == "video":
         return "- VISUAL STYLE: photorealistic live-action historical documentary cinematography, natural lighting and authentic textures; no illustration, painting, CGI or cartoon style."
     return "- VISUAL STYLE: photorealistic full-colour historical documentary photography, natural lifelike colours, realistic textures and believable anatomy; no illustration, painting, CGI or cartoon style."
@@ -601,29 +677,36 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
         replacements = {
             "photorealistic live-action historical documentary cinematography": (
                 "gently animated hand-painted oil-painting scene" if style == "colorful_painterly"
-                else ("polished 2D storytime explainer scene" if style == "comic_explainer" else "restrained 2D illustrated scene")
+                else (
+                    "polished 2D storytime explainer scene" if style == "comic_explainer" else "restrained 2D illustrated scene")
             ),
             "photorealistic full-colour historical documentary photography": (
                 "hand-painted oil illustration" if style == "colorful_painterly"
-                else ("polished 2D YouTube storytime illustration" if style == "comic_explainer" else "2D graphic-novel illustration")
+                else (
+                    "polished 2D YouTube storytime illustration" if style == "comic_explainer" else "2D graphic-novel illustration")
             ),
             "photorealistic historical documentary photography": (
                 "hand-painted oil illustration" if style == "colorful_painterly"
-                else ("polished 2D YouTube storytime illustration" if style == "comic_explainer" else "2D graphic-novel illustration")
+                else (
+                    "polished 2D YouTube storytime illustration" if style == "comic_explainer" else "2D graphic-novel illustration")
             ),
-            "photorealistic": ("painterly hand-painted" if style == "colorful_painterly" else ("polished 2D storytime illustrated" if style == "comic_explainer" else "stylised 2D illustrated")),
-            "photo-realistic": ("painterly hand-painted" if style == "colorful_painterly" else ("polished 2D storytime illustrated" if style == "comic_explainer" else "stylised 2D illustrated")),
+            "photorealistic": ("painterly hand-painted" if style == "colorful_painterly" else (
+                "polished 2D storytime illustrated" if style == "comic_explainer" else "stylised 2D illustrated")),
+            "photo-realistic": ("painterly hand-painted" if style == "colorful_painterly" else (
+                "polished 2D storytime illustrated" if style == "comic_explainer" else "stylised 2D illustrated")),
             "photographic": "painted" if style == "colorful_painterly" else "illustrated",
             "live-action": "painted live motion" if style == "colorful_painterly" else "2D animated",
             "documentary photography": "painted documentary illustration" if style == "colorful_painterly" else "2D documentary illustration",
         }
         for term, replacement in sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True):
             pattern = re.compile(re.escape(term), re.IGNORECASE)
+
             def replace_if_positive(match, replacement=replacement, whole_text=base):
                 prefix = whole_text[max(0, match.start() - 28):match.start()].casefold()
                 if re.search(r"(?:not|never|no|avoid|without)\s+(?:(?:a|an|the)\s+)?$", prefix):
                     return match.group(0)
                 return replacement
+
             base = pattern.sub(replace_if_positive, base)
 
     if style == "colorful_painterly":
@@ -677,25 +760,26 @@ def style_format_requirements(style_id: str | None = None) -> str:
 - Full-colour, richly pigmented hand-painted oil illustration with visible brushstrokes and subtle canvas/impasto texture; not a photograph or 3D render.
 - Use luminous saturated but period-appropriate colours; preserve gold, copper-red, blue, green and natural skin-tone variation. Never monochrome, grayscale, sepia, washed out, or nearly black-and-white.
 - Landscape widescreen 16:9, edge-to-edge. No black bars, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No text overlays, captions, logos, watermark or decorative typography. Physical writing must follow the narration-language rule."""
+- No text overlays, captions, logos, watermark or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     if style == "comic_explainer":
         return """MANDATORY FINAL IMAGE FORMAT — the selected 2D storytime explainer style takes priority over conflicting earlier wording:
 - Polished 2D YouTube storytime/comic-explainer illustration: simplified rounded characters, bold clean dark outlines, soft cel-shading with restrained gradients, readable expressions, warm cinematic lighting and balanced vivid colours. No photorealism, oil-painting texture, 3D/CGI, anime or manga.
 - Keep character identity stable while allowing outfits to change when the story calls for it. Never monochrome, grayscale, sepia, washed-out, or near-monochrome.
 - Landscape widescreen 16:9 edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule."""
+- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     if style == "cartoon_2d":
         return """MANDATORY FINAL IMAGE FORMAT — the selected cartoon style takes priority over conflicting earlier wording:
 - Full-colour 2D European animation / graphic-novel illustration with bold clean contours, crisp linework, vibrant cel-shading and consistent stylised character designs. Do not make it photorealistic, painterly oil art, or 3D/CGI.
 - Use vivid, readable colours and stable, natural character identity details. Never monochrome, grayscale, sepia, washed out, or near-monochrome.
 - Landscape widescreen 16:9, edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule."""
+- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
     return """MANDATORY FINAL IMAGE FORMAT — these rules override any conflicting style cues above:
 - A true full-colour photorealistic image with natural, clearly visible realistic colours and believable skin tones. Never black-and-white, monochrome, grayscale, sepia, duotone, washed-out or near-monochrome.
 - Landscape widescreen 16:9 composition that fills the entire image canvas edge to edge. The scene itself occupies the whole frame.
 - NO black bars, NO side mattes, NO letterboxing or pillarboxing, NO border, NO frame, NO picture-inside-a-picture, NO film-strip or sprocket holes, NO faux film still, NO camera UI, NO timestamp, NO markings along the edges, NO vignette.
 - Do not draw a physical screen, framed photograph, cinema screen or image border. Show the scene directly as a clean full-bleed photograph.
-- Contemporary clean colour rendition: natural contrast and colour, not an archival or black-and-white treatment. No added text overlays, captions, logos, or watermarks. Physical writing must follow the narration-language rule."""
+- Contemporary clean colour rendition: natural contrast and colour, not an archival or black-and-white treatment. No added text overlays, captions, logos, or watermarks. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
+
 
 # ============================================================================
 # LOGGING
@@ -816,12 +900,12 @@ def is_valid_video(path: Path, min_size: int = 100_000) -> bool:
     width, height = get_video_resolution(path)
     duration = get_duration(path)
     return (
-        width is not None
-        and height is not None
-        and width >= 640
-        and height >= 360
-        and duration is not None
-        and duration > 0.1
+            width is not None
+            and height is not None
+            and width >= 640
+            and height >= 360
+            and duration is not None
+            and duration > 0.1
     )
 
 
@@ -879,9 +963,11 @@ def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -
                 rotated = rgb.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
                 edge = random.uniform(0.016, 0.024)
                 left, top = int(rotated.width * edge), int(rotated.height * edge)
-                right, bottom = max(left + 1, int(rotated.width * (1.0 - edge))), max(top + 1, int(rotated.height * (1.0 - edge)))
+                right, bottom = max(left + 1, int(rotated.width * (1.0 - edge))), max(top + 1, int(rotated.height * (
+                            1.0 - edge)))
                 cropped = rotated.crop((left, top, right, bottom))
-                fitted = ImageOps.fit(cropped, PREVIEW_OUTPUT_SIZE, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+                fitted = ImageOps.fit(cropped, PREVIEW_OUTPUT_SIZE, method=Image.Resampling.LANCZOS,
+                                      centering=(0.5, 0.5))
                 pixels = np.asarray(fitted, dtype=np.float32) / 255.0
                 pixels = np.power(np.clip(pixels, 0.0, 1.0), random.uniform(0.985, 1.015)) * 255.0
                 pixels += np.random.normal(0.0, random.uniform(1.1, 1.7), pixels.shape).astype(np.float32)
@@ -889,7 +975,8 @@ def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -
             else:
                 fitted = ImageOps.fit(rgb, PREVIEW_OUTPUT_SIZE, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
                 finished = Image.fromarray(np.asarray(fitted, dtype=np.uint8), mode="RGB")
-        image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP", ".bmp": "BMP"}.get(path.suffix.casefold())
+        image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP", ".bmp": "BMP"}.get(
+            path.suffix.casefold())
         if image_format is None:
             log.warning("[Preview] Неподдерживаемый формат превью: %s", path)
             return False
@@ -910,7 +997,8 @@ def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -
             if check.info.get("icc_profile") or check.info.get("exif"):
                 raise RuntimeError("в экспорт попали ICC/EXIF-метаданные")
         temp_path.replace(path)
-        log.info("✅ [Preview] Чистый экспорт %sx%s (%s): %s", PREVIEW_OUTPUT_WIDTH, PREVIEW_OUTPUT_HEIGHT, "finished" if apply_finishing else "original", path.name)
+        log.info("✅ [Preview] Чистый экспорт %sx%s (%s): %s", PREVIEW_OUTPUT_WIDTH, PREVIEW_OUTPUT_HEIGHT,
+                 "finished" if apply_finishing else "original", path.name)
         return True
     except Exception as exc:
         log.error("[Preview] Не удалось привести %s к 1280x720: %s", path, exc)
@@ -923,13 +1011,34 @@ def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -
                 pass
 
 
-
 # Character-reference similarity checks are intentionally disabled in the pipeline.
 # Attached references guide character consistency; similarity must not block or delete
 # otherwise valid generated scene assets.
 
 
-def image_quality_issues(path: Path) -> list[str]:
+def _looks_photorealistic_in_2d_style(image: Image.Image) -> bool:
+    """Conservative local detector for obvious photographic frames in 2D styles."""
+    try:
+        import cv2
+        rgb = np.asarray(image.convert("RGB"))
+        h, w = rgb.shape[:2]
+        scale = min(1.0, 320.0 / max(h, w))
+        if scale < 1.0:
+            rgb = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        edges = cv2.Canny(gray, 70, 150)
+        ink_share = float(np.logical_and(gray < 65, edges > 0).mean())
+        quantized = (rgb // 32).reshape(-1, 3)
+        palette_size = int(np.unique(quantized, axis=0).shape[0])
+        microtexture = float(np.mean(np.abs(cv2.Laplacian(gray, cv2.CV_32F))))
+        # All three signals must agree; textured comics and paper grain should pass.
+        return ink_share < 0.0045 and palette_size > 420 and microtexture > 18.0
+    except Exception:
+        return False
+
+
+def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list[str]:
     """Detect obvious black side bars and genuinely monochrome images.
 
     This intentionally uses conservative thresholds: a dark scene by itself
@@ -984,11 +1093,14 @@ def image_quality_issues(path: Path) -> list[str]:
             x0, x1 = 18, 110
             y0, y1 = 4, 68
             hsv = sample.crop((x0, y0, x1, y1)).convert("HSV")
-            sats = [sat for _, sat, _ in hsv.getdata()]
-            mean_sat = sum(sats) / max(1, len(sats))
-            colorful_share = sum(1 for sat in sats if sat >= 30) / max(1, len(sats))
+            sats = np.asarray(hsv, dtype=np.uint8)[..., 1].reshape(-1)
+            mean_sat = float(sats.mean()) if sats.size else 0.0
+            colorful_share = float((sats >= 30).mean()) if sats.size else 0.0
             if mean_sat < 18 and colorful_share < 0.08:
                 issues.append("изображение выглядит чёрно-белым/монохромным")
+            style_key = str(visual_style_id or "").strip().casefold()
+            if style_key in {"cartoon_2d", "comic_explainer"} and _looks_photorealistic_in_2d_style(image):
+                issues.append("похоже на фотореализм вместо 2D-иллюстрации")
 
             return issues
     except Exception as exc:
@@ -1044,6 +1156,7 @@ def apply_youtube_content_safety_rules(prompt: str, media_kind: str = "image") -
 
 
 VISUAL_TEXT_LANGUAGE_MARKER = "VISIBLE SCENE TEXT LANGUAGE:"
+
 
 def narration_language_name(target_lang: str) -> str:
     """Human-readable language name used to guide generated scene lettering."""
@@ -1117,9 +1230,9 @@ SAFE_HARM_CONTEXT_PATTERN = re.compile(
 
 
 def make_safe_regeneration_prompt(
-    context_text: str = "",
-    setting_context: dict[str, Any] | None = None,
-    media_kind: str = "image",
+        context_text: str = "",
+        setting_context: dict[str, Any] | None = None,
+        media_kind: str = "image",
 ) -> str:
     """Build a conservative replacement prompt while preserving safe, relevant vulnerable subjects."""
     context = str(context_text or "")
@@ -1178,8 +1291,9 @@ def make_safe_regeneration_prompt(
     active_style = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
     lighting_desc = ("painterly directional light, rich colour pigments, tactile brushwork"
                      if active_style == "colorful_painterly"
-                     else ("warm cinematic key light, cool shadow separation, clean cel-shading" if active_style == "comic_explainer"
-                           else "natural light, authentic textures"))
+                     else (
+        "warm cinematic key light, cool shadow separation, clean cel-shading" if active_style == "comic_explainer"
+        else "natural light, authentic textures"))
     base = (
         f"{style_desc} of {subject}. "
         f"{lighting_desc}, balanced composition, calm body language, no sensationalism. "
@@ -1244,7 +1358,7 @@ def _finish_rewritten_flow_prompt(prompt: str, original_prompt: str, media_kind:
 
 
 def make_policy_safe_fallback_prompt(
-    original_prompt: str, media_kind: str = "video", rewrite_index: int = 1,
+        original_prompt: str, media_kind: str = "video", rewrite_index: int = 1,
 ) -> str:
     """Create a concise, positive-only alternative if Gemini cannot rewrite a refusal."""
     context = _flow_prompt_core(original_prompt).casefold()
@@ -1283,10 +1397,10 @@ def make_policy_safe_fallback_prompt(
 
 
 def rewrite_flow_prompt_after_policy_refusal(
-    original_prompt: str,
-    refusal_text: str = "",
-    media_kind: str = "video",
-    rewrite_index: int = 1,
+        original_prompt: str,
+        refusal_text: str = "",
+        media_kind: str = "video",
+        rewrite_index: int = 1,
 ) -> str:
     """Ask Gemini to make a genuinely safer prompt, not to circumvent Flow's safeguards."""
     original_core = _flow_prompt_core(original_prompt)
@@ -1321,7 +1435,8 @@ FLOW REFUSAL MESSAGE (diagnostic context only):
 
     rewritten = call_text_api(rewrite_request)
     if rewritten:
-        rewritten = re.sub(r"^(?:revised\s+prompt|rewritten\s+prompt|video\s+prompt|image\s+prompt|prompt)\s*:\s*", "", rewritten.strip(), flags=re.IGNORECASE)
+        rewritten = re.sub(r"^(?:revised\s+prompt|rewritten\s+prompt|video\s+prompt|image\s+prompt|prompt)\s*:\s*", "",
+                           rewritten.strip(), flags=re.IGNORECASE)
         rewritten = rewritten.strip().strip('`').strip().strip('"').strip()
         old_norm = re.sub(r"\s+", " ", original_core).casefold()
         new_norm = re.sub(r"\s+", " ", _flow_prompt_core(rewritten)).casefold()
@@ -1495,8 +1610,10 @@ def load_groq_keys() -> list[str]:
     return []
 
 
-USE_GEMINI_PROXY = True  # Shared rotating proxy pool for Gemini, Groq text requests, and Gemini TTS.
+USE_GEMINI_PROXY = True  # Gemini may use a proxy or direct route when disabled.
+USE_GROQ_PROXY = True  # Groq remains proxy-only, independently of the Gemini toggle.
 GEMINI_API_KEYS = load_gemini_keys()
+GEMINI_DEAD_KEYS_FILE = APP_DIR / "gemini_dead_keys.json"
 GROQ_API_KEYS = load_groq_keys()
 GEMINI_PROXIES_LIST = load_gemini_proxies()
 ACTIVE_TEXT_PROVIDER = "gemini"  # Always defaults to Gemini unless changed in the startup menu.
@@ -1522,17 +1639,15 @@ def get_channel_tts_voice(channel_name: str) -> str:
     return GEMINI_VOICE_NAME
 
 
-# Keep narration requests compact. Long TTS requests have occasionally returned
-# a valid WAV container with a long silent tail, so split at sentence boundaries
-# and keep each chunk at or below 900 characters.
-MAX_AUDIO_CHUNK_SIZE = 900
+# Keep narration requests sentence-aligned while allowing up to 5000 characters per TTS chunk.
+MAX_AUDIO_CHUNK_SIZE = 5000
 TTS_MIN_ACTIVE_RATIO = 0.30
 TTS_MAX_CONTIGUOUS_SILENCE_S = 8.0
 
 # Gemini TTS edge-noise cleanup. Start trimming is adaptive (only if the first
 # samples look like low-level broadband hiss). Tail trimming is also adaptive and
 # never removes a fixed duration from every chunk, so spoken endings are preserved.
-TTS_EDGE_CLEANUP_VERSION = "adaptive-hiss-trim-v5-3000char-speech-compressor-silence-guard"
+TTS_EDGE_CLEANUP_VERSION = "adaptive-hiss-trim-v5-5000char-speech-compressor-silence-guard"
 TTS_EDGE_FRAME_MS = 5.0
 TTS_START_HISS_SCAN_MAX_MS = 50.0
 TTS_START_HISS_MIN_RUN_MS = 10.0
@@ -1608,6 +1723,46 @@ _GEMINI_MODEL_HEALTH: dict[str, dict[str, Any]] = {
 
 _gemini_dead_keys = set()
 _gemini_key_cooldowns = {}
+
+
+def _gemini_key_fingerprint(key: str) -> str:
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def _load_persisted_gemini_dead_keys() -> None:
+    try:
+        if not GEMINI_DEAD_KEYS_FILE.is_file():
+            return
+        payload = json.loads(GEMINI_DEAD_KEYS_FILE.read_text(encoding="utf-8"))
+        records = payload.get("keys", []) if isinstance(payload, dict) else []
+        invalid = {
+            (str(item.get("sha256", "")), str(item.get("suffix", "")))
+            for item in records if isinstance(item, dict)
+        }
+        loaded = {
+            key for key in GEMINI_API_KEYS
+            if (_gemini_key_fingerprint(key), key[-4:]) in invalid
+        }
+        _gemini_dead_keys.update(loaded)
+        if loaded:
+            log.warning("[Key Engine] Загружено %s ранее исключённых Gemini-ключей из %s.",
+                        len(loaded), GEMINI_DEAD_KEYS_FILE.name)
+    except Exception as exc:
+        log.warning("[Key Engine] Не удалось прочитать список исключённых Gemini-ключей: %s", exc)
+
+
+def _persist_gemini_dead_keys() -> None:
+    try:
+        records = [
+            {"sha256": _gemini_key_fingerprint(key), "suffix": key[-4:]}
+            for key in sorted(_gemini_dead_keys)
+        ]
+        atomic_write_json(GEMINI_DEAD_KEYS_FILE, {"version": 1, "keys": records})
+    except Exception as exc:
+        log.warning("[Key Engine] Не удалось сохранить список исключённых Gemini-ключей: %s", exc)
+
+
+_load_persisted_gemini_dead_keys()
 _gemini_key_index = 0
 _gemini_key_lock = threading.RLock()
 
@@ -1615,6 +1770,7 @@ _gemini_proxy_index = 0
 _gemini_proxy_cooldowns = {}
 _gemini_proxy_in_use = set()
 _gemini_proxy_lock = threading.RLock()
+_gemini_proxy_model_read_timeouts: dict[str, set[str]] = {}
 
 _groq_dead_keys: set[str] = set()
 _groq_key_cooldowns: dict[str, float] = {}
@@ -1639,9 +1795,32 @@ def _put_proxy_on_cooldown(proxy: str, reason: str, duration_sec: int = 180):
     log.warning(f"[Proxy Engine] ⏳ {label} на отдыхе {duration_sec}с (Причина: {reason})")
 
 
+def _record_gemini_proxy_model_timeout(proxy: str | None, model_name: str) -> None:
+    if not proxy:
+        return
+    with _gemini_proxy_lock:
+        timed_out = _gemini_proxy_model_read_timeouts.setdefault(proxy, set())
+        timed_out.add(str(model_name))
+        count = len(timed_out)
+        if count >= 3:
+            _gemini_proxy_model_read_timeouts.pop(proxy, None)
+    if count >= 3:
+        _put_proxy_on_cooldown(proxy, "Gemini ReadTimeout on 3 different models",
+                               duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
+    else:
+        log.warning("[Proxy Engine] ReadTimeout модели %s через %s; прокси не блокируется (%s/3 разных моделей).",
+                    model_name, _get_proxy_label(proxy), count)
+
+
+def _clear_gemini_proxy_model_timeouts(proxy: str | None) -> None:
+    if proxy:
+        with _gemini_proxy_lock:
+            _gemini_proxy_model_read_timeouts.pop(proxy, None)
+
+
 def _acquire_next_proxy(*, max_wait_seconds: float | None = None, log_unavailable: bool = True) -> str | None:
     global _gemini_proxy_index
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not GEMINI_PROXIES_LIST:
         return None
 
     while True:
@@ -1674,7 +1853,7 @@ def _acquire_next_proxy(*, max_wait_seconds: float | None = None, log_unavailabl
 
 def _acquire_required_proxy(service: str, *, max_wait_seconds: float = 0.0) -> str | None:
     """Acquire a configured proxy or fail closed; cloud API calls must never go direct."""
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
         log.error(
             "[Proxy Engine] %s: прокси не настроены/отключены. Прямое подключение запрещено; запрос не отправляю.",
             service,
@@ -1705,11 +1884,11 @@ def _release_proxy(proxy: str | None):
 
 
 def _post_with_transient_retries(
-    url: str,
-    *,
-    retry_limit: int | None = None,
-    read_timeout_attempts: int | None = None,
-    **kwargs,
+        url: str,
+        *,
+        retry_limit: int | None = None,
+        read_timeout_attempts: int | None = None,
+        **kwargs,
 ):
     """Retry transient socket/proxy errors with a caller-specific bounded budget.
 
@@ -1720,16 +1899,17 @@ def _post_with_transient_retries(
     proxy_url = (proxy_map.get("https") or proxy_map.get("http")) if isinstance(proxy_map, dict) else None
     label = _get_proxy_label(proxy_url)
     tries = max(1, int(retry_limit if retry_limit is not None else PROXY_REQUEST_RETRIES))
-    read_tries = max(1, int(read_timeout_attempts if read_timeout_attempts is not None else PROXY_READ_TIMEOUT_ATTEMPTS))
+    read_tries = max(1,
+                     int(read_timeout_attempts if read_timeout_attempts is not None else PROXY_READ_TIMEOUT_ATTEMPTS))
     last_exc = None
     for attempt in range(1, tries + 1):
         try:
             return requests.post(url, **kwargs)
         except (
-            requests.exceptions.ProxyError,
-            requests.exceptions.ConnectTimeout,
-            requests.exceptions.ReadTimeout,
-            requests.exceptions.ConnectionError,
+                requests.exceptions.ProxyError,
+                requests.exceptions.ConnectTimeout,
+                requests.exceptions.ReadTimeout,
+                requests.exceptions.ConnectionError,
         ) as exc:
             last_exc = exc
             allowed_attempts = min(tries, read_tries) if isinstance(exc, requests.exceptions.ReadTimeout) else tries
@@ -1754,8 +1934,10 @@ def _kill_gemini_key(key: str, reason: str, is_temporary: bool = False, cooldown
         log.warning(f"[Key Engine] ⏳ Ключ {key_tag} на паузе {cooldown_minutes} мин. ({reason})")
     else:
         _gemini_dead_keys.add(key)
+        _persist_gemini_dead_keys()
         alive = len(GEMINI_API_KEYS) - len(_gemini_dead_keys)
-        log.warning(f"[Key Engine] 🚫 Ключ {key_tag} исключен навсегда ({reason}). Живых: {alive}/{len(GEMINI_API_KEYS)}")
+        log.warning(
+            f"[Key Engine] 🚫 Ключ {key_tag} исключен навсегда ({reason}). Живых: {alive}/{len(GEMINI_API_KEYS)}")
 
 
 def _get_next_gemini_key(*, max_wait_seconds: float | None = None) -> str | None:
@@ -1779,7 +1961,9 @@ def _get_next_gemini_key(*, max_wait_seconds: float | None = None) -> str | None
         sleep_sec = max(1, int(next_unlock - now))
 
     if max_wait_seconds is not None and sleep_sec > max(0.0, float(max_wait_seconds)):
-        log.warning("[Key Engine] Все ключи временно заняты/на паузе (%sс до ближайшего). Возвращаю управление без ожидания.", sleep_sec)
+        log.warning(
+            "[Key Engine] Все ключи временно заняты/на паузе (%sс до ближайшего). Возвращаю управление без ожидания.",
+            sleep_sec)
         return None
     if sleep_sec > 45:
         log.warning(f"[Key Engine] ⏳ Ключи на длительном кулдауне ({sleep_sec}с) — отдаём дефолтный шаблон.")
@@ -1822,7 +2006,8 @@ def _record_gemini_model_success(model_name: str, elapsed: float) -> None:
         state["consecutive_failures"] = 0
         old_avg = state.get("avg_latency")
         state["avg_latency"] = float(elapsed) if old_avg is None else (0.70 * float(old_avg) + 0.30 * float(elapsed))
-        state["slow_streak"] = int(state.get("slow_streak", 0)) + 1 if elapsed >= GEMINI_MODEL_SLOW_RESPONSE_SECONDS else 0
+        state["slow_streak"] = int(
+            state.get("slow_streak", 0)) + 1 if elapsed >= GEMINI_MODEL_SLOW_RESPONSE_SECONDS else 0
         state["last_error"] = ""
         state["cooldown_until"] = 0.0
         if int(state["slow_streak"]) >= GEMINI_MODEL_SLOW_STREAK_LIMIT:
@@ -1834,11 +2019,11 @@ def _record_gemini_model_success(model_name: str, elapsed: float) -> None:
 
 
 def _record_gemini_model_failure(
-    model_name: str,
-    reason: str,
-    *,
-    cooldown_seconds: float | None = None,
-    unsupported: bool = False,
+        model_name: str,
+        reason: str,
+        *,
+        cooldown_seconds: float | None = None,
+        unsupported: bool = False,
 ) -> None:
     now = time.time()
     reason_short = re.sub(r"\s+", " ", str(reason or "unknown failure"))[:240]
@@ -1851,7 +2036,8 @@ def _record_gemini_model_failure(
             state["unsupported"] = True
             state["cooldown_until"] = 0.0
         elif cooldown_seconds is not None:
-            state["cooldown_until"] = max(float(state.get("cooldown_until", 0.0)), now + max(1.0, float(cooldown_seconds)))
+            state["cooldown_until"] = max(float(state.get("cooldown_until", 0.0)),
+                                          now + max(1.0, float(cooldown_seconds)))
         elif int(state["consecutive_failures"]) >= GEMINI_MODEL_FAILURE_STREAK_LIMIT:
             state["cooldown_until"] = now + GEMINI_MODEL_FAILURE_COOLDOWN_SECONDS
 
@@ -1896,7 +2082,7 @@ def _effective_gemini_model_order() -> list[str]:
     return effective
 
 
-def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None) -> list[str]:
+def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None, *, prompt: str = "") -> list[str]:
     """Keep configured quality order while skipping cooldown, unknown and caller-excluded models."""
     now = time.time()
     effective_order = _effective_gemini_model_order()
@@ -1905,13 +2091,21 @@ def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None) -> l
         supported = [
             model for model in effective_order
             if not _GEMINI_MODEL_HEALTH.setdefault(model, {}).get("unsupported", False)
-            and model not in excluded
+               and model not in excluded
         ]
         usable = [
             model for model in supported
             if float(_GEMINI_MODEL_HEALTH.setdefault(model, {}).get("cooldown_until", 0.0) or 0.0) <= now
         ]
         if usable:
+            routine_visual_task = bool(re.search(
+                r"prompt\s*prefetch|per[-_ ]scene\s+visual\s+prompt|visual\s+prompt\s+for\s+(?:scene|shot)|scene\s+visual\s+prompt",
+                str(prompt or ""), re.IGNORECASE,
+            ))
+            if routine_visual_task:
+                lite = [model for model in usable if "flash-lite" in model.casefold()]
+                if lite:
+                    return lite + [model for model in usable if model not in lite]
             return usable
         if not supported:
             return []
@@ -1951,12 +2145,12 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
         return None
 
     # Fail closed before selecting a model/key: Google API requests are never sent directly.
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
-        log.error("[Gemini Text] Нет настроенного прокси; прямые Gemini-запросы запрещены.")
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        log.error("[Gemini Text] Прокси Gemini включён, но список прокси пуст; запрос не отправляю.")
         return None
 
     deadline = call_started + float(GEMINI_TEXT_CALL_BUDGET_SECONDS)
-    models = _ordered_gemini_models_for_call(exclude_models)
+    models = _ordered_gemini_models_for_call(exclude_models, prompt=prompt)
     if not models:
         reason = "все поддерживаемые модели исключены для текущего retry" if exclude_models else "ни одна модель не доступна"
         log.warning("[Gemini Model Router] %s.", reason)
@@ -1967,7 +2161,9 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
     for model_name in models:
         remaining = deadline - time.monotonic()
         if remaining < 4.0:
-            log.warning("[Gemini Model Router] Достигнут лимит времени %.0fс на одну операцию; прекращаю перебор моделей.", GEMINI_TEXT_CALL_BUDGET_SECONDS)
+            log.warning(
+                "[Gemini Model Router] Достигнут лимит времени %.0fс на одну операцию; прекращаю перебор моделей.",
+                GEMINI_TEXT_CALL_BUDGET_SECONDS)
             break
 
         # API key restrictions/quota often affect only one key, not the model. On 403/429
@@ -1981,15 +2177,14 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 log.warning("[Gemini Text] Нет свободного API-ключа; останавливаю вызов без ожидания очереди ключей.")
                 return None
 
-            # Gemini text must use an explicitly configured proxy. If none is free,
-            # stop this provider attempt and let call_text_api use the Groq fallback.
-            proxy = _acquire_required_proxy("Gemini Text", max_wait_seconds=0.0)
-            if not proxy:
-                last_errors.append("no proxy available (direct route disabled)")
-                log.warning("[Gemini Text] Нет свободного прокси; Gemini не отправляется напрямую.")
+            # Gemini direct is permitted only when its explicit proxy toggle is OFF.
+            proxy = _acquire_next_proxy(max_wait_seconds=0.0) if USE_GEMINI_PROXY else None
+            if USE_GEMINI_PROXY and not proxy:
+                last_errors.append("no proxy available (Gemini proxy route enabled)")
+                log.warning("[Gemini Text] Нет свободного прокси; direct route выключен настройкой.")
                 return None
             p_label = _get_proxy_label(proxy)
-            proxies = {"http": proxy, "https": proxy}
+            proxies = {"http": proxy, "https": proxy} if proxy else None
             key_tag = f"...{api_key[-8:]}"
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
             headers = {"Content-Type": "application/json"}
@@ -2027,8 +2222,10 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                         content = candidates[0].get("content", {}) if isinstance(candidates[0], dict) else {}
                         parts = content.get("parts", []) if isinstance(content, dict) else []
                         if isinstance(parts, list):
-                            result_text = "\n".join(str(part.get("text", "")) for part in parts if isinstance(part, dict) and part.get("text")).strip()
+                            result_text = "\n".join(str(part.get("text", "")) for part in parts if
+                                                    isinstance(part, dict) and part.get("text")).strip()
                     if result_text:
+                        _clear_gemini_proxy_model_timeouts(proxy)
                         _record_gemini_model_success(model_name, elapsed)
                         with _GEMINI_ROUTER_LOCK:
                             _GEMINI_ROUTER_COOLDOWN_UNTIL = 0.0
@@ -2043,30 +2240,37 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                         )
                         return result_text
                     feedback = data.get("promptFeedback", {}) if isinstance(data, dict) else {}
-                    reason = feedback.get("blockReason", "empty candidates/parts") if isinstance(feedback, dict) else "empty candidates/parts"
+                    reason = feedback.get("blockReason", "empty candidates/parts") if isinstance(feedback,
+                                                                                                 dict) else "empty candidates/parts"
                     _record_gemini_model_failure(model_name, f"empty response: {reason}")
                     last_errors.append(f"{model_name}: empty response ({reason})")
                     break
 
                 if _gemini_model_is_unavailable_response(r.status_code, response_text, model_name):
-                    _record_gemini_model_failure(model_name, f"HTTP {r.status_code}: {response_text[:180]}", unsupported=True)
+                    _record_gemini_model_failure(model_name, f"HTTP {r.status_code}: {response_text[:180]}",
+                                                 unsupported=True)
                     last_errors.append(f"{model_name}: model ID unavailable")
                     break
 
                 if r.status_code == 429:
                     _kill_gemini_key(api_key, "лимит 429", is_temporary=True, cooldown_minutes=5)
                     if key_attempt < 2:
-                        log.warning("[Gemini Text] HTTP 429 на ключе %s для %s; проверяю тот же приоритетный endpoint на другом ключе (%s/2).", key_tag, model_name, key_attempt + 1)
+                        log.warning(
+                            "[Gemini Text] HTTP 429 на ключе %s для %s; проверяю тот же приоритетный endpoint на другом ключе (%s/2).",
+                            key_tag, model_name, key_attempt + 1)
                         continue
-                    _record_gemini_model_failure(model_name, f"HTTP 429 on two keys: {response_text[:180]}", cooldown_seconds=GEMINI_MODEL_RATE_LIMIT_COOLDOWN_SECONDS)
+                    _record_gemini_model_failure(model_name, f"HTTP 429 on two keys: {response_text[:180]}",
+                                                 cooldown_seconds=GEMINI_MODEL_RATE_LIMIT_COOLDOWN_SECONDS)
                     last_errors.append(f"{model_name}: rate limited")
                     break
 
                 if r.status_code == 403:
                     detail = re.sub(r"\s+", " ", response_text)[:220]
-                    _kill_gemini_key(api_key, f"HTTP 403 (API access): {detail}", is_temporary=True, cooldown_minutes=15)
+                    _kill_gemini_key(api_key, f"HTTP 403 (API access): {detail}", is_temporary=True,
+                                     cooldown_minutes=15)
                     if key_attempt < 2:
-                        log.warning("[Gemini Text] HTTP 403 для ключа %s; пробую тот же endpoint %s на другом ключе.", key_tag, model_name)
+                        log.warning("[Gemini Text] HTTP 403 для ключа %s; пробую тот же endpoint %s на другом ключе.",
+                                    key_tag, model_name)
                         continue
                     # No model-level blacklist for a key/project permission error.
                     last_errors.append(f"{model_name}: API key/project permission denied")
@@ -2079,27 +2283,33 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                     last_errors.append(f"{model_name}: invalid API key")
                     break
 
+                _clear_gemini_proxy_model_timeouts(proxy)
                 reason = f"HTTP {r.status_code}: {response_text[:180]}"
                 _record_gemini_model_failure(model_name, reason)
                 last_errors.append(f"{model_name}: HTTP {r.status_code}")
                 break
 
             except requests.exceptions.ReadTimeout as exc:
-                if proxy:
-                    _put_proxy_on_cooldown(proxy, "Gemini text read timeout; endpoint did not answer inside model budget", duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
+                _record_gemini_proxy_model_timeout(proxy, model_name)
                 _record_gemini_model_failure(
                     model_name, f"ReadTimeout after {time.monotonic() - request_started:.1f}s",
                     cooldown_seconds=GEMINI_MODEL_TIMEOUT_COOLDOWN_SECONDS,
                 )
                 last_errors.append(f"{model_name}: ReadTimeout")
                 break
-            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, requests.exceptions.ConnectionError) as exc:
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError,
+                    requests.exceptions.ConnectionError) as exc:
+                _clear_gemini_proxy_model_timeouts(proxy)
                 if proxy:
-                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Gemini text call", duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
-                log.warning("[Gemini Text] Сеть/прокси не ответили для %s: %s; перехожу к следующему endpoint без ожидания полной серии повторов.", model_name, type(exc).__name__)
+                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Gemini text call",
+                                           duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
+                log.warning(
+                    "[Gemini Text] Сеть/прокси не ответили для %s: %s; перехожу к следующему endpoint без ожидания полной серии повторов.",
+                    model_name, type(exc).__name__)
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
                 break
             except Exception as exc:
+                _clear_gemini_proxy_model_timeouts(proxy)
                 _record_gemini_model_failure(model_name, f"{type(exc).__name__}: {exc}")
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
                 log.warning("[Gemini Text] Ошибка модели %s: %s", model_name, exc)
@@ -2149,7 +2359,8 @@ def _get_next_groq_key(*, max_wait_seconds: float | None = 0) -> str | None:
 
         viable = [key for key in GROQ_API_KEYS if key not in _groq_dead_keys]
         if not viable:
-            log.error("[Groq Key Engine] Нет доступных Groq API-ключей: список пуст или все ключи признаны невалидными.")
+            log.error(
+                "[Groq Key Engine] Нет доступных Groq API-ключей: список пуст или все ключи признаны невалидными.")
             return None
         unlocks = [float(_groq_key_cooldowns.get(key, 0.0) or 0.0) for key in viable]
         sleep_seconds = max(1.0, min(unlocks) - now) if unlocks else 1.0
@@ -2167,7 +2378,8 @@ def _cooldown_groq_key(key: str, reason: str, duration_seconds: float, *, perman
         if permanent:
             _groq_dead_keys.add(key)
             _groq_key_cooldowns.pop(key, None)
-            log.error("[Groq Key Engine] Ключ %s исключён как невалидный: %s | активных=%s/%s", tag, reason, len(GROQ_API_KEYS) - len(_groq_dead_keys), len(GROQ_API_KEYS))
+            log.error("[Groq Key Engine] Ключ %s исключён как невалидный: %s | активных=%s/%s", tag, reason,
+                      len(GROQ_API_KEYS) - len(_groq_dead_keys), len(GROQ_API_KEYS))
         else:
             _groq_key_cooldowns[key] = time.time() + max(1.0, float(duration_seconds))
             log.warning("[Groq Key Engine] Ключ %s на паузе %.0fс: %s", tag, duration_seconds, reason)
@@ -2178,7 +2390,7 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
     if not GROQ_API_KEYS:
         log.error("[Groq] Нет API-ключей. Создай groq_keys.txt и добавь по одному ключу на строку: %s", GROQ_KEYS_FILE)
         return None
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
+    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
         log.error("[Groq] Нет настроенного прокси. Прямой Groq-запрос запрещён; fallback не отправляется.")
         return None
 
@@ -2204,7 +2416,8 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
         for proxy_attempt in range(1, proxy_attempt_budget + 1):
             if time.monotonic() >= deadline:
                 break
-            remaining_proxy_wait = 0.0 if proxy_wait_used else max(0.0, deadline - time.monotonic() - GROQ_TEXT_CALL_BUDGET_SECONDS)
+            remaining_proxy_wait = 0.0 if proxy_wait_used else max(0.0,
+                                                                   deadline - time.monotonic() - GROQ_TEXT_CALL_BUDGET_SECONDS)
             proxy = _acquire_required_proxy(
                 "Groq Text",
                 max_wait_seconds=remaining_proxy_wait,
@@ -2281,7 +2494,8 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
                     last_errors.append("HTTP 403 access denied")
                     break
                 if response.status_code == 429:
-                    _cooldown_groq_key(key, f"HTTP 429 rate limit: {body_text[:180]}", GROQ_KEY_RATE_LIMIT_COOLDOWN_SECONDS)
+                    _cooldown_groq_key(key, f"HTTP 429 rate limit: {body_text[:180]}",
+                                       GROQ_KEY_RATE_LIMIT_COOLDOWN_SECONDS)
                     last_errors.append("HTTP 429 rate limited")
                     break
                 if response.status_code in {400, 404}:
@@ -2295,7 +2509,8 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
                     break
                 if response.status_code >= 500:
                     last_errors.append(f"HTTP {response.status_code}")
-                    log.warning("[Groq] Сервер вернул HTTP %s (ключ=%s, proxy=%s); пробую следующий маршрут.", response.status_code, key_tag, proxy_label)
+                    log.warning("[Groq] Сервер вернул HTTP %s (ключ=%s, proxy=%s); пробую следующий маршрут.",
+                                response.status_code, key_tag, proxy_label)
                     if proxy is None:
                         break
                     continue
@@ -2305,18 +2520,20 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
                 break
 
             except requests.exceptions.ReadTimeout as exc:
-                if proxy:
-                    _put_proxy_on_cooldown(proxy, "Groq text read timeout", duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS)
                 last_errors.append(f"ReadTimeout via {proxy_label}")
-                log.warning("[Groq] ReadTimeout через %s; %s/%s попытка с другим маршрутом.", proxy_label, proxy_attempt, proxy_attempt_budget)
+                log.warning("[Groq] ReadTimeout через %s; %s/%s попытка с другим маршрутом.", proxy_label,
+                            proxy_attempt, proxy_attempt_budget)
                 if proxy is None:
                     break
                 continue
-            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, requests.exceptions.ConnectionError) as exc:
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError,
+                    requests.exceptions.ConnectionError) as exc:
                 if proxy:
-                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Groq text call", duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
+                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Groq text call",
+                                           duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
                 last_errors.append(f"{type(exc).__name__} via {proxy_label}")
-                log.warning("[Groq] Сетевая ошибка через %s: %s; пробую следующий прокси с тем же ключом.", proxy_label, type(exc).__name__)
+                log.warning("[Groq] Сетевая ошибка через %s: %s; пробую следующий прокси с тем же ключом.", proxy_label,
+                            type(exc).__name__)
                 if proxy is None:
                     break
                 continue
@@ -2332,7 +2549,8 @@ def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROX
 
     log.error(
         "[Groq] Не удалось выполнить текстовый запрос за %.1fс; проверено ключей=%s/%s; ошибки=%s",
-        time.monotonic() - call_started, len(attempted_keys), len(GROQ_API_KEYS), "; ".join(last_errors[-8:]) or "no usable key",
+        time.monotonic() - call_started, len(attempted_keys), len(GROQ_API_KEYS),
+        "; ".join(last_errors[-8:]) or "no usable key",
     )
     return None
 
@@ -2374,7 +2592,8 @@ def call_text_api(prompt: str, *, exclude_models: set[str] | None = None) -> str
     )
     groq_result = call_groq_api(prompt, proxy_wait_seconds=GROQ_FALLBACK_PROXY_WAIT_SECONDS)
     if groq_result and groq_result.strip():
-        log.info("[Text Provider] ✅ Текущая операция выполнена через Groq fallback; выбранный провайдер Gemini не меняется.")
+        log.info(
+            "[Text Provider] ✅ Текущая операция выполнена через Groq fallback; выбранный провайдер Gemini не меняется.")
         return groq_result
     log.error("[Text Provider] Не ответили ни Gemini, ни одноразовый Groq fallback для текущей текстовой операции.")
     return None
@@ -2440,6 +2659,7 @@ def split_text_into_chunks(text: str, max_chunk_size=MAX_AUDIO_CHUNK_SIZE) -> li
 
     return chunks
 
+
 def _audio_frame_hiss_metrics(frame, rate: int) -> tuple[float, float]:
     """Return (RMS, high-frequency power ratio) for a short mono int16 frame."""
     import numpy as np
@@ -2494,7 +2714,8 @@ def _detect_edge_hiss_trim_samples(audio, rate: int) -> tuple[int, int]:
         rms, high_ratio = _audio_frame_hiss_metrics(frame, rate)
         return rms <= rms_threshold and high_ratio >= float(TTS_HISS_HIGH_FREQUENCY_RATIO_MIN)
 
-    max_head_frames = int(math.ceil(TTS_START_HISS_SCAN_MAX_MS / TTS_EDGE_FRAME_MS)) if TTS_START_HISS_SCAN_MAX_MS > 0 else 0
+    max_head_frames = int(
+        math.ceil(TTS_START_HISS_SCAN_MAX_MS / TTS_EDGE_FRAME_MS)) if TTS_START_HISS_SCAN_MAX_MS > 0 else 0
     min_head_frames = max(1, int(math.ceil(TTS_START_HISS_MIN_RUN_MS / TTS_EDGE_FRAME_MS)))
     head_count = 0
     for i in range(min(max_head_frames, len(full_frames))):
@@ -2508,7 +2729,8 @@ def _detect_edge_hiss_trim_samples(audio, rate: int) -> tuple[int, int]:
         keep_samples = int(rate * TTS_START_HISS_KEEP_MS / 1000.0)
         trim_head = max(0, run_samples - keep_samples)
 
-    max_tail_frames = int(math.ceil(TTS_TAIL_HISS_SCAN_MAX_MS / TTS_EDGE_FRAME_MS)) if TTS_TAIL_HISS_SCAN_MAX_MS > 0 else 0
+    max_tail_frames = int(
+        math.ceil(TTS_TAIL_HISS_SCAN_MAX_MS / TTS_EDGE_FRAME_MS)) if TTS_TAIL_HISS_SCAN_MAX_MS > 0 else 0
     min_tail_frames = max(1, int(math.ceil(TTS_TAIL_HISS_MIN_RUN_MS / TTS_EDGE_FRAME_MS)))
     tail_count = 0
     for offset in range(1, min(max_tail_frames, len(full_frames)) + 1):
@@ -2561,10 +2783,10 @@ def _detect_start_click_trim_samples(audio, rate: int) -> int:
     guard_rms = float(np.sqrt(np.mean(guard ** 2)))
 
     isolated_impulse = (
-        first_peak >= max(0.025, speech_reference * TTS_START_CLICK_MIN_REL_PEAK)
-        and first_rms >= max(0.008, speech_reference * 0.05)
-        and following_rms <= max(0.002, speech_reference * TTS_START_CLICK_FOLLOWING_RMS_REL_MAX)
-        and guard_rms <= max(0.004, speech_reference * TTS_START_CLICK_GUARD_RMS_REL_MAX)
+            first_peak >= max(0.025, speech_reference * TTS_START_CLICK_MIN_REL_PEAK)
+            and first_rms >= max(0.008, speech_reference * 0.05)
+            and following_rms <= max(0.002, speech_reference * TTS_START_CLICK_FOLLOWING_RMS_REL_MAX)
+            and guard_rms <= max(0.004, speech_reference * TTS_START_CLICK_GUARD_RMS_REL_MAX)
     )
     return scan_n if isolated_impulse else 0
 
@@ -2614,10 +2836,10 @@ def _detect_detached_terminal_noise_samples(audio, rate: int) -> int:
     def noise_like(row):
         rms, high_ratio, flatness, zcr = row
         return (
-            rms > quiet_threshold
-            and high_ratio >= 0.20
-            and flatness >= 0.16
-            and zcr >= 0.10
+                rms > quiet_threshold
+                and high_ratio >= 0.20
+                and flatness >= 0.16
+                and zcr >= 0.10
         )
 
     scan_start = max(0, frame_count - max_frames)
@@ -2645,9 +2867,9 @@ def _detect_detached_terminal_noise_samples(audio, rate: int) -> int:
     med_flat = float(np.median([row[2] for row in burst_metrics]))
     med_zcr = float(np.median([row[3] for row in burst_metrics]))
     if not (
-        med_hf >= TTS_TAIL_DETACHED_HF_RATIO_MIN
-        and med_flat >= TTS_TAIL_DETACHED_SPECTRAL_FLATNESS_MIN
-        and med_zcr >= TTS_TAIL_DETACHED_ZERO_CROSSING_MIN
+            med_hf >= TTS_TAIL_DETACHED_HF_RATIO_MIN
+            and med_flat >= TTS_TAIL_DETACHED_SPECTRAL_FLATNESS_MIN
+            and med_zcr >= TTS_TAIL_DETACHED_ZERO_CROSSING_MIN
     ):
         return 0
 
@@ -2689,7 +2911,8 @@ def _decode_gemini_tts_audio_payload(audio_bytes: bytes, mime_type: str = "") ->
             samples = np.clip(samples, -32768, 32767).astype(np.int16)
         else:
             samples = samples.astype(np.int16, copy=False)
-        log.debug("[TTS Audio] Decoded WAV container: mime=%s rate=%s channels=%s samples=%s", mime_type, rate, channels, len(samples))
+        log.debug("[TTS Audio] Decoded WAV container: mime=%s rate=%s channels=%s samples=%s", mime_type, rate,
+                  channels, len(samples))
         return samples.astype("<i2", copy=False).tobytes(), 1, rate, 2
 
     # Legacy/headerless response is raw 16-bit signed little-endian PCM.
@@ -2744,18 +2967,19 @@ def _tts_speech_quality(pcm_data: bytes, rate: int = 24000, sample_width: int = 
     max_silence_s = float(longest_frames * frame_n / float(rate))
 
     ok = (
-        duration >= 0.8
-        and peak >= 600.0
-        and p95 >= 120.0
-        and overall_rms >= 80.0
-        and active_ratio >= TTS_MIN_ACTIVE_RATIO
-        and max_silence_s <= TTS_MAX_CONTIGUOUS_SILENCE_S
+            duration >= 0.8
+            and peak >= 600.0
+            and p95 >= 120.0
+            and overall_rms >= 80.0
+            and active_ratio >= TTS_MIN_ACTIVE_RATIO
+            and max_silence_s <= TTS_MAX_CONTIGUOUS_SILENCE_S
     )
     return {
         "ok": bool(ok), "duration": duration, "rms": overall_rms,
         "p95_frame_rms": p95, "active_ratio": active_ratio, "peak": peak,
         "max_silence_s": max_silence_s,
     }
+
 
 def save_wav(filename: Path, pcm_data: bytes, channels=1, rate=24000, sample_width=2, target_rms=0.15):
     """Save Gemini TTS PCM, trimming only detected edge hiss and preserving speech.
@@ -2937,11 +3161,8 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
         except Exception as exc:
             log.warning("[TTS Audio] Could not persist silent-output diagnostic: %s", exc)
 
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
-        log.error(
-            "❌ [TTS] Для Gemini TTS обязателен настроенный прокси. "
-            "Прямые запросы запрещены; чанк не отправляю."
-        )
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        log.error("❌ [TTS] Прокси Gemini включён, но список прокси пуст; чанк не отправляю.")
         return False
 
     for attempt in range(1, max_attempts + 1):
@@ -2950,12 +3171,12 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
             log.error("❌ [TTS] Нет доступного Gemini API key.")
             return False
 
-        proxy = _acquire_next_proxy()
-        if not proxy:
-            log.error("[TTS] Не удалось получить прокси; прямой запрос запрещён, чанк останавливается.")
+        proxy = _acquire_next_proxy() if USE_GEMINI_PROXY else None
+        if USE_GEMINI_PROXY and not proxy:
+            log.error("[TTS] Не удалось получить прокси при включённом Gemini proxy; чанк останавливается.")
             return False
         p_label = _get_proxy_label(proxy)
-        proxies = {"http": proxy, "https": proxy}
+        proxies = {"http": proxy, "https": proxy} if proxy else None
         key_tag = f"...{api_key[-8:]}"
 
         log.info(
@@ -2981,9 +3202,11 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
                 encoded_audio = base64.b64decode(inline_data["data"])
                 mime_type = str(inline_data.get("mimeType", "unknown"))
                 try:
-                    pcm_bytes, pcm_channels, pcm_rate, pcm_width = _decode_gemini_tts_audio_payload(encoded_audio, mime_type)
+                    pcm_bytes, pcm_channels, pcm_rate, pcm_width = _decode_gemini_tts_audio_payload(encoded_audio,
+                                                                                                    mime_type)
                 except Exception as decode_exc:
-                    log.warning("[TTS Audio] Could not decode TTS payload (%s): %s; retrying with another request.", mime_type, decode_exc)
+                    log.warning("[TTS Audio] Could not decode TTS payload (%s): %s; retrying with another request.",
+                                mime_type, decode_exc)
                     continue
 
                 metrics = _tts_speech_quality(pcm_bytes, pcm_rate, pcm_width)
@@ -3019,8 +3242,8 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
                 # Duration alone is not enough: the waveform must contain meaningful voice activity.
                 minimum_duration = max(0.8, len(spoken_words) * 0.18)
                 if (
-                    actual_duration is None
-                    or (len(spoken_words) >= 12 and actual_duration < minimum_duration)
+                        actual_duration is None
+                        or (len(spoken_words) >= 12 and actual_duration < minimum_duration)
                 ):
                     log.warning(
                         "⚠️ [TTS] Чанк %s/%s подозрительно короткий: %.2fs при %s словах "
@@ -3120,12 +3343,6 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
 
         except requests.exceptions.ReadTimeout as e:
             elapsed = time.time() - start_t
-            if proxy:
-                _put_proxy_on_cooldown(
-                    proxy,
-                    f"TTS ReadTimeout after {PROXY_READ_TIMEOUT_ATTEMPTS} attempts (upstream may be slow)",
-                    duration_sec=PROXY_TIMEOUT_COOLDOWN_SECONDS,
-                )
             log.warning(
                 f"⚠️ [TTS] ReadTimeout за {elapsed:.2f}s | key={key_tag} | "
                 f"proxy={p_label} | {e}"
@@ -3230,29 +3447,30 @@ def audio_worker_gemini(q: Queue, chunk_list: list[str], chunk_dir: Path, retry_
 
 
 def master_voice_audio(input_wav: Path, output_wav: Path) -> bool:
-    """Master narration in one FFmpeg pass before Whisper transcription."""
+    """Apply the unified compressor/loudness master to the concatenated narration WAV."""
     if not input_wav.is_file():
         log.error("[Voice Master] Нет исходного аудио: %s", input_wav)
         return False
     ensure_directory(output_wav.parent)
     temp_output = output_wav.with_name(output_wav.stem + ".mastering.tmp.wav")
     temp_output.unlink(missing_ok=True)
-    pitch, tempo = random.uniform(*AUDIO_PITCH_JITTER), random.uniform(*AUDIO_TEMPO_JITTER)
-    ap1, ap2 = random.uniform(600.0, 950.0), random.uniform(2100.0, 2900.0)
-    eq1, eq2 = random.uniform(-0.8, 0.8), random.uniform(-0.8, 0.8)
-    chain = (f"aresample=44100,asetrate=44100*{pitch:.5f},aresample=44100,atempo={tempo / pitch:.5f},"
-        "highpass=f=65,lowpass=f=15000,"
-        f"allpass=f={ap1:.1f}:width_type=q:w=1.0,allpass=f={ap2:.1f}:width_type=q:w=1.0,"
-        f"equalizer=f=350:t=q:w=1.0:g={eq1:.3f},equalizer=f=3200:t=q:w=1.0:g={eq2:.3f},"
-        "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5")
-    fc = f"[0:a]{chain}[voice];anoisesrc=color=pink:sample_rate=44100:amplitude=0.0007[room];[voice][room]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[mix]"
-    cmd = [FFMPEG_BIN, "-y", "-i", str(input_wav), "-filter_complex", fc, "-map", "[mix]", "-vn", "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", str(temp_output)]
+    audio_filter = (
+        "acompressor=threshold=0.12:ratio=2.0:attack=20:release=250:makeup=1.0:"
+        "knee=2.0:detection=rms,loudnorm=I=-16:TP=-1.5:LRA=4.5"
+    )
+    cmd = [
+        FFMPEG_BIN, "-y", "-i", str(input_wav),
+        "-af", audio_filter,
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
+        str(temp_output),
+    ]
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
         if not is_valid_audio(temp_output):
             raise RuntimeError("mastered WAV failed validation")
         temp_output.replace(output_wav)
-        log.info("[Voice Master] 44.1 kHz mono PCM готов; pitch=%.5f tempo=%.5f", pitch, tempo)
+        log.info("[Voice Master] 44.1 kHz mono PCM готов; compressor + loudnorm applied.")
         return True
     except Exception as exc:
         log.error("[Voice Master] Ошибка обработки %s: %s", input_wav.name, exc)
@@ -3329,11 +3547,231 @@ def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> 
 # 🎙️ WHISPER TRANSCRIPTION
 # ==============================================================================
 
+def _normalized_narration_tokens(text: str) -> list[tuple[str, str]]:
+    result = []
+    for match in re.finditer(r"[\w]+(?:[’'][\w]+)*", str(text or ""), flags=re.UNICODE):
+        raw = match.group(0)
+        normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw).casefold())
+        if normalized:
+            result.append((normalized, raw))
+    return result
+
+
+def proofread_whisper_segments(
+        segments: list[dict[str, Any]],
+        source_text: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Conservatively align Whisper text and words to source narration without changing timing."""
+    corrected = []
+    for item in segments:
+        copied = dict(item)
+        if isinstance(item.get("words"), list):
+            copied["words"] = [dict(w) for w in item["words"]]
+        corrected.append(copied)
+
+    source_tokens = _normalized_narration_tokens(source_text)
+    token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
+    whisper_tokens = []
+    seg_joined_texts: dict[int, str] = {}
+
+    for segment_index, segment in enumerate(corrected):
+        words_list = segment.get("words") if isinstance(segment.get("words"), list) else []
+        if words_list:
+            offset = 0
+            parts = []
+            for word_index, word_item in enumerate(words_list):
+                w_text = str(word_item.get("word", "") or "")
+                parts.append(w_text)
+                for match in token_pattern.finditer(w_text):
+                    raw_tok = match.group(0)
+                    normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw_tok).casefold())
+                    if normalized:
+                        whisper_tokens.append({
+                            "norm": normalized, "raw": raw_tok, "segment": segment_index,
+                            "start": offset + match.start(), "end": offset + match.end(),
+                            "word_index": word_index, "w_start": match.start(), "w_end": match.end(),
+                        })
+                offset += len(w_text)
+            seg_joined_texts[segment_index] = "".join(parts)
+        else:
+            text_value = str(segment.get("text", "") or "")
+            seg_joined_texts[segment_index] = text_value
+            for match in token_pattern.finditer(text_value):
+                raw_tok = match.group(0)
+                normalized = re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", raw_tok).casefold())
+                if normalized:
+                    whisper_tokens.append({
+                        "norm": normalized, "raw": raw_tok, "segment": segment_index,
+                        "start": match.start(), "end": match.end(),
+                        "word_index": None, "w_start": match.start(), "w_end": match.end(),
+                    })
+
+    matcher = difflib.SequenceMatcher(
+        None, [item[0] for item in source_tokens],
+        [item["norm"] for item in whisper_tokens], autojunk=False,
+    )
+    text_edits: dict[int, list[tuple[int, int, str]]] = {}
+    word_edits: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
+    changed_segments: set[int] = set()
+    token_edits = 0
+
+    def _fit_case(src_word: str, old_word: str, is_seg_start: bool) -> str:
+        if old_word.isupper() and len(old_word) > 1:
+            return src_word.upper()
+        if is_seg_start and old_word[:1].isupper():
+            return src_word[:1].upper() + src_word[1:]
+        return src_word
+
+    opcodes = matcher.get_opcodes()
+
+    def _starts_new_sentence(target: dict[str, Any]) -> bool:
+        """Use punctuation immediately before the token, including the prior Whisper segment."""
+        segment_index = int(target["segment"])
+        prefix = seg_joined_texts.get(segment_index, "")[:int(target["start"])].rstrip()
+        if prefix:
+            return bool(re.search(r"[.!?…][\"'”’»)]*$", prefix))
+        previous_texts = [
+            str(seg_joined_texts.get(index, "") or "").rstrip()
+            for index in range(segment_index - 1, -1, -1)
+            if str(seg_joined_texts.get(index, "") or "").strip()
+        ]
+        if not previous_texts:
+            return True
+        return bool(re.search(r"[.!?…][\"'”’»)]*$", previous_texts[0]))
+
+    for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == "equal":
+            # Whisper occasionally capitalizes an ordinary noun mid-sentence.
+            # Restore lowercase only when source narration itself is lowercase and
+            # this token is not at a sentence boundary; real source proper nouns stay capitalized.
+            for offset in range(min(i2 - i1, j2 - j1)):
+                source_raw = str(source_tokens[i1 + offset][1])
+                target = whisper_tokens[j1 + offset]
+                if (
+                    source_raw
+                    and source_raw.islower()
+                    and target["norm"] == source_tokens[i1 + offset][0]
+                    and target["raw"] != source_raw
+                    and not _starts_new_sentence(target)
+                ):
+                    segment_index = int(target["segment"])
+                    if target["word_index"] is not None:
+                        word_edits.setdefault((segment_index, target["word_index"]), []).append(
+                            (target["w_start"], target["w_end"], source_raw)
+                        )
+                    else:
+                        text_edits.setdefault(segment_index, []).append(
+                            (target["start"], target["end"], source_raw)
+                        )
+                    changed_segments.add(segment_index)
+                    token_edits += 1
+            continue
+
+        if tag != "replace" or not (1 <= i2 - i1 <= 2 and 1 <= j2 - j1 <= 2):
+            continue
+        targets = whisper_tokens[j1:j2]
+        if not targets or len({item["segment"] for item in targets}) != 1:
+            continue
+        old_joined = "".join(item["norm"] for item in targets)
+        new_joined = "".join(item[0] for item in source_tokens[i1:i2])
+        similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
+        short_particle_join = (
+            i2 - i1 == 2
+            and j2 - j1 == 1
+            and 1 <= len(str(source_tokens[i1][0])) <= 3
+            and opcode_index > 0
+            and opcode_index + 1 < len(opcodes)
+            and opcodes[opcode_index - 1][0] == "equal"
+            and opcodes[opcode_index + 1][0] == "equal"
+        )
+        if short_particle_join:
+            shared_bigrams = any(
+                new_joined[pos:pos + 2] in old_joined
+                for pos in range(max(0, len(new_joined) - 1))
+            )
+            edge_match = bool(old_joined and new_joined and (
+                old_joined[0] == new_joined[0] or old_joined[-1] == new_joined[-1]
+            ))
+            if similarity < 0.62 or not (edge_match or shared_bigrams):
+                continue
+        elif similarity < 0.82:
+            continue
+        if old_joined == new_joined and (i2 - i1) == (j2 - j1):
+            continue
+        segment_index = targets[0]["segment"]
+        current = seg_joined_texts[segment_index]
+        span = current[targets[0]["start"]:targets[-1]["end"]]
+        if not re.fullmatch(r"[\w’'\s]+", span, flags=re.UNICODE):
+            continue
+
+        src_slice = source_tokens[i1:i2]
+        is_seg_start = targets[0]["start"] == 0 or not current[:targets[0]["start"]].strip()
+        if targets[0]["word_index"] is not None:
+            if len(targets) == 1:
+                rep = " ".join(item[1] for item in src_slice)
+                rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep)
+                )
+            elif len(src_slice) == 2 and targets[0]["word_index"] != targets[1]["word_index"]:
+                rep0 = _fit_case(src_slice[0][1], targets[0]["raw"], is_seg_start)
+                rep1 = _fit_case(src_slice[1][1], targets[1]["raw"], False)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep0)
+                )
+                word_edits.setdefault((segment_index, targets[1]["word_index"]), []).append(
+                    (targets[1]["w_start"], targets[1]["w_end"], rep1)
+                )
+            elif len(src_slice) == 1 and targets[0]["word_index"] != targets[1]["word_index"]:
+                rep0 = _fit_case(src_slice[0][1], targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[0]["w_end"], rep0)
+                )
+                word_edits.setdefault((segment_index, targets[1]["word_index"]), []).append(
+                    (0, targets[1]["w_end"], "")
+                )
+            elif targets[0]["word_index"] == targets[1]["word_index"]:
+                rep = " ".join(item[1] for item in src_slice)
+                rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+                word_edits.setdefault((segment_index, targets[0]["word_index"]), []).append(
+                    (targets[0]["w_start"], targets[1]["w_end"], rep)
+                )
+            else:
+                continue
+        else:
+            rep = " ".join(item[1] for item in src_slice)
+            rep = _fit_case(rep, targets[0]["raw"], is_seg_start)
+            text_edits.setdefault(segment_index, []).append(
+                (targets[0]["start"], targets[-1]["end"], rep)
+            )
+        changed_segments.add(segment_index)
+        token_edits += 1
+
+    for (segment_index, word_index), edits_for_word in word_edits.items():
+        w_text = str(corrected[segment_index]["words"][word_index].get("word", "") or "")
+        for start, end, replacement in sorted(edits_for_word, reverse=True):
+            w_text = w_text[:start] + replacement + w_text[end:]
+        corrected[segment_index]["words"][word_index]["word"] = w_text
+
+    for segment_index in changed_segments:
+        words_list = corrected[segment_index].get("words") if isinstance(corrected[segment_index].get("words"), list) else []
+        if words_list:
+            corrected[segment_index]["text"] = "".join(str(w.get("word", "") or "") for w in words_list)
+        elif segment_index in text_edits:
+            current = str(corrected[segment_index].get("text", "") or "")
+            for start, end, replacement in sorted(text_edits[segment_index], reverse=True):
+                current = current[:start] + replacement + current[end:]
+            corrected[segment_index]["text"] = current
+
+    return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
+
+
 def transcribe_audio(
-    audio_file: Path,
-    subtitle_file: Path,
-    segments_json: Path,
-    lang_code: str,
+        audio_file: Path,
+        subtitle_file: Path,
+        segments_json: Path,
+        lang_code: str,
+        source_text: str = "",
 ) -> list[dict[str, Any]]:
     import stable_whisper
 
@@ -3381,6 +3819,25 @@ def transcribe_audio(
                 "words": words,
             })
 
+        if source_text:
+            segment_data, proofreading = proofread_whisper_segments(segment_data, source_text)
+            for index, segment in enumerate(result.segments):
+                if index < len(segment_data):
+                    seg_words = segment_data[index].get("words") or []
+                    if hasattr(segment, "words") and segment.words and len(segment.words) == len(seg_words):
+                        for w_obj, w_dict in zip(segment.words, seg_words):
+                            w_obj.word = w_dict["word"]
+            log.info(
+                "[Whisper Proofread] source narration alignment: segments_changed=%s | token_edits=%s | timestamps_preserved=yes",
+                proofreading["segments_changed"], proofreading["token_edits"],
+            )
+            result.to_ass(
+                str(subtitle_file),
+                karaoke=ENABLE_SUBTITLE_KARAOKE,
+                highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
+                primary_color="FFFFFF",
+                timing_offset=0.0,
+            )
         segments_json.write_text(
             json.dumps(segment_data, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -3395,6 +3852,7 @@ def transcribe_audio(
 
     log.info("✅ [Whisper] Готов за %.1fs", time.time() - started)
     return segment_data
+
 
 def load_segments(path: Path) -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -3415,6 +3873,7 @@ def audit_narration_coverage(expected_text: str, recognized_text: str, report_pa
     never blocks rendering. It helps distinguish true TTS omissions from normal
     transcription differences.
     """
+
     def tokens(value: str) -> list[str]:
         return re.findall(r"[^\W_]+", (value or "").casefold(), flags=re.UNICODE)
 
@@ -3467,9 +3926,9 @@ def audit_narration_coverage(expected_text: str, recognized_text: str, report_pa
 
 
 def get_text_for_timeslot(
-    segments: list[dict[str, Any]],
-    start_time: float,
-    end_time: float,
+        segments: list[dict[str, Any]],
+        start_time: float,
+        end_time: float,
 ) -> str:
     words: list[str] = []
 
@@ -3528,7 +3987,6 @@ TEXT:
         return {}
 
 
-
 def analyze_context(transcription: str) -> dict[str, Any]:
     """Extract stable documentary setting details for visual prompts.
 
@@ -3570,6 +4028,101 @@ STORY:
         return {}
 
 
+def _repair_character_bible_json(raw: str) -> dict[str, Any]:
+    """Repair common JSON formatting defects and salvage complete character objects."""
+    source = str(raw or "").strip().lstrip("\ufeff")
+    source = re.sub(r"^\s*\x60{3}(?:json)?\s*", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*\x60{3}\s*$", "", source)
+    # Escape raw control characters inside quoted strings and likely interior quotes.
+    repaired_chars = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(source):
+        if in_string:
+            if escaped:
+                repaired_chars.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                repaired_chars.append(char)
+                escaped = True
+                continue
+            if char == '"':
+                lookahead = source[index + 1:].lstrip()
+                if lookahead and lookahead[0] not in ",:}]":
+                    repaired_chars.append('\\\"')
+                else:
+                    repaired_chars.append(char)
+                    in_string = False
+                continue
+            if char == "\n":
+                repaired_chars.append("\\n")
+                continue
+            if char == "\r":
+                repaired_chars.append("\\r")
+                continue
+            if char == "\t":
+                repaired_chars.append("\\t")
+                continue
+            repaired_chars.append(char)
+        else:
+            repaired_chars.append(char)
+            if char == '"':
+                in_string = True
+    source = "".join(repaired_chars)
+    start = source.find("{")
+    if start >= 0:
+        candidate = source[start:]
+        # Quote bare object keys (a frequent model defect behind "Expecting property name").
+        candidate = re.sub(r'([,{]\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*:)', r'\1"\2"\3', candidate)
+        candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+        try:
+            value = json.loads(candidate)
+            if isinstance(value, dict):
+                return value
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    # Salvage independently valid objects from the characters array if its tail
+    # or the enclosing JSON object was truncated.
+    array_match = re.search(r'"characters"\s*:\s*\[', source)
+    salvaged: list[dict[str, Any]] = []
+    if array_match:
+        depth = 0
+        in_string = False
+        escaped = False
+        object_start = None
+        for pos in range(array_match.end(), len(source)):
+            char = source[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                if depth == 0:
+                    object_start = pos
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0 and object_start is not None:
+                    fragment = re.sub(r",\s*([}\]])", r"\1", source[object_start:pos + 1])
+                    try:
+                        item = json.loads(fragment)
+                        if isinstance(item, dict) and str(item.get("name", "")).strip():
+                            salvaged.append(item)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                    object_start = None
+            elif char == "]" and depth == 0:
+                break
+    return {"version": 5, "characters": salvaged}
+
+
 def analyze_character_bible(transcription: str) -> dict[str, Any]:
     """Create a project-local visual canon for recurring people and animals.
 
@@ -3581,7 +4134,7 @@ def analyze_character_bible(transcription: str) -> dict[str, Any]:
 You are a documentary casting director creating a CONTINUITY BIBLE for a fictional/historical story.
 Return ONLY valid JSON with this schema:
 {{
-  "version": 5,
+  "version": 6,
   "characters": [
     {{
       "id": "STABLE_UPPER_SNAKE_CASE_ID",
@@ -3590,7 +4143,7 @@ Return ONLY valid JSON with this schema:
       "name": "Name Exactly As In Story",
       "aliases": ["exact story spelling", "Latin/English transliteration if the story uses another script", "specific recurring role label used by prompts"],
       "kind": "human or animal (choose exactly one)",
-      "age_or_stage": "exact story age if stated; otherwise not specified",
+      "age_or_stage": "exact story age or a narrow explicit age range; include developmental body proportions (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face, never a young adult)",
       "face_or_head": "stable facial/head geometry and distinguishing traits",
       "skin_tone_or_coat": "stable skin tone for a human or coat colour for an animal",
       "hair_or_mane": "stable hair/braid/beard or mane/tail description",
@@ -3598,7 +4151,7 @@ Return ONLY valid JSON with this schema:
       "build_or_body": "stable build/body/markings; preserve pregnancy only if explicitly stated in the story and only as a respectful, non-medical adult appearance",
       "wardrobe_or_equipment": "default/base clothing and equipment plus scene-specific outfit changes when story, weather, time, or activity calls for them",
       "distinctive_features": "permanent marks, scars, freckles, socks/white blaze etc.",
-      "continuity_lock": "one concise identity description that excludes wardrobe and other scene-dependent details"
+      "continuity_lock": "one concise identity description including exact age/range, build and proportions, exact species (for animals), coat and permanent markings; exclude wardrobe and scene-dependent details"
     }}
   ]
 }}
@@ -3608,7 +4161,10 @@ Rules:
 - Identify the single central PROTAGONIST explicitly with narrative_role="protagonist". If the story is narrated in first person, identify the narrator/"I" as the protagonist even if the script never gives that person a proper name. In that case include a character entry named "The Narrator" or a concise role-based name, and add grounded aliases for the narrator's specific occupation/role used in visuals (e.g. "the young mechanic" only if the story supports it). Do not create a narrator if the story is actually about a different central person.
 - Use narrative_role="narrator" only when the first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
-- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
+- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal species, coat or markings.
+- AGE + BODY ARE HARD-LOCKED: when the story states an age, preserve it exactly. When age is not stated, choose one narrow plausible age range (normally no wider than 2-3 years) and concrete body proportions. Do not use vague labels such as only "young", "teen", "adult", or "elderly". For minors explicitly encode child/adolescent anatomy (for example "11-12-year-old boy, narrow childlike shoulders, youthful face, short adolescent proportions, never a young adult") and repeat the same age range and build in continuity_lock. Never age a child upward between scenes.
+- ANIMAL IDENTITY IS A HARD LOCK: name the exact story species/type whenever identifiable; never substitute mule/donkey for horse or another species. Preserve coat colour, size, mane/tail and unique markings (for example a large black horse with a white forehead star) in coat, distinctive_features and continuity_lock across adjacent scenes.
+- Keep age range and body type concrete enough to prevent a child from becoming a young adult or an animal from becoming another species.
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
 - Lock identity traits: skin tone, face shape, eye colour, hair colour/style, age, build, and permanent marks. Treat wardrobe/equipment as a default reference, not as identity. Follow explicit outfit changes in the story; also allow sensible changes for clear time jumps, weather, location, occupation, or activity. Keep the outfit consistent across adjacent shots in the same continuous event and never change it arbitrarily. For animals, coat colour and markings are fixed; tack, blankets, or harness may vary when the story requires it.
 - Do not add characters that aren't in the story. If a detail is not applicable, use "not applicable"; if a fact is unclear, choose one stable visual choice rather than changing it scene by scene.
@@ -3618,15 +4174,29 @@ Rules:
 STORY:
 {transcription[:18000]}
 """.strip()
-    response = call_text_api(prompt)
-    if not response:
-        return {"version": 5, "characters": []}
+    strict_prompt = (
+        prompt + "\n\nSTRICT JSON OUTPUT: return one complete valid JSON object only. "
+        "Use double quotes for all keys and strings, escape quotes and line breaks inside strings, "
+        "close every array/object, and include no markdown fences, comments, or trailing commas."
+    )
+    data = {"version": 6, "characters": []}
+    parse_error = "empty model response"
+    for attempt in range(1, 4):
+        response = call_text_api(prompt if attempt == 1 else strict_prompt)
+        if response:
+            data = _repair_character_bible_json(response)
+            candidate_entries = data.get("characters", []) if isinstance(data, dict) else []
+            if isinstance(candidate_entries, list) and candidate_entries:
+                break
+            parse_error = "no complete character objects recovered"
+        if attempt < 3:
+            log.warning("[Character Bible] JSON attempt %s/3 failed (%s); retrying with strict JSON.", attempt, parse_error)
+    entries = data.get("characters", []) if isinstance(data, dict) else []
+    if not isinstance(entries, list):
+        entries = []
+    if not entries:
+        log.error("[Character Bible] No valid characters after 3 attempts: %s", parse_error)
     try:
-        match = re.search(r"\{.*\}", response, re.DOTALL)
-        data = json.loads(match.group(0)) if match else {}
-        entries = data.get("characters", []) if isinstance(data, dict) else []
-        if not isinstance(entries, list):
-            return {"version": 5, "characters": []}
         cleaned = []
         for entry in entries:
             if not isinstance(entry, dict) or not str(entry.get("name", "")).strip():
@@ -3650,7 +4220,8 @@ STORY:
             if isinstance(raw_aliases, str):
                 raw_aliases = re.split(r"[;|,]", raw_aliases)
             aliases: list[str] = []
-            for alias in [name, str(entry.get("id", "")), str(entry.get("id", "")).replace("_", " "), *(raw_aliases if isinstance(raw_aliases, list) else [])]:
+            for alias in [name, str(entry.get("id", "")), str(entry.get("id", "")).replace("_", " "),
+                          *(raw_aliases if isinstance(raw_aliases, list) else [])]:
                 alias = re.sub(r"\s+", " ", str(alias or "")).strip().strip("-• ")
                 if alias and alias.casefold() not in {x.casefold() for x in aliases}:
                     aliases.append(alias)
@@ -3669,10 +4240,10 @@ STORY:
                 primary_count += 1
                 if primary_count > MAX_PRIMARY_CHARACTER_REFERENCES:
                     item["visual_reference_priority"] = "supporting"
-        return {"version": 5, "characters": cleaned[:11]}
+        return {"version": 6, "characters": cleaned[:11]}
     except Exception as exc:
-        log.warning("[Character Bible] Не удалось разобрать JSON: %s", exc)
-        return {"version": 5, "characters": []}
+        log.exception("[Character Bible] Ошибка нормализации извлечённых персонажей: %s", exc)
+        return {"version": 6, "characters": cleaned[:11] if "cleaned" in locals() else []}
 
 
 # Built from the current project's character bible. This lets the scene lock match
@@ -3682,18 +4253,68 @@ _CHARACTER_ALIAS_INDEX: dict[str, list[str]] = {}
 _CHARACTER_AMBIGUOUS_NAME_TOKENS: set[str] = set()
 
 
-def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
-    """Find name tokens shared by different characters (e.g. a family surname).
+def _normalize_character_match_text(value: str) -> str:
+    """Fold accents/diacritics without changing Cyrillic or Latin letters."""
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
 
-    Shared tokens must not identify a character on their own. Full names and stable
-    IDs remain valid matches, while a shared surname such as WHITTAKER cannot cause
-    Rose's scene to select Thomas as well.
-    """
+
+def _transliterate_character_name(value: str) -> str:
+    """Basic deterministic Russian-to-Latin transliteration for Flow's English prompts."""
+    table = {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+        "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    }
+    result = []
+    for char in str(value or ""):
+        lower = char.casefold()
+        converted = table.get(lower, char)
+        if char.isupper() and converted:
+            converted = converted[0].upper() + converted[1:]
+        result.append(converted)
+    return "".join(result)
+
+
+def _character_transliteration_aliases(value: str) -> list[str]:
+    """Return transliteration plus common English possessive-role forms."""
+    source = str(value or "").strip()
+    if not source or not re.search(r"[А-Яа-яЁё]", source):
+        return []
+    aliases = [_transliterate_character_name(source)]
+    relationship_roles = {
+        "мать": "Mother", "мама": "Mother", "отец": "Father", "папа": "Father",
+        "сын": "Son", "дочь": "Daughter", "жена": "Wife", "муж": "Husband",
+    }
+    words = source.split()
+    if len(words) >= 2 and words[0].casefold() in relationship_roles:
+        related_name = _transliterate_character_name(" ".join(words[1:])).strip()
+        if related_name:
+            aliases.append(f"{related_name}'s {relationship_roles[words[0].casefold()]}")
+    return [alias for alias in aliases if alias]
+
+
+def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
+    """Find shared tokens, but protect each character's own exact name/ID tokens."""
     owners: dict[str, set[int]] = {}
+    protected_exact_tokens: set[str] = set()
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        values = [str(entry.get("name", "")), str(entry.get("id", ""))]
+        name = str(entry.get("name", "")).strip()
+        stable_id = str(entry.get("id", "")).strip()
+        exact_values = [name, stable_id, stable_id.replace("_", " ")]
+        for value in exact_values:
+            for variant in [value, *_character_transliteration_aliases(value)]:
+                normalized = _normalize_character_match_text(variant).casefold()
+                tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized)
+                if len(tokens) == 1 and len(tokens[0]) >= 4:
+                    protected_exact_tokens.add(tokens[0])
+        values = [name, stable_id, stable_id.replace("_", " "),
+                  *_character_transliteration_aliases(name),
+                  *_character_transliteration_aliases(stable_id.replace("_", " "))]
         aliases = entry.get("aliases", [])
         if isinstance(aliases, str):
             aliases = re.split(r"[;|,]", aliases)
@@ -3701,13 +4322,16 @@ def _ambiguous_character_name_tokens(entries: list[dict[str, Any]]) -> set[str]:
             values.extend(str(value or "") for value in aliases)
         tokens: set[str] = set()
         for value in values:
-            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", value):
-                token = token.casefold()
+            normalized = _normalize_character_match_text(value).casefold()
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized):
                 if len(token) >= 4:
                     tokens.add(token)
         for token in tokens:
             owners.setdefault(token, set()).add(index)
-    return {token for token, character_indexes in owners.items() if len(character_indexes) > 1}
+    return {
+        token for token, character_indexes in owners.items()
+        if len(character_indexes) > 1 and token not in protected_exact_tokens
+    }
 
 
 CHANNEL_HERO_SKIN_LOCK_START = "ABSOLUTE CHANNEL HERO SKIN COLOUR LOCK START"
@@ -3715,7 +4339,7 @@ CHANNEL_HERO_SKIN_LOCK_END = "ABSOLUTE CHANNEL HERO SKIN COLOUR LOCK END"
 
 
 def append_channel_hero_skin_lock(
-    prompt: str, hero_entry: dict[str, Any] | None, media_kind: str = "image"
+        prompt: str, hero_entry: dict[str, Any] | None, media_kind: str = "image"
 ) -> str:
     """Append a strong, channel-specific neutral-white skin rule for the attached hero only.
 
@@ -3768,26 +4392,28 @@ def character_bible_prompt_map(bible: dict[str, Any], fallback: dict[str, Any] |
             if isinstance(raw_aliases, str):
                 raw_aliases = re.split(r"[;|,]", raw_aliases)
             aliases: list[str] = []
-            for alias in [name, str(entry.get("id", "")), str(entry.get("id", "")).replace("_", " "), *(raw_aliases if isinstance(raw_aliases, list) else [])]:
+            for alias in [name, str(entry.get("id", "")), str(entry.get("id", "")).replace("_", " "),
+                          *(raw_aliases if isinstance(raw_aliases, list) else [])]:
                 alias = re.sub(r"\s+", " ", str(alias or "")).strip().strip("-• ")
                 if alias and alias.casefold() not in {a.casefold() for a in aliases}:
                     aliases.append(alias)
             _CHARACTER_ALIAS_INDEX[name] = aliases[:12]
             if entry.get("channel_reference_locked"):
                 skin_override = str(entry.get("channel_skin_tone_override", "") or "").strip()
-                skin_rule = (" CHANNEL-SPECIFIC ABSOLUTE SKIN COLOUR LOCK: neutral near-white porcelain/ivory base #F7F5F2 on face, ears, neck, arms and hands; low saturation, neutral light-grey shadows only; no blue/cyan/teal/violet/purple or peach/beige/tan/brown colour cast from lighting. The skin remains white regardless of environment lighting. " + skin_override) if skin_override else ""
+                skin_rule = (
+                            " CHANNEL-SPECIFIC ABSOLUTE SKIN COLOUR LOCK: neutral near-white porcelain/ivory base #F7F5F2 on face, ears, neck, arms and hands; low saturation, neutral light-grey shadows only; no blue/cyan/teal/violet/purple or peach/beige/tan/brown colour cast from lighting. The skin remains white regardless of environment lighting. " + skin_override) if skin_override else ""
                 result[name] = (
-                    f"CANONICAL CHARACTER ID {entry.get('id', name)}; narrative role={entry.get('narrative_role', 'protagonist')}; "
-                    f"story age/stage={entry.get('age_or_stage', 'not specified')}. "
-                    "CHANNEL ETALON IDENTITY LOCK: the attached image from the channel's etalon folder is the authoritative source for "
-                    "this protagonist's face/head geometry, skin tone, hair, eyes, apparent age, proportions, and distinguishing features. "
-                    "If inferred written appearance details conflict with the attached image, follow the image. Do not replace this identity with a side character."
-                    + skin_rule + " "
-                    "WARDROBE BASELINE LOCK FOR THIS PROJECT: the clothing and accessories visibly present in the selected channel etalon image define this protagonist's default outfit for this entire project. The attached image, not the story's generic wardrobe prose, is the source of truth. "
-                    "If narration or a generated scene prompt repeats a habitual uniform or equipment description that conflicts with the selected etalon, treat it as background biography and ignore the conflicting outfit detail for this shot. Do not silently revert to previously used clothes. "
-                    "Only change clothes when THIS specific scene explicitly depicts a clothing change, a clearly different outfit, a formal occasion, or a meaningful time/weather/location/activity change; do not treat repeated descriptions of the usual uniform as a change event. "
-                    "Keep the chosen outfit stable across adjacent shots of the same event. Do not add a polo, screwdriver, cap, logo, tool or other accessory unless it appears in the selected etalon or this scene clearly requires it. "
-                    "The face and identity traits remain fixed regardless of wardrobe. The reference is not permission to show the protagonist in every scene; only show the character when the scene cast decision explicitly includes them."
+                        f"CANONICAL CHARACTER ID {entry.get('id', name)}; narrative role={entry.get('narrative_role', 'protagonist')}; "
+                        f"story age/stage={entry.get('age_or_stage', 'not specified')}. "
+                        "CHANNEL ETALON IDENTITY LOCK: the attached image from the channel's etalon folder is the authoritative source for "
+                        "this protagonist's face/head geometry, skin tone, hair, eyes, apparent age, proportions, and distinguishing features. "
+                        "If inferred written appearance details conflict with the attached image, follow the image. Do not replace this identity with a side character."
+                        + skin_rule + " "
+                                      "WARDROBE BASELINE LOCK FOR THIS PROJECT: the clothing and accessories visibly present in the selected channel etalon image define this protagonist's default outfit for this entire project. The attached image, not the story's generic wardrobe prose, is the source of truth. "
+                                      "If narration or a generated scene prompt repeats a habitual uniform or equipment description that conflicts with the selected etalon, treat it as background biography and ignore the conflicting outfit detail for this shot. Do not silently revert to previously used clothes. "
+                                      "Only change clothes when THIS specific scene explicitly depicts a clothing change, a clearly different outfit, a formal occasion, or a meaningful time/weather/location/activity change; do not treat repeated descriptions of the usual uniform as a change event. "
+                                      "Keep the chosen outfit stable across adjacent shots of the same event. Do not add a polo, screwdriver, cap, logo, tool or other accessory unless it appears in the selected etalon or this scene clearly requires it. "
+                                      "The face and identity traits remain fixed regardless of wardrobe. The reference is not permission to show the protagonist in every scene; only show the character when the scene cast decision explicitly includes them."
                 )
             else:
                 result[name] = (
@@ -3814,67 +4440,114 @@ def character_bible_prompt_map(bible: dict[str, Any], fallback: dict[str, Any] |
     return result
 
 
-
-
 def _character_alias_candidates(
-    entry: dict[str, Any], all_entries: list[dict[str, Any]] | None = None
+        entry: dict[str, Any], all_entries: list[dict[str, Any]] | None = None
 ) -> list[str]:
-    """Names and stable IDs used in scene prompts; exclude generic role words."""
+    """Names, aliases and distinctive name parts; exclude generic/shared relationship tokens."""
     raw: list[str] = []
     name = str(entry.get("name", "")).strip()
     stable_id = str(entry.get("id", "")).strip()
     if name:
         raw.append(name)
+        raw.extend(_character_transliteration_aliases(name))
     if stable_id:
         raw.extend([stable_id, stable_id.replace("_", " ")])
+        raw.extend(_character_transliteration_aliases(stable_id.replace("_", " ")))
     aliases = entry.get("aliases", [])
     if isinstance(aliases, str):
         aliases = re.split(r"[;|,]", aliases)
-    if isinstance(aliases, list):
-        raw.extend(str(value or "").strip() for value in aliases)
+    alias_values = [str(value or "").strip() for value in aliases] if isinstance(aliases, list) else []
+    raw.extend(alias_values)
 
     generic = {
         "woman", "man", "girl", "boy", "child", "person", "horse", "animal",
         "seamstress", "miner", "mine owner", "daughter", "mother", "the woman",
         "the man", "the girl", "the child", "конь", "лошадь", "женщина", "мужчина",
         "девочка", "дочь", "ребёнок", "ребенок", "швея", "шахтёр", "шахтер",
+        "father", "son", "brother", "sister", "wife", "husband", "uncle", "aunt",
+        "grandfather", "grandmother", "old man", "old woman", "donkey", "dog",
+        "cat", "wolf", "bear", "мать", "отец", "сын", "брат", "сестра", "жена",
+        "муж", "мальчик", "старик", "старуха", "осёл", "осел", "собака", "кот",
+        "волк", "медведь", "ослик", "лошадка", "собачка", "мальчишка",
+        "девушка", "старушка", "дедушка", "бабушка", "подросток", "юноша",
+        "всадник", "rider", "horseman", "stranger", "villager", "peasant",
+        "kid", "lad", "lass",
     }
-    ambiguous_tokens = _ambiguous_character_name_tokens(all_entries or [entry])
+    generic = {_normalize_character_match_text(value).casefold() for value in generic}
+    entries = all_entries or [entry]
+    ambiguous_tokens = _ambiguous_character_name_tokens(entries)
+    other_single_name_tokens: set[str] = set()
+    for other in entries:
+        if not isinstance(other, dict) or other is entry:
+            continue
+        for value in (str(other.get("name", "")), str(other.get("id", "")).replace("_", " ")):
+            normalized = _normalize_character_match_text(value).casefold()
+            tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized)
+            if len(tokens) == 1 and len(tokens[0]) >= 4:
+                other_single_name_tokens.add(tokens[0])
+
+    def belongs_to_other_name(token: str) -> bool:
+        normalized_token = _normalize_character_match_text(token).casefold()
+        if normalized_token in other_single_name_tokens:
+            return True
+        # Stable IDs and possessive English forms may add a trailing s:
+        # MATEOS_MOTHER / Mateo's Mother must not expose Mateo(s) as an alias.
+        return (normalized_token.endswith("s") and len(normalized_token) > 4
+                and normalized_token[:-1] in other_single_name_tokens)
+
     cleaned: list[str] = []
     seen: set[str] = set()
     for value in raw:
         alias = re.sub(r"\s+", " ", str(value or "").strip()).strip("-• ")
-        if not alias or alias.casefold() in generic or alias.casefold() in seen:
+        normalized_alias = _normalize_character_match_text(alias).casefold()
+        if not alias or normalized_alias in generic or normalized_alias in seen:
             continue
-        # An alias consisting only of a shared name token is ambiguous and unsafe.
-        alias_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", alias)
+        alias_tokens = re.findall(
+            r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(alias)
+        )
+        # A relationship's full phrase remains useful, but a relative's own name
+        # must not make that relationship visible on its own.
+        if (len(alias_tokens) == 1 and belongs_to_other_name(alias_tokens[0])
+                and len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", name)) > 1):
+            continue
         if len(alias_tokens) == 1 and alias_tokens[0].casefold() in ambiguous_tokens:
             continue
-        seen.add(alias.casefold())
+        seen.add(normalized_alias)
         cleaned.append(alias)
-    # Include distinctive name parts to handle prompts that use only a first name
-    # or Russian declensions (e.g. "Клара" in the bible, "Клару" in the script).
-    for base in (name, stable_id.replace("_", " ")):
-        for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", base):
-            if (len(token) >= 4 and token.casefold() not in generic
-                    and token.casefold() not in ambiguous_tokens and token.casefold() not in seen):
-                seen.add(token.casefold())
+
+    # Extract distinctive components from every multiword canonical name, ID and
+    # supplied alias. Shared surnames are filtered by ambiguous_tokens; role words
+    # and a relative's embedded subject name are filtered independently.
+    bases = [name, stable_id.replace("_", " "), *alias_values]
+    bases.extend(_character_transliteration_aliases(name))
+    bases.extend(_character_transliteration_aliases(stable_id.replace("_", " ")))
+    for base in bases:
+        base_tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", base)
+        for token in base_tokens:
+            normalized_token = _normalize_character_match_text(token).casefold()
+            if (len(normalized_token) >= 4 and normalized_token not in generic
+                    and normalized_token not in ambiguous_tokens
+                    and not belongs_to_other_name(normalized_token)
+                    and normalized_token not in seen):
+                seen.add(normalized_token)
                 cleaned.append(token)
     return cleaned
-
 
 def _alias_pattern(alias: str) -> str:
     """Build a bounded alias regex without losing underscores in stable IDs."""
     normalized = re.sub(r"\s+", " ", str(alias or "").strip())
     escaped = re.escape(normalized).replace(r"\ ", r"\s+")
-    return r"(?<![\w])" + escaped + r"(?:['’]s)?(?![\w])"
+    return r"(?<![\w])" + escaped + r"(?!['’]s\b)(?![\w])"
 
 
 def _alias_count(text: str, alias: str) -> int:
     normalized = re.sub(r"\s+", " ", str(alias or "").strip())
     if len(normalized) < 3:
         return 0
-    haystack = re.sub(r"\s+", " ", str(text or "")).casefold()
+    haystack = re.sub(
+        r"\s+", " ", _normalize_character_match_text(str(text or ""))
+    ).casefold()
+    normalized = _normalize_character_match_text(normalized)
     variants = [normalized]
     if "_" in normalized:
         variants.append(normalized.replace("_", " "))
@@ -3899,14 +4572,14 @@ def _alias_count(text: str, alias: str) -> int:
 
 
 def _character_mention_count(
-    text: str, entry: dict[str, Any], all_entries: list[dict[str, Any]] | None = None
+        text: str, entry: dict[str, Any], all_entries: list[dict[str, Any]] | None = None
 ) -> int:
     """Count mentions using names, stable IDs, aliases, and Russian name inflections."""
     return max((_alias_count(text, alias) for alias in _character_alias_candidates(entry, all_entries)), default=0)
 
 
 def select_primary_reference_characters(
-    bible: dict[str, Any], story_text: str = "", limit: int = MAX_PRIMARY_CHARACTER_REFERENCES
+        bible: dict[str, Any], story_text: str = "", limit: int = MAX_PRIMARY_CHARACTER_REFERENCES
 ) -> list[dict[str, Any]]:
     """Choose the most important recurring cast, balancing explicit priority and actual recurrence."""
     entries = bible.get("characters", []) if isinstance(bible, dict) else []
@@ -3923,9 +4596,9 @@ def select_primary_reference_characters(
         # Explicit primary status helps, but cannot automatically push a frequently
         # recurring child/companion below a lightly mentioned side character.
         if not is_primary and count < (1 if not any(
-            str(c.get("visual_reference_priority", "")).strip().casefold()
-            in {"primary", "main", "protagonist", "главный", "главная", "главные"}
-            for c in characters
+                str(c.get("visual_reference_priority", "")).strip().casefold()
+                in {"primary", "main", "protagonist", "главный", "главная", "главные"}
+                for c in characters
         ) else 2):
             continue
         score = float(count) + (1.0 if is_primary else 0.0)
@@ -3934,6 +4607,7 @@ def select_primary_reference_characters(
     ranked.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
     selected = [row[3] for row in ranked[:cap]]
     return selected
+
 
 def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str, Any] | None = None) -> str:
     """Create a single-subject, neutral reference portrait prompt from the locked bible."""
@@ -3947,7 +4621,8 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
             ("eyes", "eyes"), ("build_or_body", "build/body"),
             ("distinctive_features", "permanent distinctive features"),
         )
-        if str(entry.get(key, "")).strip() and str(entry.get(key, "")).strip().casefold() not in {"not specified", "not applicable"}
+        if str(entry.get(key, "")).strip() and str(entry.get(key, "")).strip().casefold() not in {"not specified",
+                                                                                                  "not applicable"}
     )
     era = str((setting_context or {}).get("time_period", "the story's authentic time period"))
     setting = str((setting_context or {}).get("setting", "a simple neutral studio background"))
@@ -3988,7 +4663,8 @@ def strip_character_identity_lock_sections(prompt: str) -> str:
         if start < 0:
             break
         lowered = text.casefold()
-        ends = [lowered.find(label.casefold(), start + len("canonical character identity lock")) for label in terminators]
+        ends = [lowered.find(label.casefold(), start + len("canonical character identity lock")) for label in
+                terminators]
         ends = [position for position in ends if position >= 0]
         if ends:
             end = min(ends)
@@ -4033,7 +4709,8 @@ def _is_detail_only_scene(text: str) -> bool:
     or head is visible. Full person shots and face portraits remain eligible.
     """
     value = _scene_subject_text(text).casefold()
-    tight = re.search(r"\b(macro|close[- ]?up|extreme close|tight close|detail shot|крупн(?:ый|ого|ом) план|макросъ[её]мк)\b", value)
+    tight = re.search(
+        r"\b(macro|close[- ]?up|extreme close|tight close|detail shot|крупн(?:ый|ого|ом) план|макросъ[её]мк)\b", value)
     detail_subject = re.search(
         r"\b(hands?|fingers?|palms?|wrists?|fabric|cloth|weave|fibers?|stitches?|needle|coins?|sewing machine|gears?|treadle|wooden wall|planks?|sign|hands? holding|рук(?:а|и|у|ой|ами)|пальц(?:ы|ев|ами)|ткань|шов|игл(?:а|ы|у|ой)|монет(?:а|ы|у|ами)|шестерн(?:я|и|ей)|педаль|дос(?:ка|ки|ок)|вывеск(?:а|и|у))\b",
         value,
@@ -4042,7 +4719,9 @@ def _is_detail_only_scene(text: str) -> bool:
         r"\b(face|faces|portrait|head and shoulders|visible face|eyes visible|full face|facial features|лицо|лица|портрет|голова и плечи|видны глаза)\b",
         value,
     )
-    full_subject = re.search(r"\b(standing|stands|sitting|sits|walking|walks|full[- ]body|medium shot|wide shot|whole person|в полный рост|стоит|сидит|ид[её]т)\b", value)
+    full_subject = re.search(
+        r"\b(standing|stands|sitting|sits|walking|walks|full[- ]body|medium shot|wide shot|whole person|в полный рост|стоит|сидит|ид[её]т)\b",
+        value)
     return bool(tight and detail_subject and not face_visible and not full_subject)
 
 
@@ -4051,7 +4730,7 @@ def _text_mentions_character(text: str, entry: dict[str, Any]) -> bool:
 
 
 def find_channel_hero_reference(
-    project_folder: Path, preferred_path: str | Path | None = None
+        project_folder: Path, preferred_path: str | Path | None = None
 ) -> Path | None:
     """Choose one etalon image for this project; reuse the saved pick on resumes.
 
@@ -4066,7 +4745,8 @@ def find_channel_hero_reference(
     candidates: list[Path] = []
     try:
         for candidate in etalon_dir.iterdir():
-            if candidate.is_file() and candidate.suffix.casefold() in SUPPORTED_REFERENCE_IMAGE_SUFFIXES and is_valid_image(candidate):
+            if candidate.is_file() and candidate.suffix.casefold() in SUPPORTED_REFERENCE_IMAGE_SUFFIXES and is_valid_image(
+                    candidate):
                 candidates.append(candidate.resolve())
     except OSError as exc:
         log.warning("[Hero Etalon] Не удалось прочитать %s: %s", etalon_dir, exc)
@@ -4100,10 +4780,10 @@ def find_channel_hero_reference(
 
 
 def apply_channel_hero_reference_to_bible(
-    bible: dict[str, Any],
-    story_text: str,
-    project_folder: Path,
-    fallback_characters: dict[str, Any] | None = None,
+        bible: dict[str, Any],
+        story_text: str,
+        project_folder: Path,
+        fallback_characters: dict[str, Any] | None = None,
 ) -> Path | None:
     """Bind one channel-level image to the story's single central protagonist.
 
@@ -4144,7 +4824,8 @@ def apply_channel_hero_reference_to_bible(
             if not isinstance(entry, dict) or not entry.get("channel_reference_locked"):
                 continue
             old_path = str(entry.get("reference_image_path", ""))
-            if old_path and Path(old_path).name.casefold() == (Path(old_path).parent / Path(old_path).name).name.casefold():
+            if old_path and Path(old_path).name.casefold() == (
+                    Path(old_path).parent / Path(old_path).name).name.casefold():
                 # Only remove the channel lock/path when it points into a channel etalon directory.
                 try:
                     old_resolved = Path(old_path).resolve()
@@ -4160,7 +4841,7 @@ def apply_channel_hero_reference_to_bible(
     if not entries and isinstance(fallback_characters, dict):
         for index, (name, description) in enumerate(list(fallback_characters.items())[:8]):
             entries.append({
-                "id": re.sub(r"[^A-Z0-9]+", "_", str(name).upper()).strip("_") or f"CHARACTER_{index+1}",
+                "id": re.sub(r"[^A-Z0-9]+", "_", str(name).upper()).strip("_") or f"CHARACTER_{index + 1}",
                 "name": str(name).strip(),
                 "aliases": [str(name).strip()],
                 "kind": "human",
@@ -4198,7 +4879,8 @@ def apply_channel_hero_reference_to_bible(
             "continuity_lock": "The story's central narrator/protagonist, with appearance anchored to the channel etalon.",
         })
 
-    role_keys = {"protagonist", "narrator", "main character", "central character", "lead", "главный герой", "главная героиня", "рассказчик"}
+    role_keys = {"protagonist", "narrator", "main character", "central character", "lead", "главный герой",
+                 "главная героиня", "рассказчик"}
     protagonist_candidates = []
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -4248,7 +4930,8 @@ def apply_channel_hero_reference_to_bible(
     if skin_override:
         chosen["channel_skin_tone_override"] = skin_override
         chosen["skin_tone_or_coat"] = skin_override
-        log.info("[Hero Etalon] Применён локальный skin override для канала %s; на другие каналы он не влияет.", channel_name)
+        log.info("[Hero Etalon] Применён локальный skin override для канала %s; на другие каналы он не влияет.",
+                 channel_name)
     else:
         chosen.pop("channel_skin_tone_override", None)
     try:
@@ -4281,67 +4964,218 @@ def _scene_cast_mode(*texts: str) -> str | None:
 
 
 def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Path]:
-    """Attach character references only when the explicit storyboard cast requires them."""
+    """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
     entries = bible.get("characters", []) if isinstance(bible, dict) else []
     if not isinstance(entries, list):
         return []
     if cast_mode == "NONE":
+        log.info("[Flow Reference] CAST=NONE; все character refs пропущены.")
         return []
 
-    # CAST=PROTAGONIST means attach the channel etalon even if the generated prose
-    # happened to call the narrator "the mechanic" rather than by the bible's alias.
-    forced_hero_paths: list[Path] = []
-    if cast_mode in {"PROTAGONIST", "BOTH"}:
-        for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("channel_reference_locked"):
+    combined = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
+    detail_only = _is_detail_only_scene(combined)
+    primary_priorities = {"primary", "main", "protagonist", "главный", "главная", "главные"}
+    supporting_priorities = {
+        "supporting", "secondary", "minor", "background", "support", "второстепенный",
+        "второстепенная", "второстепенные", "поддерживающий", "поддерживающая",
+    }
+    pool = [entry for entry in entries if isinstance(entry, dict)]
+
+    def visible(entry: dict[str, Any]) -> bool:
+        return any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, pool))
+
+    # Protagonist identity is story-level state: never rank it by mentions in the
+    # current scene, otherwise a visible supporting primary can replace the hero.
+    def has_explicit_protagonist_role(entry: dict[str, Any]) -> bool:
+        role_text = " ".join(
+            str(entry.get(key, "") or "") for key in ("narrative_role", "role")
+        )
+        role_text = _normalize_character_match_text(
+            re.sub(r"[_-]+", " ", role_text)
+        ).casefold()
+        role_pattern = (
+            r"(?<![\w])(?:protagonist|hero|main\s+character|"
+            r"главн\w*\s+геро\w*)(?![\w])"
+        )
+        return re.search(role_pattern, role_text, flags=re.I) is not None
+
+    def protagonist_rank(entry: dict[str, Any], index: int) -> tuple[int, int, int, int, int]:
+        locked = 1 if entry.get("channel_reference_locked") else 0
+        explicit_role = 1 if has_explicit_protagonist_role(entry) else 0
+        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+        primary = 1 if priority in primary_priorities else 0
+        human = 0 if str(entry.get("kind", "human")).casefold() == "animal" else 1
+
+        # A character whose canonical name embeds another character's name is
+        # derived (e.g. "Mateo's Mother"), not the independent protagonist.
+        own_values = [str(entry.get("name", "")),
+                      str(entry.get("id", "")).replace("_", " ")]
+        own_tokens = [
+            token.casefold() for value in own_values
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+",
+                                    _normalize_character_match_text(value))
+        ]
+        derived = 0
+        for other in pool:
+            if other is entry:
+                continue
+            other_values = [str(other.get("name", "")),
+                            str(other.get("id", "")).replace("_", " ")]
+            for value in other_values:
+                other_tokens = [
+                    token.casefold() for token in re.findall(
+                        r"[A-Za-zА-Яа-яЁё0-9]+",
+                        _normalize_character_match_text(value)
+                    )
+                ]
+                if not other_tokens:
+                    continue
+                if len(other_tokens) == 1:
+                    candidate = other_tokens[0]
+                    if any(token == candidate or
+                           (token.endswith("s") and token[:-1] == candidate)
+                           for token in own_tokens):
+                        derived = 1
+                        break
+                elif any(
+                    own_tokens[pos:pos + len(other_tokens)] == other_tokens
+                    for pos in range(max(0, len(own_tokens) - len(other_tokens) + 1))
+                ):
+                    derived = 1
+                    break
+            if derived:
+                break
+        return (locked, explicit_role, primary, human, -derived)
+
+    protagonist_candidates = [
+        (protagonist_rank(entry, index), -index, entry)
+        for index, entry in enumerate(pool)
+    ]
+    protagonist_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    protagonist_entry = protagonist_candidates[0][2] if protagonist_candidates else None
+
+    # PROTAGONIST scenes sometimes explicitly name a different primary character
+    # while the story's protagonist is not named. Prefer that visible, referenced
+    # primary character over an unsafe unnamed-hero fallback, unless a channel hero
+    # is locked for this account.
+    protagonist_for_scene = protagonist_entry
+    if (cast_mode == "PROTAGONIST" and protagonist_entry is not None
+            and not visible(protagonist_entry)
+            and not any(entry.get("channel_reference_locked") for entry in pool)):
+        visible_primary = [
+            (protagonist_rank(entry, index), -index, entry)
+            for index, entry in enumerate(pool)
+            if entry is not protagonist_entry
+            and str(entry.get("visual_reference_priority", "")).strip().casefold()
+                in primary_priorities
+            and visible(entry)
+            and str(entry.get("reference_image_path", "")).strip()
+            and is_valid_image(Path(str(entry.get("reference_image_path", "")).strip()))
+        ]
+        if visible_primary:
+            visible_primary.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            protagonist_for_scene = visible_primary[0][2]
+
+    selected: list[Path] = []
+    selected_ids: set[str] = set()
+    omitted: list[str] = []
+
+    if cast_mode in {"PROTAGONIST", "BOTH"} and protagonist_for_scene is not None:
+        # Keep the channel etalon authoritative; otherwise the selected story-level
+        # or explicitly visible primary character must be visible in this scene.
+        hero_is_visible = visible(protagonist_for_scene)
+        raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
+        path = Path(raw_path) if raw_path else None
+        if path and is_valid_image(path) and (
+                protagonist_for_scene.get("channel_reference_locked") or hero_is_visible
+        ):
+            selected.append(path)
+            selected_ids.add(str(path.resolve()).casefold())
+
+    if cast_mode == "PROTAGONIST" and not selected and not detail_only and protagonist_for_scene is not None:
+        # Planner intent is explicit. If the scene uses a generic visual subject
+        # ("young boy"/"the boy") instead of the canonical name, use the protagonist
+        # etalon unless another named character is the sole visible subject.
+        other_named_visible = any(
+            entry is not protagonist_for_scene and visible(entry)
+            for entry in pool
+        )
+        raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
+        path = Path(raw_path) if raw_path else None
+        if not other_named_visible and path and is_valid_image(path):
+            selected.append(path)
+            selected_ids.add(str(path.resolve()).casefold())
+            log.info("[Flow Reference] CAST=PROTAGONIST: применён безопасный fallback эталона главного героя.")
+
+    if cast_mode in {"PROTAGONIST", "BOTH"} and not selected:
+        omitted.append("no visible protagonist reference found")
+
+    if cast_mode in {"SUPPORTING", "BOTH"}:
+        for entry in pool:
+            name = str(entry.get("name", "unnamed"))
+            if entry is protagonist_entry or entry.get("channel_reference_locked"):
+                omitted.append(name + (" (hero selected separately)" if cast_mode == "BOTH" else " (protagonist excluded)"))
+                continue
+            if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
+                omitted.append(name + " (detail-only shot)")
+                continue
+            if not visible(entry):
+                omitted.append(name + " (not visible in prompt)")
+                continue
+            raw_path = str(entry.get("reference_image_path", "")).strip()
+            path = Path(raw_path) if raw_path else None
+            if not path or not is_valid_image(path):
+                omitted.append(name + " (missing/invalid image)")
+                continue
+            key = str(path.resolve()).casefold()
+            if key not in selected_ids:
+                selected.append(path)
+                selected_ids.add(key)
+            if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
+                break
+
+    if cast_mode is None:
+        # Legacy storyboards without CAST retain their original primary-alias matching.
+        for entry in pool:
+            priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
+            if priority not in primary_priorities:
+                continue
+            if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
+                continue
+            if not visible(entry):
                 continue
             raw_path = str(entry.get("reference_image_path", "")).strip()
             path = Path(raw_path) if raw_path else None
             if path and is_valid_image(path):
-                forced_hero_paths.append(path)
+                key = str(path.resolve()).casefold()
+                if key not in selected_ids:
+                    selected.append(path)
+                    selected_ids.add(key)
+            if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
                 break
-        if cast_mode == "PROTAGONIST" and forced_hero_paths:
-            return forced_hero_paths
-        # If no channel etalon exists, fall through to legacy matching.
 
-    combined = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
-    selected: list[Path] = list(forced_hero_paths)
-    seen_paths: set[str] = {str(path.resolve()).casefold() for path in forced_hero_paths}
-    detail_only = _is_detail_only_scene(combined)
-    if cast_mode == "SUPPORTING":
-        # Supporting-only shot is never allowed to inherit the channel hero reference.
-        entries = [entry for entry in entries if not (isinstance(entry, dict) and entry.get("channel_reference_locked"))]
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        if cast_mode in {"SUPPORTING", "BOTH"} and entry.get("channel_reference_locked"):
-            # BOTH can add the protagonist back only if its alias is visible in the scene prompt.
-            if cast_mode != "BOTH":
-                continue
-        priority = str(entry.get("visual_reference_priority", "")).strip().casefold()
-        if priority not in {"primary", "main", "protagonist", "главный", "главная", "главные"}:
-            continue
-        if detail_only and str(entry.get("kind", "human")).casefold() != "animal":
-            continue
-        if not any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, entries)):
-            continue
+    selected_ids = {str(path.resolve()).casefold() for path in selected}
+    for entry in pool:
+        name = str(entry.get("name", "unnamed"))
         raw_path = str(entry.get("reference_image_path", "")).strip()
         if not raw_path:
             continue
-        path = Path(raw_path)
-        key = str(path.resolve()).casefold()
-        if key in seen_paths or not is_valid_image(path):
-            continue
-        selected.append(path)
-        seen_paths.add(key)
-        if len(selected) >= min(MAX_PRIMARY_CHARACTER_REFERENCES, 4):
-            break
+        try:
+            identity = str(Path(raw_path).resolve()).casefold()
+        except Exception:
+            identity = str(Path(raw_path)).casefold()
+        if identity not in selected_ids and not any(item.startswith(name + " (") for item in omitted):
+            omitted.append(name + " (not selected for CAST mode / not visible)")
+    log.info("[Flow Reference] CAST=%s | selected=%s | omitted=%s",
+             cast_mode or "LEGACY",
+             ", ".join(path.name for path in selected) if selected else "none",
+             ", ".join(omitted[:12]) if omitted else "none")
     return selected
 
 
 def add_reference_usage_instruction(
-    prompt: str, bible: dict[str, Any], image_paths: list[Path] | None
+        prompt: str, bible: dict[str, Any], image_paths: list[Path] | None
 ) -> str:
     """Rebuild only visible characters' text locks and map ordered attachments to distinct identities."""
     base = strip_character_identity_lock_sections(prompt or "")
@@ -4374,13 +5208,13 @@ def add_reference_usage_instruction(
             names.append(name)
         traits = []
         for key, label in (
-            ("age_or_stage", "age"),
-            ("face_or_head", "face"),
-            ("skin_tone_or_coat", "skin/coat"),
-            ("hair_or_mane", "hair/mane"),
-            ("eyes", "eyes"),
-            ("build_or_body", "build"),
-            ("distinctive_features", "distinctive features"),
+                ("age_or_stage", "age"),
+                ("face_or_head", "face"),
+                ("skin_tone_or_coat", "skin/coat"),
+                ("hair_or_mane", "hair/mane"),
+                ("eyes", "eyes"),
+                ("build_or_body", "build"),
+                ("distinctive_features", "distinctive features"),
         ):
             value = str(entry.get(key, "")).strip()
             if value and value.casefold() not in {"not specified", "not applicable", "unknown"}:
@@ -4391,15 +5225,17 @@ def add_reference_usage_instruction(
             legacy_wardrobe = str(entry.get("wardrobe_or_equipment", "") or "").strip()
             legacy_wardrobe_rule = (
                 f" The story bible's usual outfit/equipment text is only narrative background and must be ignored wherever it conflicts with the selected image: {legacy_wardrobe}."
-                if legacy_wardrobe and legacy_wardrobe.casefold() not in {"not specified", "not applicable", "unknown"} else ""
+                if legacy_wardrobe and legacy_wardrobe.casefold() not in {"not specified", "not applicable",
+                                                                          "unknown"} else ""
             )
-            detail = ("the channel etalon image is the authoritative source for this protagonist's face, head shape, skin tone, hair, eyes, "
-                      "apparent age, proportions, and defining features. The visible clothing and accessories in the selected etalon are the DEFAULT WARDROBE for this entire project. "
-                      "The attached image overrides repeated/generic clothing prose in the story bible, narration and generated scene prompt; do not revert to a usual uniform when it conflicts with this image. "
-                      "Only the current scene's explicit outfit-change event or a clearly different story context can override the default. Keep clothes stable in adjacent shots of the same event."
-                      + legacy_wardrobe_rule
-                      + " Use this protagonist only because the current storyboard CAST marker explicitly includes them; do not add them to object or environment shots."
-                      + skin_rule)
+            detail = (
+                        "the channel etalon image is the authoritative source for this protagonist's face, head shape, skin tone, hair, eyes, "
+                        "apparent age, proportions, and defining features. The visible clothing and accessories in the selected etalon are the DEFAULT WARDROBE for this entire project. "
+                        "The attached image overrides repeated/generic clothing prose in the story bible, narration and generated scene prompt; do not revert to a usual uniform when it conflicts with this image. "
+                        "Only the current scene's explicit outfit-change event or a clearly different story context can override the default. Keep clothes stable in adjacent shots of the same event."
+                        + legacy_wardrobe_rule
+                        + " Use this protagonist only because the current storyboard CAST marker explicitly includes them; do not add them to object or environment shots."
+                        + skin_rule)
         else:
             detail = "; ".join(traits) if traits else str(entry.get("continuity_lock", "stable canonical appearance"))
         kind = "animal" if str(entry.get("kind", "human")).casefold() == "animal" else "person"
@@ -4409,30 +5245,31 @@ def add_reference_usage_instruction(
         )
 
     instruction = (
-        "CANONICAL VISUAL REFERENCE MAP — attachment order is the order listed below.\n"
-        + "\n".join(mappings)
-        + "\n\nEach attached image is a different, exclusive character identity. If two or more mapped characters appear in the same shot, "
-          "show them as separate individuals and match each identity only to its own reference; never swap, merge, average, or duplicate their faces. "
-          "Use these references only for characters who are explicitly visible in the current scene description. An object-only or environment-only "
-          "shot must remain object-only/environment-only even when character references are available. The scene prompt controls action, composition, and setting. "
-          "For the channel-locked protagonist, the selected etalon outfit is the project's default. The image wins over conflicting wardrobe descriptions generated from the story; do not redraw a repeatedly mentioned uniform or accessory when the selected etalon shows different clothing. Only a clear outfit change depicted in this exact scene may override it. "
-          "The image controls stable identity and default wardrobe; do not force clothing/accessories from unrelated earlier descriptions. Do not substitute newly designed faces for the mapped characters."
+            "CANONICAL VISUAL REFERENCE MAP — attachment order is the order listed below.\n"
+            + "\n".join(mappings)
+            + "\n\nEach attached image is a different, exclusive character identity. If two or more mapped characters appear in the same shot, "
+              "show them as separate individuals and match each identity only to its own reference; never swap, merge, average, or duplicate their faces. "
+              "Use these references only for characters who are explicitly visible in the current scene description. An object-only or environment-only "
+              "shot must remain object-only/environment-only even when character references are available. The scene prompt controls action, composition, and setting. "
+              "For the channel-locked protagonist, the selected etalon outfit is the project's default. The image wins over conflicting wardrobe descriptions generated from the story; do not redraw a repeatedly mentioned uniform or accessory when the selected etalon shows different clothing. Only a clear outfit change depicted in this exact scene may override it. "
+              "The image controls stable identity and default wardrobe; do not force clothing/accessories from unrelated earlier descriptions. Do not substitute newly designed faces for the mapped characters."
     )
     result = base + "\n\n" + instruction
     # Apply the channel-only skin colour lock at the final prompt boundary, after style/identity text.
     for path_key in wanted_paths:
         entry = entry_by_path.get(path_key, {})
-        if isinstance(entry, dict) and entry.get("channel_reference_locked") and entry.get("channel_skin_tone_override"):
+        if isinstance(entry, dict) and entry.get("channel_reference_locked") and entry.get(
+                "channel_skin_tone_override"):
             result = append_channel_hero_skin_lock(result, entry, "image")
             break
     return result
 
 
 def append_relevant_character_locks(
-    prompt: str,
-    character_map: dict[str, Any] | None,
-    *context_texts: str,
-    max_characters: int = MAX_PRIMARY_CHARACTER_REFERENCES,
+        prompt: str,
+        character_map: dict[str, Any] | None,
+        *context_texts: str,
+        max_characters: int = MAX_PRIMARY_CHARACTER_REFERENCES,
 ) -> str:
     """Append canonical continuity constraints for only the characters relevant to this shot.
 
@@ -4496,11 +5333,475 @@ def append_relevant_character_locks(
     return (prompt or "").strip() + "\n\n" + "\n".join(lines)
 
 
+# Stage 3 planning constants
+INTRO_MIN_CLIPS = 8
+INTRO_MAX_CLIPS = 11
+INTRO_SHORT_VIDEO_THRESHOLD_SEC = 420.0
+INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
+INTRO_SHORT_MIN_CLIPS = 5
+ENABLE_MAIN_VIDEO_INSERTS = True
+MAIN_VIDEO_INSERT_SHARE = 0.35
+MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-rhythm-safe"
+MAIN_VIDEO_INSERT_MIN_CLIPS = 3
+MAIN_VIDEO_INSERT_MAX_CLIPS = 45
+MAIN_VIDEO_INSERT_MIN_DUR = 6.8
+MAIN_VIDEO_INSERT_MAX_DUR = SLIDE_MAX_DUR
+MAIN_VIDEO_INSERT_TARGET_DUR = 8.0
+MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
+
+
+def plan_floating_intro(segments, audio_duration):
+    """Choose N and the exact opening endpoint from Whisper sentence/pause boundaries."""
+    duration = max(0.0, float(audio_duration or 0.0))
+    if duration < INTRO_SHORT_VIDEO_THRESHOLD_SEC:
+        upper = max(INTRO_SHORT_MIN_CLIPS, min(INTRO_MIN_CLIPS, int((duration * INTRO_SHORT_VIDEO_MAX_SHARE) // 8.0)))
+        lower = INTRO_SHORT_MIN_CLIPS
+    else:
+        lower, upper = INTRO_MIN_CLIPS, INTRO_MAX_CLIPS
+    # Five clips need at least four 8s windows plus a 6.8s final window.
+    physically_possible = max(1, int(max(0.0, duration - 6.8) // 8.0) + 1)
+    upper = min(upper, physically_possible)
+    lower = min(lower, upper)
+    words = []
+    for segment in segments or []:
+        if not isinstance(segment, dict): continue
+        for word in (segment.get("words") or [segment]):
+            try:
+                start = float(word.get("start", segment.get("start", 0.0)))
+                end = float(word.get("end", segment.get("end", 0.0)))
+                token = str(word.get("word", word.get("text", "")))
+                if end > start: words.append((start, end, token))
+            except Exception:
+                pass
+    words.sort()
+    boundaries = []
+    for index, (_, end, token) in enumerate(words):
+        next_start = words[index + 1][0] if index + 1 < len(words) else duration
+        pause = max(0.0, next_start - end)
+        if re.search(r"[.!?…][\"'”’»)]*$", token) or pause >= 0.35:
+            boundaries.append(min(duration, end + pause * 0.5))
+    options = []
+    for count in range(lower, upper + 1):
+        low = 8.0 * (count - 1) + 6.8
+        high = min(duration, 8.0 * (count - 1) + 9.0)
+        valid = [x for x in boundaries if low <= x <= high]
+        if valid:
+            best = min(valid, key=lambda x: abs(x - count * 8.0))
+            options.append((abs(best - count * 8.0), count, best))
+    if options:
+        _, count, intro_end = min(options, key=lambda x: (x[0], x[1]))
+    else:
+        count = max(1, min(upper, round(duration / 64.0 * 8.0)))
+        intro_end = min(duration, 8.0 * count)
+        if intro_end < 8.0 * (count - 1) + 6.8 and count > 1:
+            count = max(1, min(count, int((duration - 6.8) // 8.0) + 1))
+            intro_end = min(duration, 8.0 * count)
+    intro_end = round(max(0.0, intro_end), 3)
+    durations = [8.0] * max(0, count - 1)
+    durations.append(round(intro_end - sum(durations), 3))
+    if durations[-1] < 6.8 and count > 1:
+        shift = round(6.8 - durations[-1], 3)
+        durations[-2] = round(durations[-2] - shift, 3)
+        durations[-1] = 6.8
+    durations[-1] = round(intro_end - sum(durations[:-1]), 3)
+    return {"clip_count": len(durations), "clip_durations": durations, "intro_end_time": round(sum(durations), 3)}
+
+
+def _nearest_whisper_cut(segments, target, lo, hi):
+    words = []
+    for segment in segments or []:
+        if not isinstance(segment, dict): continue
+        for word in (segment.get("words") or [segment]):
+            try:
+                words.append((float(word.get("start", segment.get("start", 0.0))),
+                              float(word.get("end", segment.get("end", 0.0)))))
+            except Exception:
+                pass
+    words.sort()
+    candidates = []
+    for index, (_, end) in enumerate(words):
+        next_start = words[index + 1][0] if index + 1 < len(words) else end
+        gap = max(0.0, next_start - end)
+        point = end + gap * 0.5 if gap > 0.0 else end
+        if lo <= point <= hi: candidates.append(point)
+    return min(candidates, key=lambda x: abs(x - target)) if candidates else min(hi, max(lo, target))
+
+
+def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_duration, force_replan: bool = False):
+    if not ENABLE_MAIN_VIDEO_INSERTS or float(MAIN_VIDEO_INSERT_SHARE) <= 0.0 or not main_clips:
+        return main_clips
+    if not force_replan and any(x.get("video_insert_assigned") for x in main_clips):
+        return main_clips
+    for existing_clip in main_clips:
+        existing_clip["media_type"] = "image"
+
+    clip_count = len(main_clips)
+    candidates = [
+        (i, clip) for i, clip in enumerate(main_clips)
+        if float(clip.get("end", 0.0)) - float(clip.get("start", 0.0)) >= MAIN_VIDEO_INSERT_MIN_DUR
+    ]
+    if not candidates:
+        log.info("[Veo Inserts] Planned 0/%s video scenes (share=%.0f%%, climax_pair=False) | indices=[] | gaps=[]",
+                 clip_count, float(MAIN_VIDEO_INSERT_SHARE) * 100.0)
+        return main_clips
+
+    target_count = min(
+        len(candidates),
+        max(
+            min(MAIN_VIDEO_INSERT_MIN_CLIPS, len(candidates)),
+            min(MAIN_VIDEO_INSERT_MAX_CLIPS,
+                int(round(clip_count * float(MAIN_VIDEO_INSERT_SHARE)))),
+        ),
+    )
+    if target_count <= 0:
+        return main_clips
+
+    # Deterministic narrative ranking: prioritize visible action and changing atmosphere,
+    # while gently penalizing static exposition. Hash jitter breaks regular index rhythms.
+    action_re = re.compile(
+        r"\b(?:run|runs|running|ran|ride|rides|riding|rode|walk|walks|walking|"
+        r"climb|climbs|climbing|jump|jumps|jumping|fight|fights|fighting|strike|"
+        r"strikes|attack|attacks|escape|escapes|chase|chases|rush|rushing|"
+        r"turns|turning|opens|opening|falls|falling|throws|throwing|pulls|pushing|"
+        r"работает|бежит|бегут|скачет|едет|мчится|прыгает|взбирается|падает|"
+        r"бросает|толкает|удар|сраж|убегает|преслед|открывает|нес[её]т)\b", re.I)
+    motion_re = re.compile(
+        r"\b(?:move|moving|movement|wind|flow|waves|water|river|smoke|drift|"
+        r"cross|crossing|approach|approaches|depart|departure|travels|journey|"
+        r"движ|ветер|волна|теч[её]т|плыв|летит|путешеств|дорог|переход)\w*", re.I)
+    transport_re = re.compile(
+        r"\b(?:horse|horses|donkey|camel|elephant|wolf|dog|cat|bird|deer|"
+        r"animal|animals|wagon|cart|carriage|ship|boat|train|car|vehicle|"
+        r"лошад|ос[её]л|верблюд|слон|волк|собак|кошка|птиц|олень|животн|"
+        r"повоз|телег|карет|кораб|лодк|поезд|машин|транспорт)\w*", re.I)
+    weather_re = re.compile(
+        r"\b(?:fire|flame|burn|burning|rain|storm|thunder|lightning|snow|"
+        r"flood|wave|wind|dust|sandstorm|ash|огонь|пламя|горит|дожд|буря|"
+        r"гроза|молни|снег|наводнен|волна|ветер|пыль|пепел)\w*", re.I)
+    conflict_re = re.compile(
+        r"\b(?:suddenly|reveals|discovers|betrays|confronts|conflict|crisis|"
+        r"escape|rescue|danger|threat|turning point|surprise|shocks|"
+        r"вдруг|обнаруж|выясня|преда|сталкива|конфликт|кризис|спас|опасност|"
+        r"угроз|поворот|неожидан|шок)\w*", re.I)
+    emotion_re = re.compile(
+        r"\b(?:cries|weeps|smiles|laughs|trembles|gasps|screams|embraces|"
+        r"stares|reacts|fear|grief|joy|anger|tears|плачет|улыба|сме[её]тся|"
+        r"дрожит|вскрикива|обнима|смотрит|реагир|страх|горе|радост|гнев|сл[её]зы)\w*", re.I)
+    static_re = re.compile(
+        r"\b(?:explains|explaining|describes|description|discusses|discussion|"
+        r"conversation|dialogue|sits|sitting|stands|standing|remains still|"
+        r"объясня|рассказыва|описыва|обсужда|разговор|диалог|сидит|стоит|"
+        r"неподвиж|статич)\w*", re.I)
+
+    scored = []
+    for i, clip in candidates:
+        narrative = " ".join((str(clip.get("text", "")), str(clip.get("plan", ""))))
+        score = 0.0
+        score += 3.0 * len(action_re.findall(narrative))
+        score += 1.8 * len(motion_re.findall(narrative))
+        score += 2.4 * len(transport_re.findall(narrative))
+        score += 2.0 * len(weather_re.findall(narrative))
+        score += 2.2 * len(conflict_re.findall(narrative))
+        score += 1.5 * len(emotion_re.findall(narrative))
+        score -= 1.7 * len(static_re.findall(narrative))
+        position = i / max(1, clip_count - 1)
+        if 0.68 <= position <= 0.90:
+            score += 2.4
+        elif 0.65 <= position <= 0.92:
+            score += 1.0
+        digest = hashlib.sha256(f"{i}|{narrative}".encode("utf-8", errors="ignore")).hexdigest()
+        score += (int(digest[:4], 16) / 65535.0 - 0.5) * 0.65
+        scored.append((i, clip, score, position))
+    scored.sort(key=lambda item: (-item[2], item[0]))
+
+    def can_add(index, selected_indices, pair_count):
+        selected_set = set(selected_indices)
+        proposed_set = selected_set | {index}
+        # Never allow a run of three consecutive video inserts.
+        if any(all(position in proposed_set for position in (start, start + 1, start + 2))
+               for start in (index - 2, index - 1, index)):
+            return False
+        adjacent = [j for j in selected_set if abs(j - index) == 1]
+        if not adjacent:
+            return (True, pair_count)
+        # A single adjacent pair is permitted only wholly inside the climax zone.
+        # All other video inserts need at least one ordinary still scene between them.
+        climax_pair_allowed = (
+            len(adjacent) == 1
+            and pair_count < 1
+            and MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR
+            and target_count >= 5
+            and 0.68 <= index / max(1, clip_count - 1) <= 0.92
+            and all(0.68 <= j / max(1, clip_count - 1) <= 0.92 for j in adjacent)
+        )
+        if climax_pair_allowed:
+            return (True, pair_count + 1)
+        return False
+
+    selected = []
+    pair_count = 0
+    candidate_by_index = {i: (clip, score, pos) for i, clip, score, pos in scored}
+    try:
+        candidate_lines = [
+            f'{i}: score={score:.2f} time={float(clip["start"]):.1f}-{float(clip["end"]):.1f}s '
+            f'text={str(clip.get("text", ""))[:170]} plan={str(clip.get("plan", ""))[:130]}'
+            for i, clip, score, _ in scored[:180]
+        ]
+        prompt = (
+            f"Select exactly {target_count} integer scene indexes from CANDIDATES. "
+            "Choose the strongest scenes for physical action, atmosphere, travel, weather, conflict, "
+            "turning points, or expressive character movement; avoid static exposition and close-up dialogue. "
+            "Distribute picks across the full story with naturally irregular gaps of 1 to 4 calm still slides "
+            "between videos. Do not make a metronomic every-third-scene pattern. Consecutive video pairs "
+            "(gap=1, with no still scene between them) are allowed ONLY in the climax zone, approximately "
+            "68% to 92% of the full story, and at most one such pair in the entire video when the planner "
+            "allows a climax pair. Everywhere else require a gap of at least 2 scene indexes (at least one "
+            "ordinary still scene between videos); prefer 1-4 ordinary still frames between inserts. Never "
+            "choose three consecutive videos. Return ONLY a JSON integer array, no explanation.\nCANDIDATES:\n"
+            + "\n".join(candidate_lines)
+        )
+        match = re.search(r"\[[\s\S]*?\]", str(call_text_api(prompt) or ""))
+        proposed = []
+        if match:
+            raw_array = re.sub(r",\s*\]", "]", match.group(0))
+            try:
+                proposed = json.loads(raw_array)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                # Recover integer choices from a malformed-but-recognizable array.
+                proposed = [int(x) for x in re.findall(r"-?\d+", raw_array)]
+        if not isinstance(proposed, list):
+            proposed = []
+        for value in proposed:
+            if not isinstance(value, int) or value not in candidate_by_index or value in selected:
+                continue
+            decision = can_add(value, selected, pair_count)
+            if decision:
+                selected.append(value)
+                pair_count = decision[1]
+            if len(selected) >= target_count:
+                break
+    except Exception as exc:
+        log.warning("[Veo Inserts] Narrative LLM selection failed; using scored fallback: %s", exc)
+
+    # Fill shortfalls by closing the largest empty story gaps first, then score.
+    while len(selected) < target_count:
+        best = None
+        # First close the longest still-only interval (>6 slides) using its strongest
+        # candidate. This avoids leaving a large dead zone even when scores cluster.
+        boundaries = [-1] + sorted(selected) + [clip_count]
+        long_gaps = [
+            (right - left - 1, left, right)
+            for left, right in zip(boundaries, boundaries[1:])
+            if right - left - 1 > 6
+        ]
+        forced_gap = max(long_gaps, default=None)
+        for i, clip, score, position in scored:
+            if i in selected:
+                continue
+            if forced_gap and not (forced_gap[1] < i < forced_gap[2]):
+                continue
+            decision = can_add(i, selected, pair_count)
+            if not decision:
+                continue
+            left = max((j for j in selected if j < i), default=-1)
+            right = min((j for j in selected if j > i), default=clip_count)
+            midpoint = (left + right) * 0.5
+            balance = -abs(i - midpoint) * 0.10
+            rank = score + balance
+            if best is None or rank > best[0]:
+                best = (rank, i, decision[1])
+        if best is None:
+            break
+        selected.append(best[1])
+        pair_count = best[2]
+
+    selected.sort()
+    remainder_by_index = {}
+    merged_next_indices = set()
+    for i in selected:
+        clip = main_clips[i]
+        start = float(clip["start"])
+        end = float(clip["end"])
+        if end - start > MAIN_VIDEO_INSERT_MAX_DUR + 0.05:
+            cut = _nearest_whisper_cut(
+                segments, start + MAIN_VIDEO_INSERT_TARGET_DUR,
+                start + MAIN_VIDEO_INSERT_MIN_DUR, min(end, start + MAIN_VIDEO_INSERT_MAX_DUR)
+            )
+            if cut - start < MAIN_VIDEO_INSERT_MIN_DUR or cut - start > MAIN_VIDEO_INSERT_MAX_DUR:
+                continue
+            remainder_end = end
+            next_record = main_clips[i + 1] if i + 1 < len(main_clips) else None
+            remainder = dict(clip)
+            remainder["start"] = round(cut, 3)
+            remainder["end"] = round(remainder_end, 3)
+            remainder["duration"] = round(remainder_end - cut, 3)
+            remainder["media_type"] = "image"
+            remainder["done"] = False
+            remainder["video_insert_assigned"] = True
+            remainder["scene_break"] = False
+            remainder["text"] = get_text_for_timeslot(segments, cut, remainder_end)
+            remainder["plan"] = ""
+            remainder["_needs_scene_plan_rebuild"] = True
+            clip["_needs_scene_plan_rebuild"] = True
+            remainder["image_path"] = str(Path(clip["image_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.jpg"))
+            remainder["output_path"] = str(Path(clip["output_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.mp4"))
+            remainder["transition_out"] = clip.get("transition_out", "cut")
+            remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
+            remainder["remainder_of_scene"] = i + 1
+            remainder_by_index[i] = remainder
+            clip["end"] = round(cut, 3)
+            clip["duration"] = round(cut - start, 3)
+            clip["text"] = get_text_for_timeslot(segments, start, cut)
+            clip["transition_out"] = "dissolve"
+            clip["transition_dur"] = round(random.uniform(0.25, 0.35), 3)
+        if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
+            clip["media_type"] = "video"
+
+    expanded = []
+    for i, clip in enumerate(main_clips):
+        expanded.append(clip)
+        if i in remainder_by_index:
+            expanded.append(remainder_by_index[i])
+    cursor = float(intro_end_time)
+    for index, clip in enumerate(expanded):
+        duration = max(0.05, float(clip["end"]) - float(clip["start"]))
+        clip["start"] = round(cursor, 3)
+        clip["end"] = round(cursor + duration, 3)
+        clip["duration"] = round(duration, 3)
+        clip["text"] = get_text_for_timeslot(segments, cursor, cursor + duration)
+        clip["planned_start"] = round(cursor, 3)
+        clip["planned_end"] = round(cursor + duration, 3)
+        clip["index"] = index
+        clip["media_type"] = "video" if clip.get("media_type") == "video" else "image"
+        clip["video_insert_assigned"] = True
+        cursor = clip["end"]
+    if expanded:
+        delta = round(float(audio_duration) - float(expanded[-1]["end"]), 3)
+        if abs(delta) <= 0.10:
+            adjusted_duration = max(0.05, float(expanded[-1]["duration"]) + delta)
+            if adjusted_duration <= SLIDE_MAX_DUR + 0.05:
+                expanded[-1]["end"] = round(float(audio_duration), 3)
+                expanded[-1]["duration"] = round(adjusted_duration, 3)
+                expanded[-1]["text"] = get_text_for_timeslot(
+                    segments, float(expanded[-1]["start"]), float(audio_duration)
+                )
+        elif delta > 0.10:
+            # Do not stretch the last slide to absorb a large residual. Preserve the narration clock.
+            cursor = float(expanded[-1]["end"])
+            remaining = delta
+            while remaining > 0.05:
+                duration = min(SLIDE_MAX_DUR, remaining)
+                if remaining - duration < 4.5 and duration > 5.5:
+                    duration = round(remaining * 0.5, 3)
+                end_time = min(float(audio_duration), cursor + duration)
+                extra_index = len(expanded)
+                source = dict(expanded[-1])
+                source.update({
+                    "start": round(cursor, 3), "end": round(end_time, 3),
+                    "duration": round(end_time - cursor, 3), "index": extra_index,
+                    "media_type": "image", "done": False, "prompt": "", "plan": "",
+                    "needs_regeneration": True, "_needs_scene_plan_rebuild": True,
+                    "scene_break": False, "video_insert_assigned": True,
+                    "text": get_text_for_timeslot(segments, cursor, end_time),
+                    "image_path": str(Path(str(source["image_path"])).with_name(
+                        f"scene_timeline_remainder_{extra_index + 1:04d}.jpg")),
+                    "output_path": str(Path(str(source["output_path"])).with_name(
+                        f"scene_timeline_remainder_{extra_index + 1:04d}.mp4")),
+                })
+                expanded.append(source)
+                cursor = end_time
+                remaining = max(0.0, float(audio_duration) - cursor)
+        else:
+            # The planned intervals exceeded the audio clock; trim only the final slot.
+            last = expanded[-1]
+            last_duration = float(last["duration"]) + delta
+            if last_duration < 0.05:
+                raise RuntimeError(
+                    f"[Veo Inserts] Planned main timeline exceeds audio clock by {-delta:.3f}s; cannot safely trim its last scene."
+                )
+            last["duration"] = round(last_duration, 3)
+            last["end"] = round(float(audio_duration), 3)
+            last["text"] = get_text_for_timeslot(segments, float(last["start"]), float(audio_duration))
+    final_indices = [i for i, clip in enumerate(expanded) if clip.get("media_type") == "video"]
+    gaps = [b - a - 1 for a, b in zip(final_indices, final_indices[1:])]
+    has_climax_pair = any(gap == 0 and 0.65 <= (a / max(1, len(expanded)-1)) <= 0.92
+                          for a, b in zip(final_indices, final_indices[1:]) for gap in [b-a-1])
+    max_slide_duration = max((float(x.get("end", 0.0)) - float(x.get("start", 0.0)) for x in expanded), default=0.0)
+    if max_slide_duration > SLIDE_MAX_DUR + 0.10:
+        raise RuntimeError(f"[Veo Inserts] Slot exceeded rhythm ceiling: {max_slide_duration:.3f}s")
+    log.info(
+        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s | max_slot=%.3fs",
+        len(final_indices), len(expanded), float(MAIN_VIDEO_INSERT_SHARE) * 100.0,
+        has_climax_pair, final_indices, gaps, max_slide_duration,
+    )
+    return expanded
+
+
+def master_main_video_insert(raw_path, output_path, target_duration):
+    if not is_valid_video(raw_path):
+        return False
+    current = get_duration(raw_path)
+    if current is None or current <= 0.0:
+        return False
+    temp = output_path.with_name(output_path.stem + ".master_tmp.mp4")
+    temp.unlink(missing_ok=True)
+    target = float(target_duration)
+    pts_factor = max(0.85, min(1.22, target / current))
+    pad_seconds = max(0.0, target - current * pts_factor + 0.25)
+    if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
+        log.warning(
+            "[Veo Inserts] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs; "
+            "the scene will fall back to its still-image path.",
+            output_path.name, pad_seconds, MAX_ALIGNMENT_PAD_SECONDS,
+        )
+        return False
+    angle = math.radians(random.choice((-1, 1)) * random.uniform(0.30, 0.45))
+    crop = random.uniform(0.950, 0.962)
+    contrast = random.uniform(*COLOR_CONTRAST_JITTER)
+    brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
+    saturation = random.uniform(*COLOR_SATURATION_JITTER)
+    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
+    vf = (
+        f"setpts=(PTS-STARTPTS)*{pts_factor:.6f},"
+        f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
+        f"crop=iw*{crop:.6f}:ih*{crop:.6f},"
+        f"scale=1920:1080:flags=lanczos,"
+        f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
+        f"noise=alls={grain}:allf=t+u,"
+        f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+    )
+    bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
+    attempts = [
+        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+         str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
+         "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
+         *FFMPEG_CLEAN_META_VIDEO, str(temp)],
+        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+         str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
+         "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
+    ]
+    for cmd in attempts:
+        try:
+            temp.unlink(missing_ok=True)
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+            actual = get_duration(temp)
+            if is_valid_video(temp) and not has_audio_stream(temp) and actual is not None and abs(
+                    actual - target) <= 0.12:
+                temp.replace(output_path)
+                log.info("[Veo Inserts] Mastered %s: %.3fs -> %.3fs (pts=%.4f); silent output", output_path.name,
+                         current, actual, pts_factor)
+                return True
+        except Exception as exc:
+            log.warning("[Veo Inserts] Mastering failed: %s", exc)
+    temp.unlink(missing_ok=True)
+    return False
+
 
 def build_intro_narration_windows(
-    narration_segments: list[dict[str, Any]] | None,
-    shot_count: int = INTRO_SHOT_COUNT,
-    window_seconds: float = FLOW_CLIP_SECONDS,
+        narration_segments: list[dict[str, Any]] | None,
+        shot_count: int = INTRO_SHOT_COUNT,
+        window_seconds: float = FLOW_CLIP_SECONDS,
+        clip_durations: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Map Whisper's actual word timestamps onto fixed intro-shot time windows.
 
@@ -4509,9 +5810,15 @@ def build_intro_narration_windows(
     that are spoken while that clip is on screen.
     """
     windows: list[dict[str, Any]] = []
-    for index in range(shot_count):
-        start = index * float(window_seconds)
-        end = (index + 1) * float(window_seconds)
+    durations = [float(x) for x in clip_durations[:shot_count]] if isinstance(clip_durations, list) and len(
+        clip_durations) == shot_count else [float(window_seconds)] * shot_count
+    boundaries = []
+    cursor = 0.0
+    for index, duration in enumerate(durations):
+        start = cursor
+        end = cursor + duration
+        boundaries.append((start, end))
+        cursor = end
         windows.append({
             "shot": index + 1,
             "start": round(start, 3),
@@ -4533,7 +5840,7 @@ def build_intro_narration_windows(
             seg_end = float(segment.get("end", seg_start))
         except (TypeError, ValueError):
             continue
-        if not (seg_end >= 0 and seg_start < shot_count * window_seconds):
+        if not (seg_end >= 0 and seg_start < cursor):
             continue
 
         raw_words = segment.get("words")
@@ -4553,7 +5860,8 @@ def build_intro_narration_windows(
                 # particular, do not drop the final spoken word just because its end
                 # timestamp extends a fraction past the 64-second intro boundary.
                 anchor_time = max(0.0, word_start)
-                window_index = int(anchor_time // float(window_seconds))
+                window_index = next((i for i, (left, right) in enumerate(boundaries) if left <= anchor_time < right),
+                                    -1)
                 if 0 <= window_index < shot_count:
                     words_by_window[window_index].append(token)
         else:
@@ -4562,7 +5870,7 @@ def build_intro_narration_windows(
             text = str(segment.get("text", "") or "").strip()
             if text:
                 midpoint = max(0.0, (seg_start + seg_end) / 2.0)
-                window_index = int(midpoint // float(window_seconds))
+                window_index = next((i for i, (left, right) in enumerate(boundaries) if left <= midpoint < right), -1)
                 if 0 <= window_index < shot_count:
                     fallback_segments_by_window[window_index].append(text)
 
@@ -4583,21 +5891,93 @@ def _format_intro_timecode(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
+def _repair_intro_storyboard_json(raw: str) -> Any:
+    """Parse an LLM storyboard JSON array/object after repairing common formatting defects."""
+    source = str(raw or "").strip().lstrip("\ufeff")
+    source = re.sub(r"^\s*\x60{3}(?:json)?\s*", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*\x60{3}\s*$", "", source)
+
+    # Extract the first complete top-level JSON array or object, ignoring prose.
+    start = next((i for i, char in enumerate(source) if char in "[{"), -1)
+    if start < 0:
+        raise ValueError("LLM response does not contain a JSON array or object")
+    opening = source[start]
+    closing = "]" if opening == "[" else "}"
+    depth = 0
+    in_string = False
+    escaped = False
+    end = None
+    for index in range(start, len(source)):
+        char = source[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None:
+        raise ValueError("LLM response contains an unterminated JSON container")
+
+    candidate = source[start:end]
+    repaired_chars: list[str] = []
+    in_string = False
+    escaped = False
+    for char in candidate:
+        if in_string:
+            if escaped:
+                repaired_chars.append(char)
+                escaped = False
+            elif char == "\\":
+                repaired_chars.append(char)
+                escaped = True
+            elif char == '"':
+                repaired_chars.append(char)
+                in_string = False
+            elif ord(char) < 32:
+                repaired_chars.append({
+                    "\n": "\\n", "\r": "\\r", "\t": "\\t"
+                }.get(char, f"\\u{ord(char):04x}"))
+            else:
+                repaired_chars.append(char)
+        else:
+            repaired_chars.append(char)
+            if char == '"':
+                in_string = True
+
+    candidate = re.sub(r",\s*([}\]])", r"\1", "".join(repaired_chars))
+    try:
+        return json.loads(candidate)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return json.loads(candidate, strict=False)
+
+
 def generate_intro_storyboard_gemini(
-    opening_text: str,
-    characters: dict[str, Any] | None = None,
-    context: dict[str, Any] | None = None,
-    target_lang: str = "ru",
-    timed_windows: list[dict[str, Any]] | None = None,
+        opening_text: str,
+        characters: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        target_lang: str = "ru",
+        timed_windows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Create eight linked eight-second opening shots (about 64 seconds total)."""
+    """Create linked opening shots matching the persisted floating-intro windows."""
     chars = "\n".join(
         f"- {name}: {desc}" for name, desc in (characters or {}).items()
     ) or "Story-accurate figures in authentic attire matching the era."
 
     setting = json.dumps(context or {}, ensure_ascii=False)
     visual_language = narration_language_name(target_lang)
-    windows = timed_windows if isinstance(timed_windows, list) and len(timed_windows) == INTRO_SHOT_COUNT else []
+    shot_count = len(timed_windows) if isinstance(timed_windows, list) and timed_windows else INTRO_SHOT_COUNT
+    windows = timed_windows if isinstance(timed_windows, list) and len(timed_windows) == shot_count else []
     if windows:
         timed_narration_block = "\n".join(
             f"SHOT {int(item.get('shot', i + 1))} | {_format_intro_timecode(float(item.get('start', i * FLOW_CLIP_SECONDS)))}-"
@@ -4607,14 +5987,41 @@ def generate_intro_storyboard_gemini(
         )
     else:
         timed_narration_block = (
-            "Whisper word timestamps are unavailable. Stay conservative and map the opening narration "
-            "chronologically; never invent specific actions or events.\n" + str(opening_text or "")[:2200]
+                "Whisper word timestamps are unavailable. Stay conservative and map the opening narration "
+                "chronologically; never invent specific actions or events.\n" + str(opening_text or "")[:2200]
         )
+
+    shot1_window = windows[0] if windows else {}
+    shot1_excerpt = str(shot1_window.get("text", "") or "").strip()
+    later_names = []
+    for character_name in (characters or {}):
+        normalized_name = str(character_name).strip()
+        if not normalized_name:
+            continue
+        appears_later = any(
+            re.search(r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
+                      str(window.get("text", "") or ""), re.I)
+            for window in windows[1:]
+        )
+        appears_in_first = bool(re.search(
+            r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
+            shot1_excerpt, re.I,
+        ))
+        if appears_later and not appears_in_first:
+            later_names.append(normalized_name)
+    later_only_name_block = ", ".join(later_names) if later_names else "(none explicitly named)"
 
     prompt = f"""
 You are an elite visual director working in this selected style: {visual_style_description("video")}.
-Create EXACTLY {INTRO_SHOT_COUNT} consecutive cinematic video prompts for Google Flow.
-Each generated clip must be exactly {FLOW_CLIP_SECONDS:g} seconds long in the final timeline; the complete intro is {INTRO_TARGET_SECONDS:g} seconds.
+Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
+Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
+
+OPENING 15-SECOND HOOK RULE:
+The first one or two clips (00:00–00:16) should earn attention through concrete imagery already established by their own words. Do not reveal future events.
+SHOT 1 SPOILER FIREWALL — STRICT AND HIGHER PRIORITY THAN THE GENERAL HOOK RULE:
+SHOT 1 is exactly the first Whisper window {_format_intro_timecode(float(shot1_window.get("start", 0.0) or 0.0))}-{_format_intro_timecode(float(shot1_window.get("end", FLOW_CLIP_SECONDS) or FLOW_CLIP_SECONDS))}, normally 00:00–00:08. Its visual content MUST be derived exclusively from these words: {shot1_excerpt or '[NO SPOKEN WORDS IN SHOT 1]'}.
+Absolutely do NOT show, hint at, foreshadow, silhouette, reflect, place in the background, or include any person, antagonist, animal, or plot-significant object whose first mention/introduction occurs only in SHOT 2–8. Names known to occur only later: {later_only_name_block}. This ban includes their clothing, signature props, weapons, vehicles, tracks, shadows, portraits and identifying marks. Never borrow from later windows or the general opening summary to enrich SHOT 1.
+For SHOT 1, use only a subject/place/object that is directly supported by its exact first-window words. If no person/animal/plot object has yet been introduced, use an evocative but literal environment/detail only. Later shots may introduce later entities only when their own narration windows reach them. Keep all visible mouths closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -4644,6 +6051,7 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 
 RULES:
 {visual_style_rules("video")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
 - Never use modern or contemporary elements unless the story explicitly takes place today.
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
@@ -4655,14 +6063,14 @@ RULES:
 - AUDIO: ONLY very soft natural location ambience (gentle wind, footsteps, fabric movement, room tone, mild weather). Absolutely NO dialogue, voice-over, music, melody, humming, whistling, shrill bird calls, squeals, screeches, metallic squeaks, sharp whooshes, sudden stingers, abrupt impacts, or piercing high tones. Keep ambience smooth and quiet; prefer near-silence to harsh or unnatural sound.
 - SILENT VISUAL PERFORMANCE (CRITICAL): The intro is a silent visual illustration under a separate narrator. Every visible person's mouth must remain gently closed and their lips completely still for all frames. Never show anyone talking, whispering, shouting, singing, mouthing words, lip-syncing, or moving their lips as if speaking. Do not show a character mid-sentence or addressing another character. When the narration quotes or describes dialogue, show the listener's silent reaction, a restrained glance, a small closed-mouth expression, hands/objects, an over-the-shoulder view, or another visual consequence instead of depicting the act of speaking. Prefer profile, three-quarter, or wider compositions; avoid talking-head close-ups. This rule overrides any dialogue/action described in the narration for the visual performance only. The scene may still show the relevant people and story action, but all mouths stay closed and still.
 
-Return ONLY a valid JSON array containing exactly {INTRO_SHOT_COUNT} objects. Every object must contain:
-- `shot`: integer 1 to {INTRO_SHOT_COUNT}
+Return ONLY a valid JSON array containing exactly {shot_count} objects. Every object must contain:
+- `shot`: integer 1 to {shot_count}
 - `cast`: exactly one of `NONE`, `PROTAGONIST`, `SUPPORTING`, `BOTH`
 - `prompt`: a complete Flow video prompt; do not put a CAST marker inside the prompt
 Example shape:
 [
   {{"shot": 1, "cast": "NONE", "prompt": "..."}},
-  {{"shot": 2, "cast": "NONE", "prompt": "..."}},
+  {{"shot": 2, "cast": "PROTAGONIST", "prompt": "..."}},
   {{"shot": 3, "cast": "PROTAGONIST", "prompt": "..."}},
   {{"shot": 4, "cast": "NONE", "prompt": "..."}},
   {{"shot": 5, "cast": "SUPPORTING", "prompt": "..."}},
@@ -4675,54 +6083,73 @@ Example shape:
     res = call_text_api(prompt)
     if res:
         try:
-            match = re.search(r"\[.*\]", res, re.DOTALL)
-            if match:
-                data = json.loads(match.group(0))
-                if isinstance(data, list) and len(data) == INTRO_SHOT_COUNT:
-                    # Respect the model's explicit shot IDs instead of assuming its
-                    # JSON array order can never be shuffled.
-                    ordered_data: list[dict[str, Any] | None] = [None] * INTRO_SHOT_COUNT
-                    for fallback_index, raw_item in enumerate(data, start=1):
-                        if not isinstance(raw_item, dict):
-                            raise ValueError("Storyboard item is not an object")
-                        try:
-                            shot_number = int(raw_item.get("shot", fallback_index))
-                        except (TypeError, ValueError):
-                            shot_number = fallback_index
-                        if not 1 <= shot_number <= INTRO_SHOT_COUNT or ordered_data[shot_number - 1] is not None:
-                            raise ValueError(f"Storyboard has invalid/duplicate shot number: {shot_number}")
-                        ordered_data[shot_number - 1] = raw_item
-                    if any(item is None for item in ordered_data):
-                        raise ValueError("Storyboard does not contain every shot number")
-                    data = [item for item in ordered_data if item is not None]
-                    normalized: list[dict[str, Any]] = []
-                    for index, item in enumerate(data, start=1):
-                        if not isinstance(item, dict) or not str(item.get("prompt", "")).strip():
-                            raise ValueError("Storyboard shot is missing a prompt")
-                        raw_prompt = str(item["prompt"]).strip()
-                        cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
-                        if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
-                            raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
-                        locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt, max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
-                        locked_prompt = append_selected_visual_style(locked_prompt, "video")
-                        window = windows[index - 1] if windows else {}
-                        normalized.append({
-                            "shot": index,
-                            "cast": cast_mode,
-                            "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
-                            "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
-                            "narration_excerpt": str(window.get("text", "") or ""),
-                            "prompt": enforce_flow_intro_silent_visual_policy(
-                                enforce_flow_ambience_only_audio(
-                                    apply_visible_text_language_rule(
-                                        apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
-                                    )
+            data = _repair_intro_storyboard_json(res)
+            if isinstance(data, dict):
+                for key in ("shots", "storyboard", "frames", "clips", "prompts"):
+                    if isinstance(data.get(key), list):
+                        data = data[key]
+                        break
+            if isinstance(data, dict) and shot_count == 1:
+                data = [data]
+            elif isinstance(data, dict):
+                object_shots = list(data.values())
+                if object_shots and all(
+                    isinstance(item, dict) and "prompt" in item for item in object_shots
+                ):
+                    data = object_shots
+            if not isinstance(data, list):
+                raise ValueError("Storyboard JSON must contain an array of shots or an object of shot records")
+            if len(data) != shot_count:
+                raise ValueError(f"Storyboard contains {len(data)} shots; expected {shot_count}")
+            if isinstance(data, list) and len(data) == shot_count:
+                # Respect the model's explicit shot IDs instead of assuming its
+                # JSON array order can never be shuffled.
+                ordered_data: list[dict[str, Any] | None] = [None] * shot_count
+                for fallback_index, raw_item in enumerate(data, start=1):
+                    if not isinstance(raw_item, dict):
+                        raise ValueError("Storyboard item is not an object")
+                    try:
+                        shot_number = int(raw_item.get("shot", fallback_index))
+                    except (TypeError, ValueError):
+                        shot_number = fallback_index
+                    if not 1 <= shot_number <= shot_count or ordered_data[shot_number - 1] is not None:
+                        raise ValueError(f"Storyboard has invalid/duplicate shot number: {shot_number}")
+                    ordered_data[shot_number - 1] = raw_item
+                if any(item is None for item in ordered_data):
+                    raise ValueError("Storyboard does not contain every shot number")
+                data = [item for item in ordered_data if item is not None]
+                normalized: list[dict[str, Any]] = []
+                for index, item in enumerate(data, start=1):
+                    if not isinstance(item, dict) or not str(item.get("prompt", "")).strip():
+                        raise ValueError("Storyboard shot is missing a prompt")
+                    raw_prompt = str(item["prompt"]).strip()
+                    cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
+                    if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
+                        raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
+                    locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
+                                                                    max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
+                    locked_prompt = append_selected_visual_style(locked_prompt, "video")
+                    window = windows[index - 1] if windows else {}
+                    normalized.append({
+                        "shot": index,
+                        "cast": cast_mode,
+                        "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
+                        "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
+                        "narration_excerpt": str(window.get("text", "") or ""),
+                        "prompt": enforce_flow_intro_silent_visual_policy(
+                            enforce_flow_ambience_only_audio(
+                                apply_visible_text_language_rule(
+                                    apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
                                 )
-                            ),
-                        })
-                    return normalized
+                            )
+                        ),
+                    })
+                return normalized
         except Exception as exc:
-            log.warning("[Intro] Не удалось разобрать раскадровку из восьми кадров: %s", exc)
+            log.warning(
+                "[Intro] Не удалось разобрать раскадровку из %s кадров: %s",
+                shot_count, exc,
+            )
 
     # Deterministic fallback remains tied to the exact narration windows. It no longer
     # creates a generic establishing montage that can contradict the spoken words.
@@ -4730,16 +6157,23 @@ Example shape:
     place_hint = str((context or {}).get("setting", "the story's stated setting"))
     style_prefix = visual_style_description("video")
     fallback: list[dict[str, Any]] = []
-    for index in range(INTRO_SHOT_COUNT):
+    for index in range(shot_count):
         window = windows[index] if windows else {}
         excerpt = str(window.get("text", "") or "").strip()
         if excerpt:
             shot_core = (
                 f"Show a visually clear, literal-but-cinematic interpretation of this exact spoken narration "
-                f"for this 8-second interval: {excerpt}. Depict only the people, object, action, place, "
+                f"for this assigned narration interval: {excerpt}. Depict only the people, object, action, place, "
                 f"or relationship conveyed by these words, in {place_hint}, {era_hint}. "
                 "Do not add another event or unrelated cutaway. Use one restrained continuous action."
             )
+            if index == 0:
+                shot_core += (
+                    " SHOT 1 SPOILER FIREWALL: show only subjects directly supported by this first 00:00-00:08 "
+                    "narration window; never include a person, animal, antagonist, signature prop or plot object "
+                    "first introduced in any later shot."
+                )
+            shot_core += " " + FLOW_VISUAL_FIDELITY_RULES
         else:
             shot_core = (
                 f"Create a quiet continuity shot in {place_hint}, {era_hint}, consistent with the immediately "
@@ -4749,7 +6183,8 @@ Example shape:
         cast_mode = "NONE"
         if characters:
             first_character = next(iter(characters), "")
-            if first_character and re.search(rf"(?<!\w){re.escape(str(first_character))}(?!\w)", excerpt, re.IGNORECASE):
+            if first_character and re.search(rf"(?<!\w){re.escape(str(first_character))}(?!\w)", excerpt,
+                                             re.IGNORECASE):
                 cast_mode = "PROTAGONIST"
         shot = {
             "shot": index + 1,
@@ -4774,7 +6209,8 @@ Example shape:
     return fallback
 
 
-def _scene_requires_visible_person(text: str, context_before: str = "", context_after: str = "", character_bible: dict[str, Any] | None = None) -> bool:
+def _scene_requires_visible_person(text: str, context_before: str = "", context_after: str = "",
+                                   character_bible: dict[str, Any] | None = None) -> bool:
     """High-confidence cue that a scene contains a person acting or speaking.
 
     This is deliberately narrower than a mere mention of a human in the narration:
@@ -4832,9 +6268,9 @@ def _scene_requires_visible_person(text: str, context_before: str = "", context_
     actions = bool(action_re.search(current_l))
     quotes = bool(re.search(r'["“”«»„].{2,}["“”«»„]', current))
     vulnerable_subject_is_safe = (
-        bool(SAFE_CHILD_CONTEXT_PATTERN.search(current))
-        or bool(SAFE_PREGNANCY_CONTEXT_PATTERN.search(current))
-    ) and not bool(SAFE_HARM_CONTEXT_PATTERN.search(current))
+                                         bool(SAFE_CHILD_CONTEXT_PATTERN.search(current))
+                                         or bool(SAFE_PREGNANCY_CONTEXT_PATTERN.search(current))
+                                 ) and not bool(SAFE_HARM_CONTEXT_PATTERN.search(current))
     if vulnerable_subject_is_safe:
         return True
 
@@ -4848,7 +6284,8 @@ def _scene_requires_visible_person(text: str, context_before: str = "", context_
                 matched_character = True
                 break
 
-    if speech and (humans or matched_character or quotes or not re.search(r"\b(?:the report|the sign|el informe|el cartel|отчёт|отчет|табличка|вывеска)\b", current_l, re.I)):
+    if speech and (humans or matched_character or quotes or not re.search(
+            r"\b(?:the report|the sign|el informe|el cartel|отчёт|отчет|табличка|вывеска)\b", current_l, re.I)):
         return True
     if actions and (humans or matched_character):
         return True
@@ -4867,10 +6304,10 @@ def _scene_requires_visible_person(text: str, context_before: str = "", context_
 
 
 def _infer_scene_cast_mode(
-    text: str,
-    context_before: str = "",
-    context_after: str = "",
-    character_bible: dict[str, Any] | None = None,
+        text: str,
+        context_before: str = "",
+        context_after: str = "",
+        character_bible: dict[str, Any] | None = None,
 ) -> str:
     """Infer a safe CAST marker when Gemini omits one or contradicts clear action/dialogue."""
     current = _scene_subject_text(str(text or ""))
@@ -4911,8 +6348,9 @@ def _infer_scene_cast_mode(
                 continue
             role = str(entry.get("narrative_role", "supporting")).casefold()
             is_protagonist = (
-                role in {"protagonist", "narrator", "main character", "central character", "главный герой", "главная героиня", "рассказчик"}
-                or bool(entry.get("channel_reference_locked"))
+                    role in {"protagonist", "narrator", "main character", "central character", "главный герой",
+                             "главная героиня", "рассказчик"}
+                    or bool(entry.get("channel_reference_locked"))
             )
             if _text_mentions_character(current, entry):
                 if is_protagonist:
@@ -4965,10 +6403,10 @@ def _infer_scene_cast_mode(
 
 
 def _fallback_scene_plan(
-    text: str,
-    context_before: str = "",
-    context_after: str = "",
-    character_bible: dict[str, Any] | None = None,
+        text: str,
+        context_before: str = "",
+        context_after: str = "",
+        character_bible: dict[str, Any] | None = None,
 ) -> str:
     if _scene_requires_visible_person(text, context_before, context_after, character_bible):
         mode = _infer_scene_cast_mode(text, context_before, context_after, character_bible)
@@ -5039,7 +6477,7 @@ def _scene_plan_recovery_wait(attempt_number: int) -> tuple[float | None, str]:
             ready_proxies = [
                 proxy for proxy in GEMINI_PROXIES_LIST
                 if proxy not in _gemini_proxy_in_use
-                and float(_gemini_proxy_cooldowns.get(proxy, 0.0) or 0.0) <= now
+                   and float(_gemini_proxy_cooldowns.get(proxy, 0.0) or 0.0) <= now
             ]
             if not ready_proxies:
                 unlocks = [
@@ -5065,9 +6503,9 @@ def _scene_plan_recovery_wait(attempt_number: int) -> tuple[float | None, str]:
 
 
 def generate_scene_plan(
-    all_segments_text: list[str],
-    scene_contexts: list[dict[str, str]] | None = None,
-    character_bible: dict[str, Any] | None = None,
+        all_segments_text: list[str],
+        scene_contexts: list[dict[str, str]] | None = None,
+        character_bible: dict[str, Any] | None = None,
 ) -> list[str]:
     """Create a complete storyboard; rotate models and split malformed batches, never guess scenes.
 
@@ -5103,6 +6541,24 @@ def generate_scene_plan(
                 f"NEXT CONTEXT (continuity only): {after or '(none)'}"
             )
 
+        bible_entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+        bible_lines = []
+        for entry in bible_entries if isinstance(bible_entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            bible_lines.append(
+                "- {name} [{kind}]: age/stage={age}; build={build}; coat/skin={coat}; marks={marks}; "
+                "continuity_lock={lock}".format(
+                    name=entry.get("name", "unnamed"),
+                    kind=entry.get("kind", "human"),
+                    age=entry.get("age_or_stage", "not specified"),
+                    build=entry.get("build_or_body", "not specified"),
+                    coat=entry.get("skin_tone_or_coat", "not specified"),
+                    marks=entry.get("distinctive_features", "not specified"),
+                    lock=entry.get("continuity_lock", "not specified"),
+                )
+            )
+        character_bible_block = "\\n".join(bible_lines) or "(no recurring-character bible entries)"
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme.
@@ -5115,6 +6571,12 @@ Allowed markers:
 - CAST=SUPPORTING: a named/identifiable secondary character is visibly performing the current beat; keep the protagonist out of frame.
 - CAST=BOTH: the current beat genuinely shows the protagonist interacting with a relevant secondary character.
 - CAST=NONE: a specific object, place, animal, document, vehicle, or environment is the actual focal subject, and no human action/dialogue is happening in this beat.
+
+CANONICAL CHARACTER AGE / SPECIES BIBLE (binding for every clip):
+{character_bible_block}
+
+VISUAL FIDELITY LOCKS:
+{FLOW_VISUAL_FIDELITY_RULES}
 
 DIRECTORIAL PRIORITIES:
 1. Narration-to-image fidelity is the top priority. If the current narration describes a person speaking, answering, asking, meeting, entering, opening something, handing something over, looking at someone, reacting, or performing another visible action, show the relevant person(s) and that action. Do not replace a narrated dialogue/action with an empty room, generic scenery, or unrelated symbolic object.
@@ -5132,7 +6594,8 @@ CLIPS:
 {chr(10).join(blocks)}
 """.strip()
 
-    def parse_rows(response: str, requested_indices: list[int], already_valid: dict[int, tuple[str, str]]) -> dict[int, tuple[str, str]]:
+    def parse_rows(response: str, requested_indices: list[int], already_valid: dict[int, tuple[str, str]]) -> dict[
+        int, tuple[str, str]]:
         parsed_this_attempt: dict[int, tuple[str, str]] = {}
         requested_ids = {idx + 1 for idx in requested_indices}
         for raw_line in str(response or "").splitlines():
@@ -5203,12 +6666,13 @@ CLIPS:
                             if not _GEMINI_MODEL_HEALTH.setdefault(model_name, {}).get("unsupported", False):
                                 supported_count += 1
                 if supported_count and len(excluded_models) >= supported_count:
-                    log.info("[Scene Plan Retry] All supported models were tried for malformed output; starting a fresh model cycle.")
+                    log.info(
+                        "[Scene Plan Retry] All supported models were tried for malformed output; starting a fresh model cycle.")
                     excluded_models.clear()
 
                 if (
-                    consecutive_format_failures >= SCENE_PLAN_FORMAT_RETRIES_BEFORE_SPLIT
-                    and len(missing_indices) > SCENE_PLAN_MIN_BATCH_SIZE
+                        consecutive_format_failures >= SCENE_PLAN_FORMAT_RETRIES_BEFORE_SPLIT
+                        and len(missing_indices) > SCENE_PLAN_MIN_BATCH_SIZE
                 ):
                     midpoint = (len(missing_indices) + 1) // 2
                     child_groups = [missing_indices[:midpoint], missing_indices[midpoint:]]
@@ -5237,7 +6701,8 @@ CLIPS:
                     # A transport outage is not evidence that the previously malformed
                     # model is bad permanently. Once the router returns None, clear the
                     # temporary format exclusions before the cooldown-aware retry cycle.
-                    log.info("[Scene Plan Retry] API unavailable; clearing temporary malformed-response model exclusions before recovery retry.")
+                    log.info(
+                        "[Scene Plan Retry] API unavailable; clearing temporary malformed-response model exclusions before recovery retry.")
                     excluded_models.clear()
 
             if api_attempt >= SCENE_PLAN_MAX_API_ATTEMPTS:
@@ -5287,16 +6752,16 @@ CLIPS:
             before = str(context.get("before", "") or "")
             after = str(context.get("after", "") or "")
             mode, description = parsed[global_index]
-            if mode == "NONE" and _scene_requires_visible_person(current, before, after, character_bible):
-                corrected_mode = _infer_scene_cast_mode(current, before, after, character_bible)
+            if mode == "NONE" and _scene_requires_visible_person(current, "", "", character_bible):
+                corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
                 log.warning(
                     "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
                     clip_number, corrected_mode,
                 )
                 mode = corrected_mode
                 description = (
-                    "show the actual person or people performing the action or dialogue in this exact narration beat; "
-                    + description
+                        "show the actual person or people performing the action or dialogue in this exact narration beat; "
+                        + description
                 )
             plans[global_index] = f"CAST={mode} | {description}"
 
@@ -5309,15 +6774,27 @@ CLIPS:
     return plans
 
 
+FLOW_VISUAL_FIDELITY_RULES = """
+VISUAL FIDELITY / ANTI-ARTIFACT LOCKS — obey literally for this exact narration window:
+- AGE + BODY LOCK: keep each recurring person within the exact age or narrow age range in the character bible, with unchanged build and proportions. For minors show unmistakably child/adolescent anatomy (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face and adolescent proportions); NEVER render a child as a young adult or silently increase age between shots.
+- ANIMAL SPECIES LOCK: depict the exact named species/type and its permanent coat/markings. A horse remains a horse (never a mule or donkey); preserve identifying details such as size, mane and a white forehead star in every adjacent shot.
+- HISTORICAL / RURAL ROAD LOCK: when the era is historical/non-modern or a road is rural/mountainous, use unpaved dirt, dust or gravel only; strictly NO modern asphalt, paved highway, painted road-lane markings or modern power lines.
+- NATURAL FACE SHADOW LOCK: a hat brim or backlight may shade a face, but render natural soft shadow with visible realistic facial contours and jawline; NEVER turn the face into a flat solid-black void (#000000), black mask or featureless oval in daylight.
+- LITERAL NEGATION LOCK: obey words such as empty, bare, stripped, fallen, missing, dry, broken, exhausted, absent and explicit "no/not". Show the stated absence or depleted state literally (an empty/bare pepper bundle is empty or withered, not a full juicy bunch); do not replace negated details with attractive invented abundance.
+- TIME-OF-DAY LOCK: follow the exact stated time and light. When the current text says night/darkness, render true dim night lighting and believable night shadows; do not add daylight, a bright daytime window or sunrise unless the current words explicitly say so.
+- Do not invent a species, marking, person, road surface, prop, weather condition or lighting source that contradicts the current words or established character bible.
+""".strip()
+
+
 def generate_video_prompt(
-    clip_index: int,
-    segment_text: str,
-    ctx_before: str,
-    ctx_after: str,
-    plan_entry: str,
-    main_characters: dict[str, Any],
-    general_context: dict[str, Any],
-    target_lang: str = "ru",
+        clip_index: int,
+        segment_text: str,
+        ctx_before: str,
+        ctx_after: str,
+        plan_entry: str,
+        main_characters: dict[str, Any],
+        general_context: dict[str, Any],
+        target_lang: str = "ru",
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -5349,6 +6826,7 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("video")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Keep colour, lighting, texture and motion consistent with the selected style.
 - Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -5359,6 +6837,7 @@ RULES:
 - Keep facial identity, wardrobe and environment coherent with the global context.
 - No split screen, no subtitles or graphic text overlays, no watermark, no logos, no borders, no letterboxing, no black bars, no film-strip edges, no date, no timecode, no decorative overlay.
 - If physical writing is essential within the scene, all readable wording must be in {visual_language}, the narration language; never default to English. Otherwise keep writing out of view.
+- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
 - AUDIO: preserve only subtle natural environmental ambience (wind, footsteps, fabric, wood creaks, rain, room tone) where appropriate. Absolutely no dialogue, conversations, spoken words, narrator, voice-over, singing, vocalizations, or music of any kind. No cinematic score or rhythmic soundtrack. Ambience must remain quiet and natural.
 - Do not switch visual styles mid-clip. Preserve the selected style consistently.
 
@@ -5369,7 +6848,8 @@ Return ONLY the final video prompt, 70-120 words.
     if res:
         generated = re.sub(r"^(prompt|video prompt):\s*", "", res.strip(), flags=re.I)
         generated = append_relevant_character_locks(
-            generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500], max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
+            generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
+            max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
         generated = append_selected_visual_style(generated, "video")
         return enforce_flow_ambience_only_audio(
@@ -5380,12 +6860,13 @@ Return ONLY the final video prompt, 70-120 words.
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
-        f"{plan_entry}. Period-appropriate lighting, story-accurate subjects, "
+        f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Period-appropriate lighting, story-accurate subjects, "
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
     )
     fallback = append_relevant_character_locks(
-        fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500], max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
+        fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
+        max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
     )
     fallback = append_selected_visual_style(fallback, "video")
     return enforce_flow_ambience_only_audio(
@@ -5396,15 +6877,15 @@ Return ONLY the final video prompt, 70-120 words.
 
 
 def generate_image_prompt(
-    clip_index: int,
-    segment_text: str,
-    ctx_before: str,
-    ctx_after: str,
-    plan_entry: str,
-    main_characters: dict[str, Any],
-    general_context: dict[str, Any],
-    target_lang: str = "ru",
-    defer_character_locks: bool = False,
+        clip_index: int,
+        segment_text: str,
+        ctx_before: str,
+        ctx_after: str,
+        plan_entry: str,
+        main_characters: dict[str, Any],
+        general_context: dict[str, Any],
+        target_lang: str = "ru",
+        defer_character_locks: bool = False,
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -5413,6 +6894,7 @@ def generate_image_prompt(
     ) or "Story-relevant people in authentic attire, preserving each person's exact story age."
 
     prompt = f"""
+ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
 You are a historical visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
 Create one coherent image for the CURRENT STORY SEGMENT.
 
@@ -5436,10 +6918,12 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("image")}
+{FLOW_VISUAL_FIDELITY_RULES}
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show NO visible people at all (not even the protagonist in the background); illustrate with objects, environment, POV hands or a story-specific visual metaphor. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
+- MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
 - First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
 - If a character is allowed by the CAST marker, name that character explicitly and obey their canonical identity; do not add other characters casually.
 - Never depict deliberate harm to animals, visible animal suffering, severe emaciation, blood, open wounds, graphic injury, or a dead animal. If the narration mentions harm or illness, depict a calm recovery/care context, an uninjured animal in a safe setting, relevant objects, or neutral environment instead.
@@ -5449,6 +6933,7 @@ RULES:
 - Absolutely no monochrome, grayscale, black-and-white, sepia, blue-tinted monochrome or desaturated film look.
 - Absolutely no black side bars, black top/bottom bars, borders, frames, film strips, sprocket holes, camera UI, timestamps, subtitles, or graphic text overlays.
 - If a physical sign, notice, label, paper, book, or screen is essential to the current scene, any readable text must be in {visual_language}, the narration language; never use English by default. If writing is not relevant, do not include readable words.
+- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
 - Do not add artificial film grain, vignette, borders, or faux archival treatment unless demanded by the selected style.
 - Do not switch visual styles within the project; follow the selected style consistently.
 
@@ -5461,7 +6946,7 @@ Return ONLY the final image prompt, 40-75 words.
     else:
         base_prompt = (
             f"{visual_style_description('image').capitalize()} of {segment_text[:350]}, "
-            f"{plan_entry}. Rich readable colours, clear focal subject, "
+            f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Rich readable colours, clear focal subject, "
             f"edge-to-edge 16:9 composition, no frames or monochrome treatment."
         )
     # Prompt prefetch runs in a worker thread. Defer the mutable, global alias-index
@@ -5484,15 +6969,16 @@ def get_thumbnail_prompt_1(text: str, target_lang: str = "ru") -> str | None:
         "Do not depict abuse, animal distress, blood, wounds, graphic injury, cruelty, death, or suffering as clickbait; prefer calm care/recovery or a neutral setting."
     )
     return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"), target_lang
+        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"),
+        target_lang
     ) if res else None
 
 
 def get_thumbnail_prompt_2(
-    image_name: str,
-    target_lang: str = "ru",
-    story_text: str = "",
-    title: str = "",
+        image_name: str,
+        target_lang: str = "ru",
+        story_text: str = "",
+        title: str = "",
 ) -> str | None:
     """Prompt a close, story-aware variation of the attached source thumbnail.
 
@@ -5534,7 +7020,8 @@ def get_thumbnail_prompt_2(
         "Attached image 2, if present, is the identity reference for the protagonist only and must not override the original thumbnail's composition."
     )
     result = apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip() + composition_lock, "thumbnail"), "thumbnail"),
+        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip() + composition_lock, "thumbnail"),
+                                           "thumbnail"),
         target_lang,
     )
     return result
@@ -5546,9 +7033,12 @@ def get_clickable_thumbnail_prompt(story_text: str, title: str, target_lang: str
     res = call_text_api(
         f"Create ONE compelling, high-click-through YouTube documentary thumbnail prompt in this selected style: "
         f"{visual_style_description('thumbnail')}. Video title: {title[:180]!r}. "
-        "Use the story excerpt below to identify its most distinctive real conflict, discovery, choice, or psychological insight. "
-        "Show one instantly readable focal subject and a strong visual contrast; dramatic but credible lighting; vivid, clear composition; "
-        "the image must be accurate to the story and must not imply events or outcomes that are not in the narration. "
+        f"OPENING HOOK (first 15 seconds): {(story_text or '')[:700]!r}. "
+        "Use the opening hook as the visual promise of the thumbnail; do not reveal later outcomes. "
+        "Select this deterministic composition blueprint: "
+        f"{['1) Emotional close-up of the hero in a frame third, with a contrasting background.', '2) Scale contrast: a small hero before an imposing figure, object, or force of nature.', '3) Over-the-shoulder view from the hero toward the key discovery or rival.', '4) A crisp symbolic object in the foreground with the hero reacting in the midground.', '5) Low camera angle with a dramatic backlit silhouette.', '6) Medium shot capturing a decisive choice or interaction.'][int(hashlib.sha256((str(title) + str(excerpt[:300])).encode('utf-8')).hexdigest()[:8], 16) % 6]}. "
+        "Show one instantly readable focal subject and strong visual contrast; dramatic but credible lighting. "
+        "Never invent characters or imply events/outcomes absent from the narration. "
         f"{visual_style_rules('thumbnail')} Textless, no logos/watermarks/borders, max 45 words.\n\nSTORY EXCERPT:\n{excerpt}"
     )
     if not res:
@@ -5558,8 +7048,10 @@ def get_clickable_thumbnail_prompt(story_text: str, title: str, target_lang: str
             "clean 16:9 composition, textless, no logos or watermarks."
         )
     return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"), target_lang
+        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"),
+        target_lang
     )
+
 
 def get_thumbnail_prompt_3(title: str, target_lang: str = "ru") -> str | None:
     res = call_text_api(
@@ -5568,8 +7060,10 @@ def get_thumbnail_prompt_3(title: str, target_lang: str = "ru") -> str | None:
         "Do not depict animal suffering, abuse, blood, wounds, graphic injury, or death; show calm recovery or a neutral setting where relevant."
     )
     return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"), target_lang
+        apply_youtube_content_safety_rules(append_selected_visual_style(res.strip(), "thumbnail"), "thumbnail"),
+        target_lang
     ) if res else None
+
 
 # ============================================================================
 # FLOW EXCEPTIONS
@@ -5594,6 +7088,10 @@ class FlowGenerationRejectedError(FlowTechnicalError):
 
 class FlowGenerationFailedError(FlowTechnicalError):
     """Flow displayed a generic generation-failed card; retry as a transient failure."""
+
+
+class FlowQuicRecoveryRetry(FlowTechnicalError):
+    """One QUIC toggle/restart succeeded; resend the same prompt and references."""
 
 
 class FlowAudioGenerationError(FlowTechnicalError):
@@ -5661,7 +7159,6 @@ def detect_new_flow_third_party_refusal(current_text: str, baseline_text: str = 
         if all(part in current for part in combo) and not all(part in baseline for part in combo):
             return "localized third-party content-provider refusal: " + " + ".join(combo)
     return None
-
 
 
 FLOW_RATE_LIMIT_MARKERS = (
@@ -5815,6 +7312,42 @@ class FlowQuotaError(RuntimeError):
     pass
 
 
+def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bool:
+    """Allow only generic generation failures; policy, quota, audio and media-kind errors are excluded."""
+    if isinstance(error_or_marker, (
+        FlowGenerationRejectedError,
+        FlowPolicyBlockError,
+        FlowQuotaError,
+        FlowAudioGenerationError,
+        FlowWrongMediaKindError,
+    )):
+        return False
+    normalized = _normalize_flow_policy_text(str(error_or_marker))
+    excluded_markers = (
+        "flowgenerationrejectederror",
+        "flowpolicyblockerror",
+        "flowquotaerror",
+        "third party content provider",
+        "third party rights holder",
+        "content policy",
+        "policy refusal",
+        "quota",
+    )
+    if any(_normalize_flow_policy_text(marker) in normalized for marker in excluded_markers):
+        return False
+    if isinstance(error_or_marker, FlowGenerationFailedError):
+        return True
+    if normalized.startswith("flowgenerationfailederror "):
+        return True
+    generic_markers = (
+        "something went wrong",
+        "что то пошло не так",
+        "algo salio mal",
+        "cos poszlo nie tak",
+    )
+    return any(_normalize_flow_policy_text(marker) in normalized for marker in generic_markers)
+
+
 def sha256_file(path: Path) -> str:
     """Stream a file hash so cached review results only apply to unchanged media."""
     digest = hashlib.sha256()
@@ -5825,9 +7358,9 @@ def sha256_file(path: Path) -> str:
 
 
 def review_images_for_youtube(
-    image_paths: list[Path],
-    context: str = "",
-    media_kind: str = "image",
+        image_paths: list[Path],
+        context: str = "",
+        media_kind: str = "image",
 ) -> dict[str, Any]:
     """Use Gemini vision as an advisory pre-publication screen for generated visuals.
 
@@ -5836,12 +7369,18 @@ def review_images_for_youtube(
     guarantee YouTube policy compliance and never disables provider safety filters.
     """
     if not ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-        return {"decision": "SKIPPED", "reason": "Content-safety review disabled in configuration", "reviewed_at": now_iso()}
-    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
-        return {"decision": "REVIEW", "reason": "Gemini content review requires a configured proxy; direct requests are disabled", "reviewed_at": now_iso()}
-    usable_paths = [Path(item) for item in image_paths if Path(item).is_file() and is_valid_image(Path(item), min_size=100)]
+        return {"decision": "SKIPPED", "reason": "Content-safety review disabled in configuration",
+                "reviewed_at": now_iso()}
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        return {"decision": "REVIEW",
+                "reason": "Gemini content review has proxy routing enabled but no configured proxy",
+                "reviewed_at": now_iso()}
+    usable_paths = [Path(item) for item in image_paths if
+                    Path(item).is_file() and is_valid_image(Path(item), min_size=100)]
     if not usable_paths:
-        return {"decision": "REVIEW", "reason": "No valid image/frame was available; content was not screened and manual inspection is recommended", "reviewed_at": now_iso()}
+        return {"decision": "REVIEW",
+                "reason": "No valid image/frame was available; content was not screened and manual inspection is recommended",
+                "reviewed_at": now_iso()}
 
     try:
         from io import BytesIO
@@ -5865,16 +7404,21 @@ def review_images_for_youtube(
                 encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": encoded}})
     except Exception as exc:
-        return {"decision": "REVIEW", "reason": f"Could not prepare media for content review: {type(exc).__name__}: {exc}", "reviewed_at": now_iso()}
+        return {"decision": "REVIEW",
+                "reason": f"Could not prepare media for content review: {type(exc).__name__}: {exc}",
+                "reviewed_at": now_iso()}
 
     for attempt in range(1, 3):
         api_key = _get_next_gemini_key()
         if not api_key:
-            return {"decision": "REVIEW", "reason": "No Gemini API key is available for content review", "reviewed_at": now_iso()}
-        proxy = _acquire_next_proxy()
-        if not proxy:
-            return {"decision": "REVIEW", "reason": "No proxy available for Gemini content review; direct requests are disabled", "reviewed_at": now_iso()}
-        proxies = {"http": proxy, "https": proxy}
+            return {"decision": "REVIEW", "reason": "No Gemini API key is available for content review",
+                    "reviewed_at": now_iso()}
+        proxy = _acquire_next_proxy() if USE_GEMINI_PROXY else None
+        if USE_GEMINI_PROXY and not proxy:
+            return {"decision": "REVIEW",
+                    "reason": "No proxy available while Gemini proxy routing is enabled",
+                    "reviewed_at": now_iso()}
+        proxies = {"http": proxy, "https": proxy} if proxy else None
         model_name = YOUTUBE_CONTENT_REVIEW_MODEL
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         payload = {
@@ -5891,16 +7435,22 @@ def review_images_for_youtube(
                 body = response.json()
                 candidates = body.get("candidates") or []
                 if not candidates:
-                    return {"decision": "REVIEW", "reason": "Gemini returned no review candidate; content was not conclusively screened, manual inspection recommended", "reviewed_at": now_iso(), "model": model_name}
+                    return {"decision": "REVIEW",
+                            "reason": "Gemini returned no review candidate; content was not conclusively screened, manual inspection recommended",
+                            "reviewed_at": now_iso(), "model": model_name}
                 text_parts = candidates[0].get("content", {}).get("parts", [])
                 response_text = "\n".join(str(item.get("text", "")) for item in text_parts if item.get("text"))
                 match = re.search(r"\{.*\}", response_text, re.DOTALL)
                 if not match:
-                    return {"decision": "REVIEW", "reason": "Gemini review response was not valid JSON; content was not conclusively screened, manual inspection recommended", "reviewed_at": now_iso(), "model": model_name}
+                    return {"decision": "REVIEW",
+                            "reason": "Gemini review response was not valid JSON; content was not conclusively screened, manual inspection recommended",
+                            "reviewed_at": now_iso(), "model": model_name}
                 try:
                     parsed = json.loads(match.group(0))
                 except json.JSONDecodeError:
-                    return {"decision": "REVIEW", "reason": "Gemini review JSON could not be parsed; content was not conclusively screened, manual inspection recommended", "reviewed_at": now_iso(), "model": model_name}
+                    return {"decision": "REVIEW",
+                            "reason": "Gemini review JSON could not be parsed; content was not conclusively screened, manual inspection recommended",
+                            "reviewed_at": now_iso(), "model": model_name}
                 decision = str(parsed.get("decision", "REVIEW")).upper().strip()
                 if decision not in {"PASS", "REJECT", "REVIEW"}:
                     decision = "REVIEW"
@@ -5912,7 +7462,8 @@ def review_images_for_youtube(
                     "model": model_name,
                     "frames_reviewed": len(usable_paths),
                 }
-                log.info("[Content Safety] %s: %s (%s)", decision, ", ".join(p.name for p in usable_paths), result["reason"][:200])
+                log.info("[Content Safety] %s: %s (%s)", decision, ", ".join(p.name for p in usable_paths),
+                         result["reason"][:200])
                 return result
 
             body_lower = response.text.lower()
@@ -5921,9 +7472,12 @@ def review_images_for_youtube(
             elif response.status_code == 403:
                 _kill_gemini_key(api_key, "content review 403", is_temporary=True, cooldown_minutes=15)
             else:
-                log.warning("[Content Safety] Review API returned HTTP %s: %s", response.status_code, response.text[:300])
+                log.warning("[Content Safety] Review API returned HTTP %s: %s", response.status_code,
+                            response.text[:300])
                 if response.status_code in (400, 404) or "model" in body_lower and "not found" in body_lower:
-                    return {"decision": "REVIEW", "reason": f"Content-review API error HTTP {response.status_code}; content was not conclusively screened, manual inspection recommended", "reviewed_at": now_iso(), "model": model_name}
+                    return {"decision": "REVIEW",
+                            "reason": f"Content-review API error HTTP {response.status_code}; content was not conclusively screened, manual inspection recommended",
+                            "reviewed_at": now_iso(), "model": model_name}
         except requests.exceptions.RequestException as exc:
             if proxy:
                 _put_proxy_on_cooldown(proxy, f"content review {type(exc).__name__}", duration_sec=90)
@@ -5934,10 +7488,13 @@ def review_images_for_youtube(
             _release_proxy(proxy)
         time.sleep(0.8)
 
-    return {"decision": "REVIEW", "reason": "Content-review service unavailable after retries; content was not screened, manual inspection recommended", "reviewed_at": now_iso(), "model": YOUTUBE_CONTENT_REVIEW_MODEL}
+    return {"decision": "REVIEW",
+            "reason": "Content-review service unavailable after retries; content was not screened, manual inspection recommended",
+            "reviewed_at": now_iso(), "model": YOUTUBE_CONTENT_REVIEW_MODEL}
 
 
-def review_image_with_cache(record: dict[str, Any], path: Path, context: str, cache_field: str = "content_safety_review") -> dict[str, Any]:
+def review_image_with_cache(record: dict[str, Any], path: Path, context: str,
+                            cache_field: str = "content_safety_review") -> dict[str, Any]:
     """Reuse a PASS only when the exact same image bytes were previously reviewed."""
     digest = sha256_file(path)
     previous = record.get(cache_field, {})
@@ -5952,10 +7509,12 @@ def review_image_with_cache(record: dict[str, Any], path: Path, context: str, ca
 def review_video_for_youtube(path: Path, context: str = "", temp_dir: Path | None = None) -> dict[str, Any]:
     """Review three representative frames from a generated intro clip."""
     if not ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-        return {"decision": "SKIPPED", "reason": "Content-safety review disabled in configuration", "reviewed_at": now_iso()}
+        return {"decision": "SKIPPED", "reason": "Content-safety review disabled in configuration",
+                "reviewed_at": now_iso()}
     duration = get_duration(path)
     if duration is None or duration <= 0.1:
-        return {"decision": "REVIEW", "reason": "Video duration unavailable; content cannot be screened", "reviewed_at": now_iso()}
+        return {"decision": "REVIEW", "reason": "Video duration unavailable; content cannot be screened",
+                "reviewed_at": now_iso()}
     frame_root = ensure_directory(temp_dir or Path(tempfile.gettempdir()) / "flow_content_safety")
     sample_dir = Path(tempfile.mkdtemp(prefix="review_frames_", dir=str(frame_root)))
     frames: list[Path] = []
@@ -5964,16 +7523,19 @@ def review_video_for_youtube(path: Path, context: str = "", temp_dir: Path | Non
             frame_path = sample_dir / f"frame_{index:02d}.jpg"
             timestamp = min(max(0.0, duration * fraction), max(0.0, duration - 0.05))
             subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(path), "-frames:v", "1", "-q:v", "3", str(frame_path)],
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(path),
+                 "-frames:v", "1", "-q:v", "3", str(frame_path)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35,
             )
             if is_valid_image(frame_path, min_size=100):
                 frames.append(frame_path)
         if len(frames) != len(YOUTUBE_CONTENT_REVIEW_VIDEO_FRAME_FRACTIONS):
-            return {"decision": "REVIEW", "reason": "Could not extract all required intro-video review frames", "reviewed_at": now_iso()}
+            return {"decision": "REVIEW", "reason": "Could not extract all required intro-video review frames",
+                    "reviewed_at": now_iso()}
         return review_images_for_youtube(frames, context=context, media_kind="intro video keyframes")
     except Exception as exc:
-        return {"decision": "REVIEW", "reason": f"Video frame review failed: {type(exc).__name__}: {exc}", "reviewed_at": now_iso()}
+        return {"decision": "REVIEW", "reason": f"Video frame review failed: {type(exc).__name__}: {exc}",
+                "reviewed_at": now_iso()}
     finally:
         shutil.rmtree(sample_dir, ignore_errors=True)
 
@@ -6011,7 +7573,8 @@ def find_similar_channel_scripts(project_folder: Path, current_text: str, max_fi
         except Exception:
             continue
         for candidate in candidates:
-            if candidate.resolve() == (project_folder / candidate.name).resolve() and sibling.resolve() == project_folder.resolve():
+            if candidate.resolve() == (
+                    project_folder / candidate.name).resolve() and sibling.resolve() == project_folder.resolve():
                 continue
             if inspected >= max_files:
                 break
@@ -6039,14 +7602,17 @@ def find_similar_channel_scripts(project_folder: Path, current_text: str, max_fi
     matches.sort(key=lambda item: item["jaccard_5word_shingles"], reverse=True)
     closest = matches[:5]
     highest = closest[0]["jaccard_5word_shingles"] if closest else 0.0
-    status = "POSSIBLE_NEAR_DUPLICATE" if highest >= YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD else ("SIMILARITY_TO_REVIEW" if highest >= 0.60 else "NO_STRONG_MATCH_FOUND")
-    return {"status": status, "threshold": YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD, "files_inspected": inspected, "closest_matches": closest}
+    status = "POSSIBLE_NEAR_DUPLICATE" if highest >= YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD else (
+        "SIMILARITY_TO_REVIEW" if highest >= 0.60 else "NO_STRONG_MATCH_FOUND")
+    return {"status": status, "threshold": YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD, "files_inspected": inspected,
+            "closest_matches": closest}
 
 
 def review_youtube_monetization_text(narration: str, title: str = "", mode: str = "script") -> dict[str, Any]:
     """Ask Gemini for an advisory policy-risk review of narration/title; not a YouTube approval."""
     if not ENABLE_YOUTUBE_MONETIZATION_PREFLIGHT:
-        return {"decision": "SKIPPED", "reason": "Monetization preflight disabled in configuration", "recommendations": []}
+        return {"decision": "SKIPPED", "reason": "Monetization preflight disabled in configuration",
+                "recommendations": []}
 
     prompt = f"""You are a conservative YouTube pre-publication policy and advertiser-suitability reviewer.
 Return ONLY valid JSON with these keys:
@@ -6075,7 +7641,8 @@ Rules for your assessment:
             "decision": "REVIEW",
             "policy_areas": ["review_service_unavailable"],
             "reason": "Gemini did not return a usable response; manual review is recommended.",
-            "recommendations": ["Check the narration, title, thumbnail, generated visuals, and channel-level originality manually."],
+            "recommendations": [
+                "Check the narration, title, thumbnail, generated visuals, and channel-level originality manually."],
             "safer_title_suggestion": "",
             "ai_disclosure_check": "Review YouTube Studio's AI-use setting if the video depicts realistic synthetic scenes that did not occur.",
         }
@@ -6092,9 +7659,11 @@ Rules for your assessment:
             "decision": decision,
             "policy_areas": parsed.get("policy_areas", []) if isinstance(parsed.get("policy_areas", []), list) else [],
             "reason": str(parsed.get("reason", "No reason supplied"))[:1800],
-            "recommendations": parsed.get("recommendations", []) if isinstance(parsed.get("recommendations", []), list) else [],
+            "recommendations": parsed.get("recommendations", []) if isinstance(parsed.get("recommendations", []),
+                                                                               list) else [],
             "safer_title_suggestion": str(parsed.get("safer_title_suggestion", ""))[:300],
-            "ai_disclosure_check": str(parsed.get("ai_disclosure_check", "Review YouTube Studio's AI-use setting when relevant."))[:600],
+            "ai_disclosure_check": str(
+                parsed.get("ai_disclosure_check", "Review YouTube Studio's AI-use setting when relevant."))[:600],
             "reviewed_at": now_iso(),
         }
     except Exception as exc:
@@ -6109,7 +7678,8 @@ Rules for your assessment:
         }
 
 
-def build_youtube_monetization_preflight(project_folder: Path, script_path: Path, text: str, title: str = "") -> dict[str, Any]:
+def build_youtube_monetization_preflight(project_folder: Path, script_path: Path, text: str, title: str = "") -> dict[
+    str, Any]:
     script_review = review_youtube_monetization_text(text, title=title, mode="script and title" if title else "script")
     similarity = find_similar_channel_scripts(project_folder, text)
     report = {
@@ -6127,7 +7697,8 @@ def build_youtube_monetization_preflight(project_folder: Path, script_path: Path
         ],
     }
     if similarity.get("status") == "POSSIBLE_NEAR_DUPLICATE":
-        report["originality_warning"] = "A script in a sibling project is highly similar. Confirm this episode has a genuinely distinct narrative, facts, commentary, and viewer value. Small visual/audio changes alone do not make repetitive content original."
+        report[
+            "originality_warning"] = "A script in a sibling project is highly similar. Confirm this episode has a genuinely distinct narrative, facts, commentary, and viewer value. Small visual/audio changes alone do not make repetitive content original."
     return report
 
 
@@ -6143,9 +7714,9 @@ def save_youtube_monetization_preflight(project_folder: Path, report: dict[str, 
 
 
 def unique_enabled_flow_profiles(
-    profiles: list[dict[str, Any]],
-    *,
-    warn_duplicates: bool = True,
+        profiles: list[dict[str, Any]],
+        *,
+        warn_duplicates: bool = True,
 ) -> list[dict[str, Any]]:
     """Keep one entry per real Chrome user-data directory and CDP port.
 
@@ -6209,7 +7780,7 @@ def unique_enabled_flow_profiles(
         by_port[port] = profile
 
     if warn_duplicates and len(unique) != sum(
-        1 for p in profiles if isinstance(p, dict) and p.get("enabled", True)
+            1 for p in profiles if isinstance(p, dict) and p.get("enabled", True)
     ):
         configured = sum(1 for p in profiles if isinstance(p, dict) and p.get("enabled", True))
         log.warning(
@@ -6275,24 +7846,83 @@ class FlowAccountManager:
         self.generation_attempts_by_target: dict[str, int] = {}
         self.usage_state_path = FLOW_PROFILE_USAGE_STATE_FILE
         self.browser_instance_ids: dict[str, str | None] = {}
+        self._chrome_snapshot_cache_at = 0.0
+        self._chrome_snapshot_cache: dict[str, str | None] = {}
         self.last_project_stop_reason: str | None = None
         self.last_quota_kind: str | None = None
         self._load_persistent_session_usage()
 
-    @staticmethod
-    def _browser_instance_id(profile: dict[str, Any]) -> str | None:
-        """Stable for one running Chrome process; changes after Chrome is reopened."""
-        pids = find_chrome_process_for_port(int(profile["port"]))
-        if not pids:
-            return None
-        tokens = []
-        for pid in pids:
-            try:
-                proc = psutil.Process(pid)
-                tokens.append(f"{pid}@{proc.create_time():.3f}")
-            except Exception:
-                continue
-        return "|".join(sorted(tokens)) or None
+    def _invalidate_chrome_snapshot_cache(self) -> None:
+        self._chrome_snapshot_cache_at = 0.0
+        self._chrome_snapshot_cache = {}
+
+    def _snapshot_chrome_browser_instance_ids(self, force: bool = False) -> dict[str, str | None]:
+        """Read all configured Chrome process identities in one local OS process scan."""
+        now = time.monotonic()
+        if (not force and self._chrome_snapshot_cache_at
+                and now - self._chrome_snapshot_cache_at <= 2.5):
+            return dict(self._chrome_snapshot_cache)
+
+        by_port: dict[int, list[tuple[float, int]]] = {
+            int(profile["port"]): [] for profile in self.profiles
+        }
+        fallback_by_port: dict[int, list[tuple[float, int]]] = {
+            int(profile["port"]): [] for profile in self.profiles
+        }
+        port_to_name = {
+            int(profile["port"]): str(profile["name"]) for profile in self.profiles
+        }
+        markers = {port: f"--remote-debugging-port={port}" for port in by_port}
+
+        # One psutil iteration for every configured profile; no per-profile
+        # process_iter calls, subprocess launches, or CDP/network probes.
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+                try:
+                    info = proc.info
+                    process_name = str(info.get("name") or "").casefold()
+                    if process_name and "chrome" not in process_name:
+                        continue
+                    cmdline = info.get("cmdline") or []
+                    if not cmdline:
+                        continue
+                    joined = " ".join(str(part) for part in cmdline)
+                    for port, marker in markers.items():
+                        if marker in joined:
+                            created = info.get("create_time")
+                            if created is None:
+                                created = proc.create_time()
+                            identity = (float(created), int(info["pid"]))
+                            # Ignore transient renderer/GPU/utility/crashpad children.
+                            has_process_type = any(
+                                str(part).lstrip().startswith("--type=") for part in cmdline
+                            )
+                            if has_process_type:
+                                fallback_by_port[port].append(identity)
+                            else:
+                                by_port[port].append(identity)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, TypeError, ValueError):
+                    continue
+                except Exception:
+                    continue
+        except Exception as exc:
+            log.debug("[Flow Account] Chrome process snapshot failed: %s", exc)
+
+        snapshot = {}
+        for port, name in port_to_name.items():
+            identities = by_port[port]
+            if not identities and fallback_by_port[port]:
+                # Edge case: only child processes were visible for this port.
+                identities = [min(fallback_by_port[port])]
+            tokens = [f"{pid}@{created:.3f}" for created, pid in sorted(identities)]
+            snapshot[name] = "|".join(tokens) or None
+        self._chrome_snapshot_cache = snapshot
+        self._chrome_snapshot_cache_at = time.monotonic()
+        return dict(snapshot)
+
+    def _browser_instance_id(self, profile: dict[str, Any]) -> str | None:
+        """Return the cached identity from the single batched Chrome process snapshot."""
+        return self._snapshot_chrome_browser_instance_ids().get(str(profile["name"]))
 
     def _read_usage_document(self) -> dict[str, Any]:
         try:
@@ -6309,10 +7939,11 @@ class FlowAccountManager:
         except Exception:
             self.round_number = 1
         changed = False
+        process_snapshot = self._snapshot_chrome_browser_instance_ids(force=True)
         for profile in self.profiles:
             name = profile["name"]
             state = self.states[name]
-            current_id = self._browser_instance_id(profile)
+            current_id = process_snapshot.get(name)
             record = records.get(name, {}) if isinstance(records.get(name, {}), dict) else {}
             saved_id = record.get("browser_instance_id")
             # Flow Agent quotas survive Python restarts. Recheck them immediately
@@ -6335,8 +7966,8 @@ class FlowAccountManager:
                 "images": saved_round_images,
                 "videos": saved_round_videos,
                 "exhausted": (
-                    saved_round_images >= FLOW_SESSION_IMAGE_LIMIT
-                    and saved_round_videos >= FLOW_SESSION_VIDEO_LIMIT
+                        saved_round_images >= FLOW_SESSION_IMAGE_LIMIT
+                        and saved_round_videos >= FLOW_SESSION_VIDEO_LIMIT
                 ),
             }
             self.browser_instance_ids[name] = current_id
@@ -6377,13 +8008,18 @@ class FlowAccountManager:
                     "last_error": state.last_error[:500] if state.status == "QUOTA_LIMIT" else "",
                     "updated_at": now_iso(),
                 }
-            atomic_write_json(self.usage_state_path, {"schema": 2, "round_number": self.round_number, "profiles": records, "updated_at": now_iso()})
+            atomic_write_json(self.usage_state_path,
+                              {"schema": 2, "round_number": self.round_number, "profiles": records,
+                               "updated_at": now_iso()})
         except Exception as exc:
             log.warning("[Flow Account] Не удалось сохранить счётчики сессии: %s", exc)
 
-    def refresh_browser_session_identity(self, profile: dict[str, Any]) -> None:
+    def refresh_browser_session_identity(
+            self, profile: dict[str, Any], process_snapshot: dict[str, str | None] | None = None
+    ) -> None:
         name = profile["name"]
-        current_id = self._browser_instance_id(profile)
+        snapshot = process_snapshot if process_snapshot is not None else self._snapshot_chrome_browser_instance_ids()
+        current_id = snapshot.get(name)
         prior_id = self.browser_instance_ids.get(name)
         if current_id != prior_id:
             state = self.states[name]
@@ -6436,15 +8072,15 @@ class FlowAccountManager:
     def session_limit_reached(self, profile_name: str) -> bool:
         """True only after BOTH media-specific limits have been reached."""
         return (
-            self.media_quota_reached(profile_name, "image")
-            and self.media_quota_reached(profile_name, "video")
+                self.media_quota_reached(profile_name, "image")
+                and self.media_quota_reached(profile_name, "video")
         )
 
     def available_profiles(self, kind: str | None = None) -> list[dict[str, Any]]:
-        result=[]
-        now=time.time()
+        result = []
+        now = time.time()
         for profile in self.profiles:
-            state=self.states[profile["name"]]
+            state = self.states[profile["name"]]
             if state.paused_until > now:
                 continue
             if state.status not in {"READY", "WORKING"}:
@@ -6463,25 +8099,35 @@ class FlowAccountManager:
     async def choose_profile(self, kind: str, preferred: str | None = None) -> dict[str, Any]:
         async with self.lock:
             now = time.time()
-            # Recover cooldown states after their timer has expired.
+            # Expired cooldowns are pure in-memory state transitions. They must not
+            # trigger process enumeration for every configured Chrome profile.
             for configured_profile in self.profiles:
-                self.refresh_browser_session_identity(configured_profile)
                 state = self.states[configured_profile["name"]]
                 if state.status == "PAUSED" and state.paused_until <= now:
                     state.status = "READY"
                     state.last_error = ""
 
-            # Keep the currently active browser until it reaches its limit.
+            # Fast path: while the active profile remains eligible, refresh only its
+            # process identity. This is backed by a 2.5s batched snapshot cache.
             if self.active_profile_name:
                 active = self.profile_by_name(self.active_profile_name)
+                self.refresh_browser_session_identity(active)
+                active_state = self.states[self.active_profile_name]
                 if (
-                    self.can_do(active, kind)
-                    and not self.media_quota_reached(self.active_profile_name, kind)
-                    and self.states[self.active_profile_name].paused_until <= time.time()
-                    and self.states[self.active_profile_name].status in {"READY", "WORKING"}
+                        self.can_do(active, kind)
+                        and not self.media_quota_reached(self.active_profile_name, kind)
+                        and active_state.paused_until <= now
+                        and active_state.status in {"READY", "WORKING"}
                 ):
-                    self.states[self.active_profile_name].status = "WORKING"
+                    active_state.status = "WORKING"
                     return active
+
+            # We are switching away from the active profile (or have no active one).
+            # Reconcile all identities from ONE process snapshot before quota selection,
+            # preserving restart counter resets and persistent round_usage quotas.
+            process_snapshot = self._snapshot_chrome_browser_instance_ids()
+            for configured_profile in self.profiles:
+                self.refresh_browser_session_identity(configured_profile, process_snapshot)
 
             candidates = self.available_profiles(kind)
             if not candidates:
@@ -6491,9 +8137,10 @@ class FlowAccountManager:
                 eligible = [
                     p for p in self.profiles
                     if self.can_do(p, kind)
-                    and self.states[p["name"]].paused_until <= now
-                    and self.states[p["name"]].status in {"READY", "WORKING"}
+                       and self.states[p["name"]].paused_until <= now
+                       and self.states[p["name"]].status in {"READY", "WORKING"}
                 ]
+
                 def quota_consumed(profile: dict[str, Any]) -> bool:
                     return self.media_quota_reached(profile["name"], kind)
 
@@ -6510,20 +8157,23 @@ class FlowAccountManager:
                         )
                         usage[kind + "s"] = 0
                         usage["exhausted"] = (
-                            int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
-                            and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
+                                int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
+                                and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
                         )
                         # Close browser sessions before reusing this media allowance.
                         try:
-                            active_controller_profile = getattr(getattr(self.active_controller, "profile", None), "get", lambda *_: None)("name")
+                            active_controller_profile = getattr(getattr(self.active_controller, "profile", None), "get",
+                                                                lambda *_: None)("name")
                             if self.active_controller is not None and active_controller_profile == name:
                                 await self.active_controller.disconnect(close_chrome=True)
+                                self._invalidate_chrome_snapshot_cache()
                                 self.active_controller = None
                                 self.active_profile_name = None
                             else:
                                 await asyncio.to_thread(close_chrome_profile_process, profile)
                         except Exception as exc:
-                            log.warning("[Flow Round] Не удалось штатно закрыть профиль %s при завершении круга: %s", name, exc)
+                            log.warning("[Flow Round] Не удалось штатно закрыть профиль %s при завершении круга: %s",
+                                        name, exc)
                         state.session_images = 0
                         state.session_videos = 0
                         state.status = "READY"
@@ -6618,15 +8268,16 @@ class FlowAccountManager:
                         preferred, chosen["name"],
                     )
 
+            self.refresh_browser_session_identity(chosen, process_snapshot)
             self.active_profile_name = chosen["name"]
             self.states[chosen["name"]].status = "WORKING"
             return chosen
 
     def mark_done(self, profile_name: str, kind: str) -> bool:
-        state=self.states[profile_name]
-        state.status="READY"
-        state.failures=0
-        state.last_error=""
+        state = self.states[profile_name]
+        state.status = "READY"
+        state.failures = 0
+        state.last_error = ""
         state.jobs_done += 1
         usage = self.round_usage.setdefault(profile_name, {"images": 0, "videos": 0, "exhausted": False})
         if kind == "image":
@@ -6638,8 +8289,8 @@ class FlowAccountManager:
             state.session_videos += 1
             usage["videos"] = int(usage.get("videos", 0)) + 1
         usage["exhausted"] = (
-            int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
-            and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
+                int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
+                and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
         )
         used_for_kind = self.media_quota_used(profile_name, kind)
         limit_for_kind = self.media_quota_limit(kind)
@@ -6654,23 +8305,23 @@ class FlowAccountManager:
         return quota_reached
 
     def mark_technical_error(self, profile_name: str, error: str) -> None:
-        state=self.states[profile_name]
-        state.status="READY"
+        state = self.states[profile_name]
+        state.status = "READY"
         state.failures += 1
-        state.last_error=error
+        state.last_error = error
         log.warning(
             "[Flow Account] %s technical failure #%s: %s",
             profile_name, state.failures, error[:180],
         )
         if state.failures >= 3:
-            state.paused_until=time.time()+180
-            state.status="PAUSED"
+            state.paused_until = time.time() + 180
+            state.status = "PAUSED"
 
     def mark_policy_block(self, profile_name: str, reason: str) -> None:
-        state=self.states[profile_name]
-        state.status="CHALLENGE"
-        state.last_error=reason
-        state.paused_until=time.time()+3600
+        state = self.states[profile_name]
+        state.status = "CHALLENGE"
+        state.last_error = reason
+        state.paused_until = time.time() + 3600
         state.quota_detected_at = 0.0
         state.quota_next_probe_at = 0.0
         self._save_persistent_session_usage()
@@ -6696,13 +8347,13 @@ class FlowAccountManager:
         )
 
     def mark_quota(self, profile_name: str, reason: str) -> None:
-        state=self.states[profile_name]
+        state = self.states[profile_name]
         if state.status != "QUOTA_LIMIT" or not state.quota_detected_at:
             state.quota_detected_at = time.time()
-        state.status="QUOTA_LIMIT"
-        state.last_error=reason
-        state.paused_until=0.0  # quota expiry is detected by checking Flow's own banner, not a guessed cooldown
-        state.quota_next_probe_at=time.time()+FLOW_QUOTA_RECHECK_INTERVAL_SECONDS
+        state.status = "QUOTA_LIMIT"
+        state.last_error = reason
+        state.paused_until = 0.0  # quota expiry is detected by checking Flow's own banner, not a guessed cooldown
+        state.quota_next_probe_at = time.time() + FLOW_QUOTA_RECHECK_INTERVAL_SECONDS
         self._save_persistent_session_usage()
         log.warning(
             "[Flow Account] %s исключён из генерации из-за лимита Flow Agent; следующая проверка сброса лимита примерно через %s мин.",
@@ -6715,7 +8366,7 @@ class FlowAccountManager:
         due = [
             p for p in self.profiles
             if self.states[p["name"]].status == "QUOTA_LIMIT"
-            and (force or self.states[p["name"]].quota_next_probe_at <= now)
+               and (force or self.states[p["name"]].quota_next_probe_at <= now)
         ]
         recovered: list[str] = []
         for profile in due:
@@ -6725,6 +8376,7 @@ class FlowAccountManager:
             log.info("[Flow Quota Check] Проверяю, снял ли Flow лимит с %s (без отправки промпта).", name)
             try:
                 await controller.connect(profile)
+                self._invalidate_chrome_snapshot_cache()
                 # A freshly opened Flow page can briefly be blank or only partially hydrated.
                 # Do not declare a quota cleared merely because its banner was absent on the
                 # first DOM snapshot. Recheck the banner repeatedly and require the Agent editor
@@ -6758,7 +8410,8 @@ class FlowAccountManager:
                 self.mark_suspicious_activity(name, str(exc))
             except FlowPolicyBlockError as exc:
                 self.mark_policy_block(name, str(exc))
-                log.warning("[Flow Quota Check] %s требует проверки/подтверждения; не использую его для генерации.", name)
+                log.warning("[Flow Quota Check] %s требует проверки/подтверждения; не использую его для генерации.",
+                            name)
             except Exception as exc:
                 # A network/CDP failure is not evidence that the quota cleared.
                 state.status = "QUOTA_LIMIT"
@@ -6783,12 +8436,14 @@ class FlowAccountManager:
                     await controller.disconnect(close_chrome=True)
                 except Exception:
                     pass
+                self._invalidate_chrome_snapshot_cache()
                 # connect() can fail before assigning controller.profile even if it
                 # launched Chrome; ensure the quarantined browser is closed either way.
                 try:
                     await asyncio.to_thread(close_chrome_profile_process, profile)
                 except Exception:
                     pass
+                self._invalidate_chrome_snapshot_cache()
         return recovered
 
     async def wait_for_quota_reset(self, playwright, kind: str) -> bool:
@@ -6814,8 +8469,8 @@ class FlowAccountManager:
                 eligible = [
                     p for p in self.profiles
                     if self.can_do(p, kind)
-                    and self.states[p["name"]].status in {"READY", "WORKING"}
-                    and self.states[p["name"]].paused_until <= now
+                       and self.states[p["name"]].status in {"READY", "WORKING"}
+                       and self.states[p["name"]].paused_until <= now
                 ]
                 if eligible:
                     return True
@@ -6839,7 +8494,7 @@ class FlowAccountManager:
             await asyncio.sleep(max(1.0, min(60.0, next_probe - now if next_probe > now else 1.0)))
 
     def snapshot(self) -> dict[str, Any]:
-        return {name: asdict(state) for name,state in self.states.items()}
+        return {name: asdict(state) for name, state in self.states.items()}
 
 
 # ============================================================================
@@ -6850,63 +8505,219 @@ class FlowAccountManager:
 def cdp_alive(port: int) -> bool:
     try:
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/json/version",
-            timeout=2,
+                f"http://127.0.0.1:{port}/json/version",
+                timeout=2,
         ) as response:
             return response.status == 200
     except Exception:
         return False
 
 
+def _normalize_chrome_profile_path(value: str | Path) -> str:
+    """Normalize Windows user-data paths for exact command-line identity checks."""
+    raw = str(value or "").strip().strip('"').replace("/", "\\")
+    return ntpath.normcase(ntpath.normpath(raw)).rstrip("\\")
+
+
+def _is_chrome_executable_name(name: str) -> bool:
+    basename = ntpath.basename(str(name or "")).casefold()
+    return basename in {"chrome.exe", "chrome"}
+
+
+def _chrome_cmdline_matches_profile(
+        cmdline: list[str] | tuple[str, ...],
+        user_data_dir: str | Path | None = None,
+        port: int | None = None,
+) -> bool:
+    """Match only an exact --user-data-dir value or exact CDP port argument."""
+    expected_dir = _normalize_chrome_profile_path(user_data_dir) if user_data_dir else ""
+    expected_port = int(port) if port is not None else None
+    actual_dir = ""
+    actual_port = None
+    args = [str(value).strip().strip('"') for value in (cmdline or [])]
+    for index, arg in enumerate(args):
+        lowered = arg.casefold()
+        if lowered.startswith("--user-data-dir="):
+            actual_dir = _normalize_chrome_profile_path(arg.split("=", 1)[1])
+        elif lowered == "--user-data-dir" and index + 1 < len(args):
+            actual_dir = _normalize_chrome_profile_path(args[index + 1])
+        elif lowered.startswith("--remote-debugging-port="):
+            try:
+                actual_port = int(arg.split("=", 1)[1])
+            except (TypeError, ValueError):
+                actual_port = None
+    return bool(
+        (expected_dir and actual_dir == expected_dir)
+        or (expected_port is not None and actual_port == expected_port)
+    )
+
+
 def find_chrome_process_for_port(port: int) -> list[int]:
-    pids = []
-    marker = f"--remote-debugging-port={port}"
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            cmdline = proc.info.get("cmdline") or []
-            if any(marker in str(part) for part in cmdline):
-                pids.append(int(proc.info["pid"]))
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            if _chrome_cmdline_matches_profile(info.get("cmdline") or [], port=port):
+                pids.append(int(info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
         except Exception:
-            pass
+            continue
     return pids
 
 
 def find_chrome_process_for_profile(user_data_dir: str | Path) -> list[int]:
-    target = str(Path(user_data_dir)).replace("/", "\\").rstrip("\\").lower()
     pids: list[int] = []
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            cmdline = proc.info.get("cmdline") or []
-            joined = " ".join(str(part) for part in cmdline).replace("/", "\\").lower()
-            if target and target in joined:
-                pids.append(int(proc.info["pid"]))
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            if _chrome_cmdline_matches_profile(info.get("cmdline") or [], user_data_dir=user_data_dir):
+                pids.append(int(info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
         except Exception:
-            pass
+            continue
     return pids
 
 
-def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0) -> None:
-    """Close this dedicated Chrome profile gracefully to avoid crash-restore prompts."""
-    port = int(profile["port"])
-    root_pids = set(find_chrome_process_for_port(port))
-    if not root_pids:
-        root_pids.update(find_chrome_process_for_profile(profile["user_data_dir"]))
-    if not root_pids:
-        return
+def get_chrome_quic_mode_for_profile(profile: dict[str, Any]) -> str:
+    """Detect the active QUIC mode from the process args and legacy V80 profile state."""
+    for pid in find_chrome_process_for_port(int(profile["port"])):
+        try:
+            args = [str(arg).casefold().split("=", 1)[0] for arg in psutil.Process(pid).cmdline()]
+            if "--disable-quic" in args:
+                return "disabled"
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
 
-    # First ask visible Chrome windows to close normally (WM_CLOSE). Terminating
-    # Chrome's process tree directly marks the session as crashed on next start.
+    # V80 could persist Disabled in Local State. Detect that old setting so the
+    # first V81 recovery switches away from it instead of applying Disabled twice.
+    local_state_path = Path(profile["user_data_dir"]) / "Local State"
+    try:
+        if local_state_path.is_file():
+            state = json.loads(local_state_path.read_text(encoding="utf-8"))
+            experiments = ((state.get("browser") or {}).get("enabled_labs_experiments") or [])
+            if isinstance(experiments, list) and "enable-quic@2" in experiments:
+                return "disabled"
+    except Exception as exc:
+        log.debug("[Chrome QUIC] Не удалось прочитать legacy QUIC state профиля %s: %s",
+                  profile.get("name", "?"), str(exc)[:160])
+
+    # Normal launch is Chrome Default: no command-line or legacy Local State override.
+    return "default"
+
+
+def clear_legacy_chrome_quic_flag_override(user_data_dir: str | Path) -> bool:
+    """Remove only the stale QUIC lab entry left by V80, preserving every other setting."""
+    local_state_path = Path(user_data_dir) / "Local State"
+    if not local_state_path.is_file():
+        return False
+
+    try:
+        state = json.loads(local_state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось прочитать Chrome Local State для QUIC Default: {exc}") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("Chrome Local State должен содержать JSON-объект.")
+
+    browser = state.get("browser")
+    if not isinstance(browser, dict):
+        return False
+    experiments = browser.get("enabled_labs_experiments")
+    if experiments is None:
+        return False
+    if not isinstance(experiments, list):
+        raise RuntimeError("browser.enabled_labs_experiments в Chrome Local State имеет неожиданный тип.")
+
+    preserved = [
+        item for item in experiments
+        if not (isinstance(item, str) and item.startswith("enable-quic@"))
+    ]
+    if len(preserved) == len(experiments):
+        return False
+
+    browser["enabled_labs_experiments"] = preserved
+    temp_path = local_state_path.with_name(local_state_path.name + ".quic.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(local_state_path))
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    log.info("[Chrome QUIC] Удалён только устаревший V80 override из Local State: %s", local_state_path)
+    return True
+
+
+def _chrome_processes_for_profile(profile: dict[str, Any]) -> list[psutil.Process]:
+    """Collect Chrome processes for exactly one configured user-data directory/CDP port."""
+    user_data_dir = profile.get("user_data_dir")
+    port = int(profile["port"])
+    matched: dict[int, psutil.Process] = {}
+    root_processes: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            info = proc.info
+            if not _is_chrome_executable_name(info.get("name", "")):
+                continue
+            cmdline = info.get("cmdline") or []
+            if not _chrome_cmdline_matches_profile(cmdline, user_data_dir=user_data_dir, port=port):
+                continue
+            matched[int(info["pid"])] = proc
+            if not any(str(part).lstrip().casefold().startswith("--type=") for part in cmdline):
+                root_processes.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError):
+            continue
+        except Exception:
+            continue
+
+    # Chrome renderer/GPU/utility children may inherit only the browser process tree.
+    # Include only chrome.exe descendants of the exact profile root, never other apps.
+    for root in root_processes:
+        try:
+            for child in root.children(recursive=True):
+                try:
+                    if _is_chrome_executable_name(child.name()):
+                        matched[int(child.pid)] = child
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+    return list(matched.values())
+
+
+def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0) -> int:
+    """Close only Chrome processes whose exact profile path or CDP port matches."""
+    processes = _chrome_processes_for_profile(profile)
+    if not processes:
+        if cdp_alive(int(profile["port"])):
+            raise RuntimeError(
+                f"Chrome CDP {profile['port']} still responds for profile {profile.get('name', '?')}; "
+                "refusing to edit Local State before process shutdown."
+            )
+        return 0
+    stopped_count = len(processes)
+    target_pids = {int(proc.pid) for proc in processes}
+
+    # Ask windows owned by this profile to close before terminating its process tree.
     if os.name == "nt":
         try:
             user32 = ctypes.windll.user32
             WM_CLOSE = 0x0010
-            tree_pids = set(root_pids)
-            for pid in list(root_pids):
-                try:
-                    tree_pids.update(child.pid for child in psutil.Process(pid).children(recursive=True))
-                except Exception:
-                    pass
-
             handles = []
             EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -6914,7 +8725,7 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0)
                 try:
                     pid = ctypes.c_ulong()
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    if int(pid.value) in tree_pids and user32.IsWindowVisible(hwnd):
+                    if int(pid.value) in target_pids and user32.IsWindowVisible(hwnd):
                         handles.append(hwnd)
                 except Exception:
                     pass
@@ -6926,43 +8737,41 @@ def close_chrome_profile_process(profile: dict[str, Any], timeout: float = 18.0)
                     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 except Exception:
                     pass
-        except Exception as e:
-            log.warning("[Chrome] Не удалось отправить WM_CLOSE для %s: %s", profile["name"], e)
+        except Exception as exc:
+            log.warning("[Chrome] WM_CLOSE не удалось отправить профилю %s: %s", profile.get("name", "?"), exc)
 
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        roots_alive = [pid for pid in root_pids if psutil.pid_exists(pid)]
-        if not roots_alive and not cdp_alive(port):
-            log.info("🧹 [Chrome] Профиль %s штатно закрыт", profile["name"])
-            return
-        time.sleep(0.25)
-
-    # Fallback only if a graceful window close did not work.
-    log.warning(
-        "[Chrome] Профиль %s не закрылся штатно за %.0fs; применяем аварийное завершение",
-        profile["name"], timeout,
-    )
-    processes = []
-    for pid in root_pids:
-        try:
-            proc = psutil.Process(pid)
-            processes.append(proc)
-            processes.extend(proc.children(recursive=True))
-        except Exception:
-            pass
-    unique = {proc.pid: proc for proc in processes}
-    for proc in unique.values():
+    # Preserve the existing graceful-close window used by normal profile rotation;
+    # only terminate after Chrome has had its full shutdown/Local State flush interval.
+    grace = max(0.0, float(timeout))
+    _, alive = psutil.wait_procs(processes, timeout=grace)
+    for proc in alive:
         try:
             proc.terminate()
-        except Exception:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    _, alive = psutil.wait_procs(list(unique.values()), timeout=3.0)
+    _, alive = psutil.wait_procs(alive, timeout=10.0)
     for proc in alive:
         try:
             proc.kill()
-        except Exception:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    log.info("🧹 [Chrome] Профиль %s остановлен", profile["name"])
+    _, still_alive = psutil.wait_procs(alive, timeout=3.0)
+
+    remaining = _chrome_processes_for_profile(profile)
+    cdp_still_alive = cdp_alive(int(profile["port"]))
+    if still_alive or remaining or cdp_still_alive:
+        remaining_pids = sorted({int(proc.pid) for proc in remaining} | {int(proc.pid) for proc in still_alive})
+        raise RuntimeError(
+            f"Chrome profile {profile.get('name', '?')} did not fully stop after terminate/kill: "
+            f"pids={remaining_pids[:12]}, cdp_alive={cdp_still_alive}"
+        )
+
+    log.info(
+        "[Chrome] Профиль %s закрыт; завершено процессов chrome.exe=%s.",
+        profile.get("name", "?"), stopped_count,
+    )
+    return stopped_count
+
 
 def _calculate_flow_window_position(work_area: tuple[int, int, int, int]) -> tuple[int, int]:
     """Calculate the Chrome position while leaving its draggable top strip visible."""
@@ -7039,7 +8848,11 @@ def configure_chrome_suppress_prompts_policy() -> bool:
         return False
 
 
-def launch_chrome_profile(profile: dict[str, Any]) -> None:
+def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -> None:
+    quic_mode = str(quic_mode or "default").strip().casefold()
+    if quic_mode not in {"default", "disabled"}:
+        raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
+
     user_data_dir = Path(profile["user_data_dir"])
     user_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -7048,6 +8861,11 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
 
     # Apply current-user Chrome policies before the browser process is created.
     configure_chrome_suppress_prompts_policy()
+
+    if quic_mode == "default":
+        # Clean a possible persistent Disabled flag left by the former V80 code.
+        # No other Chrome experiments/settings are changed.
+        clear_legacy_chrome_quic_flag_override(user_data_dir)
 
     port = int(profile["port"])
     proxy_port = get_flow_proxy_port(profile)
@@ -7066,6 +8884,10 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
         "--disable-session-crashed-bubble",
         "--hide-crash-restore-bubble",
     ]
+    if quic_mode == "disabled":
+        # Chromium's --disable-quic is the restart-safe equivalent of setting
+        # chrome://flags/#enable-quic to Disabled. Default is no override.
+        cmd.append("--disable-quic")
     if proxy_port:
         cmd.extend([
             f"--proxy-server=http://127.0.0.1:{proxy_port}",
@@ -7082,6 +8904,11 @@ def launch_chrome_profile(profile: dict[str, Any]) -> None:
         FLOW_WINDOW_WIDTH,
         FLOW_WINDOW_HEIGHT,
         FLOW_WINDOW_OFFSCREEN_MODE,
+    )
+    log.info(
+        "[Chrome QUIC] Профиль %s запускается в режиме %s%s.",
+        profile["name"], quic_mode.upper(),
+        " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
     )
 
     subprocess.Popen(
@@ -7222,6 +9049,11 @@ class FlowController:
         # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
         # If the same card returns, let the normal retry/profile failover handle it.
         self._flow_generic_error_recovery_used = False
+        self._flow_quic_toggle_attempts_used = 0
+        self._flow_quic_extra_attempt_limit = 0
+        self._flow_quic_extra_attempts_granted = 0
+        self._flow_quic_mode_active = "default"
+        self._flow_quic_recovery_modes_for_target = FLOW_QUIC_RECOVERY_MODES
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -7295,13 +9127,19 @@ class FlowController:
             f"{FLOW_PAGE_NAVIGATION_ATTEMPTS} попыток; current_url={current_url}{detail}"
         )
 
-    async def connect(self, profile: dict[str, Any]) -> None:
+    async def connect(
+        self, profile: dict[str, Any], quic_mode: str = "default",
+        restore_url: str | None = None, cdp_timeout: int = 35,
+    ) -> None:
+        self.account_manager._invalidate_chrome_snapshot_cache()
         port = int(profile["port"])
         profile_name = profile["name"]
         user_data_dir = profile["user_data_dir"]
 
         if not cdp_alive(port):
-            running_pids = find_chrome_process_for_profile(user_data_dir)
+            running_pids = find_chrome_process_for_port(port)
+            if not running_pids:
+                running_pids = find_chrome_process_for_profile(user_data_dir)
             if running_pids:
                 raise FlowTechnicalError(
                     f"Профиль {profile_name} уже открыт (PID {running_pids[0]}), "
@@ -7311,9 +9149,12 @@ class FlowController:
             if not AUTO_LAUNCH_CHROME:
                 raise FlowTechnicalError(f"CDP {port} недоступен и AUTO_LAUNCH_CHROME=False")
 
-            launch_chrome_profile(profile)
-            if not wait_for_cdp(port, 35):
-                raise FlowTechnicalError(f"Chrome {profile_name} не поднял CDP {port}")
+            launch_chrome_profile(profile, quic_mode=quic_mode)
+            self.account_manager._invalidate_chrome_snapshot_cache()
+            if not wait_for_cdp(port, max(1, int(cdp_timeout))):
+                raise FlowTechnicalError(
+                    f"Chrome {profile_name} не поднял CDP {port} за {max(1, int(cdp_timeout))}s"
+                )
 
         try:
             self.browser = await self.playwright.chromium.connect_over_cdp(
@@ -7323,7 +9164,32 @@ class FlowController:
             raise FlowTechnicalError(f"CDP connect {profile_name}: {e}") from e
 
         self.profile = profile
+        self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
         context = self.browser.contexts[0]
+
+        # A QUIC recovery restart should return to the exact project URL that
+        # produced the error, not open whichever project happens to be first.
+        if restore_url and "flow.google.com" in str(restore_url).casefold():
+            flow_pages = [p for p in context.pages if "flow.google.com" in p.url.casefold() and not p.is_closed()]
+            usable_pages = [p for p in context.pages if not p.is_closed()]
+            self.page = flow_pages[-1] if flow_pages else (
+                usable_pages[0] if usable_pages else await context.new_page()
+            )
+            if str(self.page.url or "") != restore_url:
+                await self.page.goto(
+                    restore_url,
+                    wait_until="commit",
+                    timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+                )
+            if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
+                raise FlowTechnicalError(
+                    f"Chrome recovery: не удалось восстановить исходную вкладку Flow {restore_url!r}."
+                )
+            await asyncio.sleep(2)
+            await self.check_for_block_or_quota()
+            move_profile_window_to_target(port)
+            log.info("[Chrome] Восстановлена исходная вкладка Flow: %s", self.page.url)
+            return
 
         flow_pages = [p for p in context.pages if "flow.google.com" in p.url.lower()]
 
@@ -7391,22 +9257,29 @@ class FlowController:
         await self.check_for_block_or_quota()
         move_profile_window_to_target(port)
 
-    async def disconnect(self, close_chrome: bool = False) -> None:
+    async def disconnect(self, close_chrome: bool = False) -> int:
         profile = self.profile
         browser = self.browser
+        stopped_processes = 0
 
         self.browser = None
         self.page = None
         self.profile = None
 
+        # Detach Playwright/CDP before touching Chrome processes or Local State.
         if browser is not None:
             try:
                 await browser.close()
             except Exception:
                 pass
+            self.account_manager._invalidate_chrome_snapshot_cache()
 
         if close_chrome and profile is not None:
-            await asyncio.to_thread(close_chrome_profile_process, profile)
+            stopped_processes = int(
+                await asyncio.to_thread(close_chrome_profile_process, profile) or 0
+            )
+            self.account_manager._invalidate_chrome_snapshot_cache()
+        return stopped_processes
 
     async def body_text(self) -> str:
         try:
@@ -7483,7 +9356,8 @@ class FlowController:
                                 continue
                             label = re.sub(
                                 r"\s+", " ",
-                                (await button.inner_text(timeout=700) or await button.get_attribute("aria-label") or "").strip(),
+                                (await button.inner_text(timeout=700) or await button.get_attribute(
+                                    "aria-label") or "").strip(),
                             )
                             # Normalize accents/case before matching labels such as Polish
                             # "Odrzuć wszystkie" and Spanish "Rechazar todas".
@@ -7613,8 +9487,8 @@ class FlowController:
                         return control
                     # In the known Flow component, the button wrapper carries this class.
                     for selector in (
-                        'xpath=ancestor::*[contains(@class,"create-session-button")][1]',
-                        "xpath=..",
+                            'xpath=ancestor::*[contains(@class,"create-session-button")][1]',
+                            "xpath=..",
                     ):
                         try:
                             candidate = label.locator(selector)
@@ -7725,12 +9599,12 @@ class FlowController:
 
         existing = registry.get(profile_name)
         if (
-            isinstance(existing, dict)
-            and str(existing.get("ui_version", "")) == FLOW_NEW_SESSION_UI_VERSION
-            and (
+                isinstance(existing, dict)
+                and str(existing.get("ui_version", "")) == FLOW_NEW_SESSION_UI_VERSION
+                and (
                 not FLOW_NEW_SESSION_PER_BROWSER_OPEN
                 or str(existing.get("browser_instance_id", "")) == browser_identity
-            )
+        )
         ):
             log.info(
                 "[Flow Session] %s: History/Create new session уже обработан для этого Chrome (%s); пропускаю повторный клик.",
@@ -7801,8 +9675,87 @@ class FlowController:
         )
         return cleared, preserved
 
+    async def _recover_with_quic_toggle(self, kind: str, attempt_number: int) -> tuple[str, int]:
+        """Restart only this Flow profile with a command-line QUIC mode override."""
+        profile = dict(self.profile or {})
+        if not profile or not profile.get("user_data_dir") or not profile.get("port"):
+            raise FlowTechnicalError("QUIC recovery: активный Chrome profile не определён.")
+
+        recovery_modes = tuple(getattr(
+            self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES
+        ))
+        mode_index = int(attempt_number) - 1
+        if mode_index < 0 or mode_index >= len(recovery_modes):
+            raise FlowTechnicalError(
+                f"QUIC recovery: попытка {attempt_number} вне списка режимов {recovery_modes!r}."
+            )
+        quic_mode = str(recovery_modes[mode_index]).casefold()
+        if quic_mode not in {"disabled", "default"}:
+            raise FlowTechnicalError(f"QUIC recovery: неизвестный режим {quic_mode!r}.")
+        if not AUTO_LAUNCH_CHROME:
+            raise FlowTechnicalError(
+                "QUIC recovery требует перезапуска Chrome, но AUTO_LAUNCH_CHROME=False."
+            )
+
+        profile_name = str(profile.get("name", "unknown"))
+        previous_url = str(getattr(self.page, "url", "") or "")
+        if "flow.google.com" not in previous_url.casefold():
+            previous_url = ""
+
+        log.warning(
+            "[Flow QUIC Recovery] Профиль %s: перезапуск %s/%s с QUIC=%s%s после повторной общей ошибки Flow.",
+            profile_name, attempt_number, len(recovery_modes), quic_mode.upper(),
+            " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
+        )
+        stopped_processes = await self.disconnect(close_chrome=True)
+        # Allow Windows/Chrome to finish releasing the profile before relaunch.
+        await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
+
+        try:
+            # connect() reuses normal startup/CDP readiness and restores the exact
+            # project URL, avoiding an unrelated project-list click after restart.
+            await self.connect(
+                profile,
+                quic_mode=quic_mode,
+                restore_url=previous_url or None,
+                cdp_timeout=FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS,
+            )
+        except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+            raise
+        except Exception:
+            # Do not leave a partially-started Chrome process holding this profile.
+            if self.profile is None:
+                try:
+                    await asyncio.to_thread(close_chrome_profile_process, profile)
+                except Exception:
+                    pass
+            raise
+
+        # Record the actual process state after CDP attach, not merely the requested mode.
+        self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
+        await self._dismiss_flow_cookie_consent("after Chrome QUIC restart")
+        await self.ensure_mode("Video" if kind == "video" else "Image")
+        await self.check_for_block_or_quota()
+        self.account_manager.refresh_browser_session_identity(profile)
+        self.account_manager._invalidate_chrome_snapshot_cache()
+
+        # A new Chrome process needs a new project-scoped Agent session identity.
+        current_project_state = getattr(self.account_manager, "current_project_state", None)
+        if current_project_state is not None:
+            await self.ensure_new_agent_session_for_project(current_project_state)
+        else:
+            await self.start_new_agent_session()
+
+        log.info(
+            "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; активный QUIC=%s; "
+            "повторная отправка %s пойдёт штатным циклом с повторной загрузкой референсов.",
+            profile_name, self._flow_quic_mode_active.upper(), kind,
+        )
+        return self._flow_quic_mode_active, stopped_processes
+
+
     async def _recover_from_generic_flow_error(
-        self, kind: str, marker: str, cooldown_seconds: float = 0.0,
+            self, kind: str, marker: str, cooldown_seconds: float = 0.0,
     ) -> None:
         """Recover a Flow transient/throttling error without wiping Google sign-in."""
         is_rate_limit = "rate limit" in str(marker).casefold() or cooldown_seconds > 0
@@ -7810,8 +9763,44 @@ class FlowController:
         if self._flow_generic_error_recovery_used:
             if is_rate_limit:
                 await asyncio.to_thread(rotate_adguard_windows_vpn, f"repeat {marker}")
+                raise FlowGenerationFailedError(
+                    f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
+                )
+
+            profile_name = str((self.profile or {}).get("name", "unknown"))
+            if (
+                ENABLE_FLOW_QUIC_TOGGLE_RECOVERY
+                and should_use_flow_quic_toggle_recovery(marker)
+                and self._flow_quic_toggle_attempts_used < min(
+                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                    max(0, int(self._flow_quic_extra_attempt_limit)),
+                )
+            ):
+                self._flow_quic_toggle_attempts_used += 1
+                quic_attempt = self._flow_quic_toggle_attempts_used
+                recovery_modes = getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES)
+                selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
+                log.warning(
+                    "[Flow QUIC Recovery] %s: проверяю режим %s (%s/%s).",
+                    profile_name, str(selected_mode).upper(), quic_attempt, len(recovery_modes),
+                )
+                try:
+                    await self._recover_with_quic_toggle(kind, quic_attempt)
+                except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+                    raise
+                except Exception as exc:
+                    raise FlowGenerationFailedError(
+                        f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} failed for "
+                        f"{profile_name}: {exc}"
+                    ) from exc
+                self._flow_quic_extra_attempts_granted += 1
+                raise FlowQuicRecoveryRetry(
+                    f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} completed; resend prompt."
+                )
+
             raise FlowGenerationFailedError(
-                f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
+                f"Flow снова показал '{marker}' после cookie/session reset; "
+                "доступный лимит QUIC-переключений/общих попыток исчерпан."
             )
         self._flow_generic_error_recovery_used = True
 
@@ -7873,11 +9862,11 @@ class FlowController:
         )
 
     async def check_for_generation_rejection(
-        self,
-        baseline_body: str,
-        kind: str,
-        allow_audio_failure_if_media_found: bool = False,
-        media_found: bool = False,
+            self,
+            baseline_body: str,
+            kind: str,
+            allow_audio_failure_if_media_found: bool = False,
+            media_found: bool = False,
     ) -> None:
         """Detect new Flow errors; optionally keep trying download for a known video result.
 
@@ -8049,9 +10038,14 @@ class FlowController:
                     raise FlowAudioGenerationError(
                         f"Flow audio generation failed before a usable video result: {marker}"
                     )
-                # Other generic error cards remain transient technical failures.
-                raise FlowGenerationFailedError(
-                    f"Flow показал общую ошибку генерации {kind}: {marker}"
+                # Treat this technical generic-failure type the same way as the localized
+                # "Something went wrong" card: first do the existing Flow-only cookie/session
+                # reset; only a repeat after that reset can escalate to QUIC.
+                recovery_marker = f"FlowGenerationFailedError: {marker}"
+                await self._recover_from_generic_flow_error(kind, recovery_marker)
+                raise FlowTechnicalError(
+                    f"FlowGenerationFailedError: {marker}. Flow-only cookies and Agent session were "
+                    "reset; retry the same prompt before any QUIC escalation."
                 )
 
     async def check_for_block_or_quota(self) -> None:
@@ -8133,12 +10127,24 @@ class FlowController:
             pass
 
     async def ensure_mode(self, wanted: str) -> None:
-        """Гарантирует нахождение в ленте проекта и готовность поля ввода ProseMirror."""
+        """Гарантирует готовность ProseMirror, не навигируя уже готовую вкладку."""
+        try:
+            ready_editor = self.page.locator(
+                'flow-rich-text-editor.prompt-input div.prosemirror-editor '
+                'div.ProseMirror[contenteditable="true"]'
+            )
+            for ready_index in range(await ready_editor.count()):
+                if await ready_editor.nth(ready_index).is_visible():
+                    log.info("[Flow] Редактор промпта уже открыт; повторная навигация пропущена для режима %s", wanted)
+                    return
+        except Exception:
+            pass
         consent_dismissed = await self._dismiss_flow_cookie_consent("before project/editor navigation")
         if consent_dismissed:
             await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
         await self.ensure_project_feed()
-        consent_dismissed = await self._dismiss_flow_cookie_consent("after project feed navigation") or consent_dismissed
+        consent_dismissed = await self._dismiss_flow_cookie_consent(
+            "after project feed navigation") or consent_dismissed
         if consent_dismissed:
             await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
 
@@ -8163,7 +10169,8 @@ class FlowController:
                 pass
             await asyncio.sleep(0.15)
 
-        raise FlowTechnicalError(f"Не появился редактор промпта для режима {wanted} за {int(FLOW_PROMPT_EDITOR_WAIT_SECONDS)} секунд")
+        raise FlowTechnicalError(
+            f"Не появился редактор промпта для режима {wanted} за {int(FLOW_PROMPT_EDITOR_WAIT_SECONDS)} секунд")
 
     async def prompt_box(self):
         deadline = time.time() + FLOW_PROMPT_BOX_WAIT_SECONDS
@@ -8221,7 +10228,8 @@ class FlowController:
                 item = inputs.nth(index)
                 try:
                     accept = (await item.get_attribute("accept") or "").casefold()
-                    if accept and not any(token in accept for token in ("image", ".jpg", ".jpeg", ".png", ".webp", "*/*")):
+                    if accept and not any(
+                            token in accept for token in ("image", ".jpg", ".jpeg", ".png", ".webp", "*/*")):
                         continue
                     multiple = await item.get_attribute("multiple") is not None
                     score = 2 if "image" in accept or "*/*" in accept else 1
@@ -8294,7 +10302,6 @@ class FlowController:
             return True
         except Exception:
             return False
-
 
     async def _click_upload_action(self, file_path: Path) -> None:
         """Choose a local file through Playwright's file-chooser event, closing Windows' picker automatically."""
@@ -8438,9 +10445,9 @@ class FlowController:
                 if not await text_item.is_visible():
                     continue
                 for selector in (
-                    "xpath=ancestor::button[1]",
-                    "xpath=ancestor::*[@role='button'][1]",
-                    "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' mat-mdc-button-base ')][1]",
+                        "xpath=ancestor::button[1]",
+                        "xpath=ancestor::*[@role='button'][1]",
+                        "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' mat-mdc-button-base ')][1]",
                 ):
                     try:
                         parent = text_item.locator(selector)
@@ -8453,7 +10460,7 @@ class FlowController:
         return None
 
     async def _click_add_to_prompt_if_present(
-        self, timeout: float | None = 12.0, max_clicks: int | None = 2
+            self, timeout: float | None = 12.0, max_clicks: int | None = 2
     ) -> bool:
         """Click Add-to-prompt with bounded retries and verify the picker closes.
 
@@ -8537,11 +10544,12 @@ class FlowController:
         """Select the named asset from the picker to insert it into the Agent composer."""
         # The provided DOM shows .asset-title inside .asset-text. Clicking the text
         # bubbles to the card in most Flow builds; then try the row and clickable parent.
-        row = title.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' asset-text ')][1]")
+        row = title.locator(
+            "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' asset-text ')][1]")
         candidates = [title, row]
         for ancestor_selector in (
-            "xpath=ancestor::button[1]",
-            "xpath=ancestor::*[@role='button'][1]",
+                "xpath=ancestor::button[1]",
+                "xpath=ancestor::*[@role='button'][1]",
         ):
             try:
                 ancestor = title.locator(ancestor_selector)
@@ -8564,7 +10572,7 @@ class FlowController:
         )
 
     async def _verify_reference_selected(
-        self, filename: str, baseline_images: int, timeout: float = 5.0
+            self, filename: str, baseline_images: int, timeout: float = 5.0
     ) -> bool:
         """Verify that selecting the asset left the picker and/or added it to the composer."""
         deadline = time.monotonic() + max(0.0, timeout)
@@ -8677,7 +10685,7 @@ class FlowController:
             await asyncio.sleep(0.2)
             add_clicked = await self._click_add_to_prompt_if_present(timeout=None, max_clicks=None)
             if await self._verify_reference_selected(
-                path.name, baseline_images_for_selection, timeout=2.5
+                    path.name, baseline_images_for_selection, timeout=2.5
             ):
                 log.info("[Flow Reference] ✅ Эталон выбран и подтверждён в чате Agent: %s", path.name)
                 continue
@@ -8720,7 +10728,7 @@ class FlowController:
             await asyncio.sleep(0.2)
             await self._click_add_to_prompt_if_present(timeout=None, max_clicks=None)
             if not await self._verify_reference_selected(
-                path.name, baseline_images_for_selection, timeout=4.0
+                    path.name, baseline_images_for_selection, timeout=4.0
             ):
                 try:
                     await self.page.keyboard.press("Escape")
@@ -8807,11 +10815,11 @@ class FlowController:
         return result
 
     async def find_new_video_tile(
-        self,
-        old_srcs: set[str],
-        timeout: int = FLOW_VIDEO_GENERATION_TIMEOUT,
-        baseline_body: str = "",
-        old_image_srcs: set[str] | None = None,
+            self,
+            old_srcs: set[str],
+            timeout: int = FLOW_VIDEO_GENERATION_TIMEOUT,
+            baseline_body: str = "",
+            old_image_srcs: set[str] | None = None,
     ):
         """Find a new generated video using its actual <video src> first.
 
@@ -8821,6 +10829,7 @@ class FlowController:
         started = time.time()
         last_report = 0
         wrong_image_candidate_sightings: dict[str, int] = {}
+        stall_state_refreshed = False
         # Preserve the gallery/chat scroll positions. Global scroll resets can expose old
         # cards after the baseline snapshot and cause both wrong-media detections and
         # download clicks to target the wrong row.
@@ -8878,8 +10887,8 @@ class FlowController:
                         except Exception:
                             state = {"readyState": 0, "width": 0, "height": 0, "currentSrc": src}
                         if not state.get("currentSrc") or (
-                            int(state.get("readyState", 0)) < 1
-                            and (int(state.get("width", 0)) <= 0 or int(state.get("height", 0)) <= 0)
+                                int(state.get("readyState", 0)) < 1
+                                and (int(state.get("width", 0)) <= 0 or int(state.get("height", 0)) <= 0)
                         ):
                             log.debug("[Flow] Новый video src обнаружен, жду метаданные плеера: %s", src[:90])
                             continue
@@ -8897,6 +10906,17 @@ class FlowController:
             # failed gallery card while the Agent panel still says "Generation has started".
             # Detect that card before image heuristics or the 360s watchdog can misclassify it.
             current_body = await self.body_text()
+            if (
+                not stall_state_refreshed
+                and time.time() - started >= 175.0
+                and re.search(r"generation has started|processing|generating|обработка|генерация началась", current_body, re.I)
+            ):
+                stall_state_refreshed = True
+                try:
+                    current_body = await self.page.locator("body").evaluate("(el) => el.innerText || ''")
+                    log.warning("[Flow Watchdog] Однократное мягкое DOM state refresh после 175с; предел ожидания остаётся 180с.")
+                except Exception as refresh_error:
+                    log.warning("[Flow Watchdog] Однократное DOM state refresh не удалось: %s", refresh_error)
             third_party_marker = detect_new_flow_third_party_refusal(current_body, baseline_body)
             if third_party_marker:
                 raise FlowGenerationRejectedError(
@@ -8976,7 +10996,8 @@ class FlowController:
                             continue
                         viewport_height = int(await self.page.evaluate("() => window.innerHeight"))
                         if box["y"] + box["height"] <= 0 or box["y"] >= viewport_height:
-                            log.debug("[Flow] Миниатюра вне экрана после прокрутки: y=%.0f h=%.0f", box["y"], box["height"])
+                            log.debug("[Flow] Миниатюра вне экрана после прокрутки: y=%.0f h=%.0f", box["y"],
+                                      box["height"])
                             continue
                         log.info(
                             "[Flow] Новая video thumbnail в области видимости: x=%.0f y=%.0f w=%.0f h=%.0f",
@@ -9179,7 +11200,8 @@ class FlowController:
                     continue
                 # Same gallery-only limits used by the scanner. In particular, never
                 # return the small image preview embedded in the right-side Agent chat.
-                if (float(box["x"]) > min(650, float(await self.page.evaluate("() => window.innerWidth || 1020")) * 0.64)
+                if (float(box["x"]) > min(650,
+                                          float(await self.page.evaluate("() => window.innerWidth || 1020")) * 0.64)
                         or float(box["width"]) < 200 or float(box["height"]) < 100):
                     continue
                 distance = abs(float(box["x"]) - expected_x) + abs(float(box["y"]) - expected_y)
@@ -9191,7 +11213,6 @@ class FlowController:
             return None
         matches.sort(key=lambda entry: entry[0])
         return matches[0][1]
-
 
     async def snapshot_image_tiles(self) -> set[str]:
         """Snapshot image URLs/signatures from Flow's left media gallery only."""
@@ -9206,11 +11227,11 @@ class FlowController:
         return result
 
     async def find_new_image_tile(
-        self,
-        old_srcs: set[str],
-        timeout: int = FLOW_IMAGE_GENERATION_TIMEOUT,
-        baseline_body: str = "",
-        reference_images: list[Path] | None = None,
+            self,
+            old_srcs: set[str],
+            timeout: int = FLOW_IMAGE_GENERATION_TIMEOUT,
+            baseline_body: str = "",
+            reference_images: list[Path] | None = None,
     ):
         started = time.time()
         last_report = 0
@@ -9250,7 +11271,8 @@ class FlowController:
                 log.info(
                     "✅ [Flow] Новое изображение распознано: x=%.0f y=%.0f w=%.0f h=%.0f | observed=%s new_src=%s | %s",
                     item.get("x", 0), item.get("y", 0), item.get("width", 0), item.get("height", 0),
-                    item.get("observed", False), str(item.get("src", "")) not in old_srcs, str(item.get("src", ""))[:100],
+                    item.get("observed", False), str(item.get("src", "")) not in old_srcs,
+                    str(item.get("src", ""))[:100],
                 )
                 # Resolve the exact image by currentSrc + geometry. Do not use nth(index):
                 # Flow can insert the Agent-side preview between the scan and this click,
@@ -9329,8 +11351,9 @@ class FlowController:
                 # Images must belong to the left All media gallery. A small copy in the
                 # Agent sidebar opens Chrome's native "open/save image" menu instead.
                 if tile_tag == "img" and (
-                    float(box["x"]) > min(650, float(await self.page.evaluate("() => window.innerWidth || 1020")) * 0.64)
-                    or width < 200 or height < 100
+                        float(box["x"]) > min(650,
+                                              float(await self.page.evaluate("() => window.innerWidth || 1020")) * 0.64)
+                        or width < 200 or height < 100
                 ):
                     log.debug(
                         "[Flow Download] Пропускаю IMG вне галереи/слишком маленький: x=%.0f y=%.0f w=%.0f h=%.0f",
@@ -9354,7 +11377,8 @@ class FlowController:
                 download = await self.find_download_label()
                 if download is not None:
                     if index:
-                        log.info("[Flow Download] Меню «Скачать» открыто через контейнер результата (ancestor=%s).", index)
+                        log.info("[Flow Download] Меню «Скачать» открыто через контейнер результата (ancestor=%s).",
+                                 index)
                     return download
                 try:
                     await self.page.keyboard.press("Escape")
@@ -9369,8 +11393,8 @@ class FlowController:
         return None
 
     async def wait_output_ready(
-        self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
-        baseline_body: str = "", kind: str = "video",
+            self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
+            baseline_body: str = "", kind: str = "video",
     ):
         started = time.time()
         last_report = 0
@@ -9405,8 +11429,8 @@ class FlowController:
         raise FlowTechnicalError(f"Вывод не стал доступен для скачивания за {timeout}s")
 
     async def open_download_menu(
-        self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
-        baseline_body: str = "", kind: str = "video",
+            self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
+            baseline_body: str = "", kind: str = "video",
     ):
         return await self.wait_output_ready(
             tile, timeout=timeout, baseline_body=baseline_body, kind=kind,
@@ -9469,8 +11493,8 @@ class FlowController:
         return await download_info.value
 
     async def _generate_ready_tile_with_retry(
-        self, kind: str, prompt: str, attempt_limit: int | None = None,
-        reference_images: list[Path] | None = None,
+            self, kind: str, prompt: str, attempt_limit: int | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ):
         """Retry technical stalls and rewrite refused prompts into safer alternatives."""
         if kind == "video":
@@ -9490,12 +11514,37 @@ class FlowController:
 
         # Remember whether this is an intro prompt. Gemini/Flow may rewrite it after
         # a rejection, but the silent-mouth visual restriction must survive every retry.
+        if kind == "video" and reference_images and "REFERENCE-DRIVEN VIDEO MOTION —" not in str(prompt or ""):
+            prompt = (
+                "REFERENCE-DRIVEN VIDEO MOTION — Use attached reference image(s) to preserve subject identity "
+                "and appearance, not as a still frame to animate with zoom. Generate a real moving video with "
+                "continuous subject-specific physical action, environmental motion, and deliberate camera movement. "
+                "Keep the referenced character visually consistent.\n\n" + str(prompt or "")
+            )
         intro_silent_visual = (
-            kind == "video"
-            and FLOW_INTRO_SILENT_VISUAL_POLICY_MARKER.casefold() in str(prompt or "").casefold()
+                kind == "video"
+                and FLOW_INTRO_SILENT_VISUAL_POLICY_MARKER.casefold() in str(prompt or "").casefold()
         )
         configured_attempts = FLOW_GENERATION_RETRIES_PER_PROFILE + 1
         standard_attempt_limit = max(1, min(configured_attempts, int(attempt_limit or configured_attempts)))
+        base_standard_attempt_limit = standard_attempt_limit
+        self._flow_quic_toggle_attempts_used = 0
+        self._flow_quic_extra_attempt_limit = min(
+            max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+            max(0, int(quic_extra_attempts)),
+        )
+        self._flow_quic_extra_attempts_granted = 0
+        active_quic_mode = (
+            get_chrome_quic_mode_for_profile(self.profile)
+            if isinstance(self.profile, dict) and self.profile.get("port")
+            else str(getattr(self, "_flow_quic_mode_active", "default") or "default")
+        )
+        self._flow_quic_mode_active = active_quic_mode
+        # Try the other mode first, then return to the original mode. This also
+        # handles profiles left Disabled by a previous target or Python restart.
+        self._flow_quic_recovery_modes_for_target = tuple(
+            mode for mode in FLOW_QUIC_RECOVERY_MODES if mode != active_quic_mode
+        ) + (active_quic_mode,)
         prompt_submission_limit = standard_attempt_limit
         last_error = None
         self._last_prompt_attempts = 0
@@ -9695,7 +11744,8 @@ class FlowController:
                     )
                     rewritten_prompt = make_policy_safe_fallback_prompt(prompt, kind, policy_rewrites_used)
 
-                if not rewritten_prompt or re.sub(r"\s+", " ", rewritten_prompt).strip() == re.sub(r"\s+", " ", prompt).strip():
+                if not rewritten_prompt or re.sub(r"\s+", " ", rewritten_prompt).strip() == re.sub(r"\s+", " ",
+                                                                                                   prompt).strip():
                     rewritten_prompt = make_policy_safe_fallback_prompt(prompt, kind, policy_rewrites_used)
                 prompt = rewritten_prompt
                 if intro_silent_visual:
@@ -9708,6 +11758,25 @@ class FlowController:
                     "[Flow Policy Rewrite] Подготовлен новый безопасный промпт #%s (%s символов). "
                     "Повторяю генерацию в том же профиле.",
                     policy_rewrites_used, len(prompt),
+                )
+                await asyncio.sleep(0.8)
+                continue
+
+            except FlowQuicRecoveryRetry as e:
+                last_error = e
+                if standard_attempt_limit - base_standard_attempt_limit >= self._flow_quic_extra_attempt_limit:
+                    raise FlowGenerationFailedError(
+                        "QUIC recovery completed but no bounded prompt-resubmission slot remains."
+                    ) from e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow QUIC Recovery] Профиль %s: повторная отправка %s после переключения QUIC "
+                    "(дополнительный лимит %s/%s; всего отправок с учётом стандартного лимита %s).",
+                    (self.profile or {}).get("name", "unknown"), kind,
+                    self._flow_quic_extra_attempts_granted,
+                    self._flow_quic_extra_attempt_limit,
+                    prompt_submission_limit,
                 )
                 await asyncio.sleep(0.8)
                 continue
@@ -9736,7 +11805,8 @@ class FlowController:
                             baseline_body=baseline_body,
                             kind=kind,
                         )
-                        log.info("✅ [Flow Media Recovery] Готовый %s восстановлен без повторной отправки промпта.", kind.upper())
+                        log.info("✅ [Flow Media Recovery] Готовый %s восстановлен без повторной отправки промпта.",
+                                 kind.upper())
                         return candidate_tile, recovered_menu
                     except Exception as menu_recovery_exc:
                         log.warning(
@@ -9803,8 +11873,8 @@ class FlowController:
         ) from last_error
 
     async def generate_video_to_file(
-        self, prompt: str, final_path: Path, attempt_limit: int | None = None,
-        reference_images: list[Path] | None = None,
+            self, prompt: str, final_path: Path, attempt_limit: int | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ) -> Path:
         """Generate a Flow video; prefer the upscaled download, then fall back to native.
 
@@ -9815,7 +11885,8 @@ class FlowController:
         """
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
-            "video", prompt, attempt_limit=attempt_limit, reference_images=reference_images
+            "video", prompt, attempt_limit=attempt_limit, reference_images=reference_images,
+            quic_extra_attempts=quic_extra_attempts,
         )
 
         async def reopen_menu():
@@ -9923,7 +11994,8 @@ class FlowController:
             )
 
         raw_tmp = final_path.with_suffix(".raw.part.mp4")
-        log.info("[Flow Download] Запасной вариант после апскейла: '%s' (timeout=%ss).", chosen_label, FLOW_DOWNLOAD_TIMEOUT)
+        log.info("[Flow Download] Запасной вариант после апскейла: '%s' (timeout=%ss).", chosen_label,
+                 FLOW_DOWNLOAD_TIMEOUT)
         try:
             dl = await self.wait_download_from_click(
                 lambda: chosen.click(timeout=10_000), timeout=FLOW_DOWNLOAD_TIMEOUT,
@@ -9947,8 +12019,8 @@ class FlowController:
         return final_path
 
     async def generate_image_to_file(
-        self, prompt: str, final_path: Path, attempt_limit: int | None = None,
-        reference_images: list[Path] | None = None,
+            self, prompt: str, final_path: Path, attempt_limit: int | None = None,
+            reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
     ) -> Path:
         """Download a generated image at high resolution when available.
 
@@ -9960,7 +12032,8 @@ class FlowController:
         """
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
-            "image", prompt, attempt_limit=attempt_limit, reference_images=reference_images
+            "image", prompt, attempt_limit=attempt_limit, reference_images=reference_images,
+            quic_extra_attempts=quic_extra_attempts,
         )
 
         async def reopen_menu():
@@ -10123,16 +12196,15 @@ class FlowController:
         return await save_image_download(dl, f"{native_label} (запасная загрузка)")
 
 
-
 # ============================================================================
 # FLOW GENERATION WITH CHECKPOINT / ACCOUNT FAILOVER
 # ============================================================================
 
 
 def rewrite_flow_prompt_after_audio_failure(
-    original_prompt: str,
-    failure_text: str = "",
-    rewrite_index: int = 1,
+        original_prompt: str,
+        failure_text: str = "",
+        rewrite_index: int = 1,
 ) -> str:
     """Preserve the visible story but remove audio complexity after Flow audio failure.
 
@@ -10170,7 +12242,8 @@ CURRENT VISUAL PROMPT:
     try:
         rewritten = call_text_api(request) or ""
     except Exception as exc:
-        log.warning("[Flow Audio Rewrite] Текстовый провайдер не ответил: %s; использую локальный silent fallback.", str(exc)[:180])
+        log.warning("[Flow Audio Rewrite] Текстовый провайдер не ответил: %s; использую локальный silent fallback.",
+                    str(exc)[:180])
 
     if rewritten:
         rewritten = re.sub(
@@ -10179,7 +12252,8 @@ CURRENT VISUAL PROMPT:
         ).strip().strip('`').strip().strip('"').strip()
         old_norm = re.sub(r"\s+", " ", core).casefold()
         new_norm = re.sub(r"\s+", " ", _flow_prompt_core(rewritten)).casefold()
-        if len(new_norm) >= 30 and new_norm != old_norm and difflib.SequenceMatcher(None, old_norm, new_norm).ratio() < 0.97:
+        if len(new_norm) >= 30 and new_norm != old_norm and difflib.SequenceMatcher(None, old_norm,
+                                                                                    new_norm).ratio() < 0.97:
             finalized = _finish_rewritten_flow_prompt(rewritten, original_prompt, "video")
             finalized = apply_youtube_content_safety_rules(finalized, "video")
             finalized = apply_visible_text_language_rule(finalized, _infer_prompt_text_language(original_prompt))
@@ -10203,7 +12277,8 @@ CURRENT VISUAL PROMPT:
         re.IGNORECASE,
     )
     sentences = re.split(r"(?<=[.!?])\s+|\n+", core)
-    visual_sentences = [sentence.strip() for sentence in sentences if sentence.strip() and not audio_terms.search(sentence)]
+    visual_sentences = [sentence.strip() for sentence in sentences if
+                        sentence.strip() and not audio_terms.search(sentence)]
     fallback_core = " ".join(visual_sentences).strip()
     if len(fallback_core) < 40:
         fallback_core = core
@@ -10218,10 +12293,10 @@ CURRENT VISUAL PROMPT:
 
 
 def rewrite_flow_prompt_after_technical_failure(
-    original_prompt: str,
-    failure_text: str = "",
-    media_kind: str = "video",
-    rewrite_index: int = 1,
+        original_prompt: str,
+        failure_text: str = "",
+        media_kind: str = "video",
+        rewrite_index: int = 1,
 ) -> str:
     """Ask Gemini for a materially simpler, technically robust prompt after profile failover.
 
@@ -10262,21 +12337,25 @@ CURRENT PROMPT:
 {core[:5000]}""".strip()
     rewritten = call_text_api(request)
     if rewritten:
-        rewritten = re.sub(r"^(?:revised\s+prompt|rewritten\s+prompt|video\s+prompt|prompt)\s*:\s*", "", rewritten.strip(), flags=re.IGNORECASE)
+        rewritten = re.sub(r"^(?:revised\s+prompt|rewritten\s+prompt|video\s+prompt|prompt)\s*:\s*", "",
+                           rewritten.strip(), flags=re.IGNORECASE)
         rewritten = rewritten.strip().strip('`').strip().strip('"').strip()
         old_norm = re.sub(r"\s+", " ", _flow_prompt_core(core)).casefold()
         new_norm = re.sub(r"\s+", " ", _flow_prompt_core(rewritten)).casefold()
-        if len(new_norm) >= 30 and new_norm != old_norm and difflib.SequenceMatcher(None, old_norm, new_norm).ratio() < 0.94:
+        if len(new_norm) >= 30 and new_norm != old_norm and difflib.SequenceMatcher(None, old_norm,
+                                                                                    new_norm).ratio() < 0.94:
             finalized = _finish_rewritten_flow_prompt(rewritten, original_prompt, media_kind)
             finalized = apply_youtube_content_safety_rules(finalized, media_kind)
             finalized = apply_visible_text_language_rule(finalized, _infer_prompt_text_language(original_prompt))
             finalized = enforce_selected_visual_style(finalized, media_kind)
             if media_kind == "video":
                 finalized = enforce_flow_ambience_only_audio(finalized)
-            log.info("[Flow Technical Rewrite] Gemini подготовил упрощённый промпт #%s (%s символов).", rewrite_index, len(finalized))
+            log.info("[Flow Technical Rewrite] Gemini подготовил упрощённый промпт #%s (%s символов).", rewrite_index,
+                     len(finalized))
             return finalized
 
-    log.warning("[Flow Technical Rewrite] Gemini не вернул существенно упрощённый промпт; применяю безопасный простой fallback.")
+    log.warning(
+        "[Flow Technical Rewrite] Gemini не вернул существенно упрощённый промпт; применяю безопасный простой fallback.")
     fallback = make_policy_safe_fallback_prompt(original_prompt, media_kind, rewrite_index)
     fallback = apply_visible_text_language_rule(
         apply_youtube_content_safety_rules(fallback, media_kind),
@@ -10289,16 +12368,16 @@ CURRENT PROMPT:
 
 
 async def generate_flow_with_failover(
-    manager: FlowAccountManager,
-    playwright,
-    kind: str,
-    prompt: str,
-    target_file: Path,
-    preferred_account: str | None = None,
-    reference_images: list[Path] | None = None,
-    _rewrite_round: int = 0,
-    _attempt_key_suffix: str = "",
-    _audio_rewrite_round: int = 0,
+        manager: FlowAccountManager,
+        playwright,
+        kind: str,
+        prompt: str,
+        target_file: Path,
+        preferred_account: str | None = None,
+        reference_images: list[Path] | None = None,
+        _rewrite_round: int = 0,
+        _attempt_key_suffix: str = "",
+        _audio_rewrite_round: int = 0,
 ) -> tuple[Path, str]:
     """Generate with bounded retries, one general simplification pass, and one audio-silent fallback.
 
@@ -10326,10 +12405,16 @@ async def generate_flow_with_failover(
     # Videos get two technical submissions per available profile before Gemini is asked
     # to simplify. Images retain the existing smaller four-submission budget.
     max_target_attempts = (
-        max(FLOW_MAX_TOTAL_GENERATION_ATTEMPTS, (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)))
+        max(FLOW_MAX_TOTAL_GENERATION_ATTEMPTS,
+            (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)))
         if kind == "video" else FLOW_MAX_TOTAL_GENERATION_ATTEMPTS
     )
+    # Reserve two additional, finite prompt submissions for the two QUIC toggles.
+    # This preserves the existing failover budget so another profile can still be tried.
+    if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0:
+        max_target_attempts += max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
     profile_attempts = 0
+    quic_toggle_attempts_used = 0
     tried: set[str] = set()
     last_error: Exception | None = None
 
@@ -10342,8 +12427,8 @@ async def generate_flow_with_failover(
     if _audio_rewrite_round > 0:
         max_profiles_to_try = min(2, max_profiles_to_try)
     while (
-        profile_attempts < max_profiles_to_try
-        and manager.generation_attempts_by_target.get(target_key, 0) < max_target_attempts
+            profile_attempts < max_profiles_to_try
+            and manager.generation_attempts_by_target.get(target_key, 0) < max_target_attempts
     ):
         try:
             profile = await manager.choose_profile(kind, preferred=preferred_account)
@@ -10377,10 +12462,12 @@ async def generate_flow_with_failover(
                     await controller.disconnect(close_chrome=True)
                 except Exception:
                     pass
+                manager._invalidate_chrome_snapshot_cache()
             controller = FlowController(playwright, manager)
             manager.active_controller = controller
             try:
                 await controller.connect(profile)
+                manager._invalidate_chrome_snapshot_cache()
                 manager.refresh_browser_session_identity(profile)
             except FlowSuspiciousActivityError as e:
                 manager.mark_suspicious_activity(profile["name"], str(e))
@@ -10459,8 +12546,16 @@ async def generate_flow_with_failover(
         attempts_used = manager.generation_attempts_by_target.get(target_key, 0)
         remaining_budget = max_target_attempts - attempts_used
         per_profile_limit = (
-            1 if _audio_rewrite_round > 0
+            min(2, remaining_budget) if _audio_rewrite_round > 0
             else min(FLOW_GENERATION_RETRIES_PER_PROFILE + 1, remaining_budget)
+        )
+        quic_extra_attempts = (
+            min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
+                max(0, remaining_budget - per_profile_limit),
+            )
+            if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0
+            else 0
         )
 
         try:
@@ -10482,11 +12577,13 @@ async def generate_flow_with_failover(
 
             if kind == "video":
                 await controller.generate_video_to_file(
-                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images
+                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images,
+                    quic_extra_attempts=quic_extra_attempts,
                 )
             else:
                 await controller.generate_image_to_file(
-                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images
+                    prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images,
+                    quic_extra_attempts=quic_extra_attempts,
                 )
 
             submitted = max(1, int(controller._last_prompt_attempts or 1))
@@ -10712,6 +12809,15 @@ async def generate_flow_with_failover(
             manager.active_controller = None
             manager.active_profile_name = None
 
+        finally:
+            # The two configured QUIC toggles are a target-wide reserve. Do not spend
+            # those extra slots repeatedly on every profile and accidentally reduce
+            # the ordinary cross-profile failover budget.
+            quic_toggle_attempts_used += min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
+                max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
+            )
+
         await asyncio.sleep(1)
 
     if isinstance(last_error, FlowQuotaError):
@@ -10733,7 +12839,8 @@ async def generate_flow_with_failover(
             f"Проверены: {tried_label}; фактических отправок промпта {used}/"
             f"{max_target_attempts}; последний сбой: {last_error}"
         )
-    if kind == "video" and _rewrite_round < 1 and _audio_rewrite_round == 0 and not isinstance(last_error, FlowAudioGenerationError):
+    if kind == "video" and _rewrite_round < 1 and _audio_rewrite_round == 0 and not isinstance(last_error,
+                                                                                               FlowAudioGenerationError):
         log.warning(
             "[Flow Failover] Не удалось получить видео после попыток на доступных профилях (%s). "
             "Передаю промпт Gemini для одного упрощения и повторю полный цикл профилей.",
@@ -10770,14 +12877,12 @@ async def generate_flow_with_failover(
     raise FlowTechnicalError(message) from last_error
 
 
-
-
 async def ensure_character_reference_images(
-    state: "ProjectState",
-    analysis: dict[str, Any],
-    story_text: str,
-    manager: FlowAccountManager,
-    playwright,
+        state: "ProjectState",
+        analysis: dict[str, Any],
+        story_text: str,
+        manager: FlowAccountManager,
+        playwright,
 ) -> list[dict[str, Any]]:
     """Generate/reuse local identity portraits for primary characters only."""
     bible = analysis.get("character_bible", {}) if isinstance(analysis, dict) else {}
@@ -10790,6 +12895,7 @@ async def ensure_character_reference_images(
     setting_context = analysis.get("context", {}) if isinstance(analysis.get("context", {}), dict) else {}
     created_or_reused: list[dict[str, Any]] = []
     changed = False
+
     # Persist the selected cast and demote stale primary labels from previous runs.
     # Otherwise an old reference that is no longer in the chosen top cast could still
     # be attached to prompts merely because its priority/path remained in the bible.
@@ -10803,7 +12909,7 @@ async def ensure_character_reference_images(
         key = _stable_character_key(item)
         desired_priority = "primary" if key in selected_cast_keys else (
             "supporting" if str(item.get("visual_reference_priority", "")).casefold()
-            in {"primary", "main", "protagonist", "главный", "главная", "главные"}
+                            in {"primary", "main", "protagonist", "главный", "главная", "главные"}
             else item.get("visual_reference_priority", "supporting")
         )
         if item.get("visual_reference_priority") != desired_priority:
@@ -11010,22 +13116,23 @@ class ProjectState:
         # Files on disk are the source of truth for resume. This is deliberately
         # broader than state.json so an interrupted run can recover after a
         # crash between download and state.save().
-        audio_path=Path(self.data["audio"]["path"])
+        audio_path = Path(self.data["audio"]["path"])
         if is_valid_audio(audio_path):
-            self.data["audio"]["done"]=True
+            self.data["audio"]["done"] = True
 
-        whisper=self.data["whisper"]
+        whisper = self.data["whisper"]
         if Path(whisper["subtitle_path"]).exists() and Path(whisper["segments_path"]).exists():
-            whisper["done"]=True
+            whisper["done"] = True
 
-        analysis=self.data["analysis"]
-        analysis["done"]=bool(analysis.get("characters") is not None and analysis.get("context") is not None and (analysis.get("characters") or analysis.get("context")))
+        analysis = self.data["analysis"]
+        analysis["done"] = bool(analysis.get("characters") is not None and analysis.get("context") is not None and (
+                    analysis.get("characters") or analysis.get("context")))
 
-        intro=self.data["intro"]
+        intro = self.data["intro"]
         if intro.get("enabled"):
             # Recover individual intro clip list from disk even when a crash
             # happened before the previous state.save().
-            recovered=[]
+            recovered = []
             for p in sorted(self.media_dir.glob("intro_clip_*.mp4")):
                 if is_valid_video(p):
                     recovered.append(str(p))
@@ -11047,39 +13154,39 @@ class ProjectState:
                 ) or intro.get("actual_duration", 0.0)
 
         # Recover scene records by index and by actual files.
-        records={}
-        for item in self.data.get("main_clips",[]):
+        records = {}
+        for item in self.data.get("main_clips", []):
             try:
-                records[int(item["index"])]=dict(item)
+                records[int(item["index"])] = dict(item)
             except Exception:
                 pass
 
         for p in self.media_dir.glob("scene_*.mp4"):
-            m=re.search(r"scene_(\d+)\.mp4$",p.name,re.I)
+            m = re.search(r"scene_(\d+)(?:_resume_\d+)?\.mp4$", p.name, re.I)
             if not m: continue
-            idx=int(m.group(1))-1
-            rec=records.setdefault(idx,{"index":idx})
-            rec["output_path"]=str(p)
-            if is_valid_video(p): rec["done"]=True
+            idx = int(m.group(1)) - 1
+            rec = records.setdefault(idx, {"index": idx})
+            rec["output_path"] = str(p)
+            if is_valid_video(p): rec["done"] = True
         for p in self.media_dir.glob("scene_*.jpg"):
-            m=re.search(r"scene_(\d+)\.jpg$",p.name,re.I)
+            m = re.search(r"scene_(\d+)\.jpg$", p.name, re.I)
             if not m: continue
-            idx=int(m.group(1))-1
-            rec=records.setdefault(idx,{"index":idx})
-            rec["image_path"]=str(p)
+            idx = int(m.group(1)) - 1
+            rec = records.setdefault(idx, {"index": idx})
+            rec["image_path"] = str(p)
 
         if records:
-            self.data["main_clips"]=[records[k] for k in sorted(records)]
+            self.data["main_clips"] = [records[k] for k in sorted(records)]
 
         thumbs = self.data.get("thumbnails", [])
         for thumb in thumbs:
-            path=Path(thumb.get("path",""))
-            thumb["done"]=is_valid_image(path)
+            path = Path(thumb.get("path", ""))
+            thumb["done"] = is_valid_image(path)
 
         # If thumbnails were downloaded before their state was written, recover
         # them from the output folder.
         if not thumbs:
-            recovered_thumbs=[]
+            recovered_thumbs = []
             for p in sorted(self.project_folder.rglob("Thumb*_Flow_2K.jpg")):
                 recovered_thumbs.append({
                     "index": len(recovered_thumbs),
@@ -11090,14 +13197,14 @@ class ProjectState:
             if recovered_thumbs:
                 self.data["thumbnails"] = recovered_thumbs
 
-        final_video=str(self.data["final"].get("video",""))
-        self.data["final"]["done"]=bool(final_video and is_valid_video(Path(final_video)))
+        final_video = str(self.data["final"].get("video", ""))
+        self.data["final"]["done"] = bool(final_video and is_valid_video(Path(final_video)))
 
         # Intermediate montage outputs are also resumable.
-        for key in ("no_audio","with_audio"):
-            value=str(self.data["montage"].get(key,""))
+        for key in ("no_audio", "with_audio"):
+            value = str(self.data["montage"].get(key, ""))
             if value and is_valid_video(Path(value)):
-                self.data["montage"]["done"]=True
+                self.data["montage"]["done"] = True
 
         self.save()
 
@@ -11138,7 +13245,8 @@ def extract_whisper_sentences(segments, start_time: float, audio_duration: float
                 if words:
                     raw_words.extend(words)
                 elif str(segment.get("text", "")).strip():
-                    raw_words.append({"start": segment.get("start", 0.0), "end": segment.get("end", 0.0), "word": segment.get("text", "")})
+                    raw_words.append({"start": segment.get("start", 0.0), "end": segment.get("end", 0.0),
+                                      "word": segment.get("text", "")})
     words = []
     for item in raw_words or []:
         try:
@@ -11178,8 +13286,8 @@ def _semantic_boundary_time(left: dict, right: dict) -> tuple[float, float]:
 
 
 def calculate_pause_aligned_intervals(
-    segments, audio_duration: float, start_time: float, min_dur: float = 8.0,
-    target_dur: float = 15.0, max_dur: float = 22.0,
+        segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
+        target_dur: float = 10.0, max_dur: float = 13.5,
 ) -> list[dict[str, Any]]:
     """Deterministic local fallback: cut only at sentence/pause boundaries."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -11203,7 +13311,8 @@ def calculate_pause_aligned_intervals(
                 if dur >= target_dur:
                     break
         if best == cursor + 1 and cursor + 1 < len(sentences):
-            while best < len(sentences) and float(sentences[best - 1]["end"]) - float(sentences[cursor]["start"]) < min_dur:
+            while best < len(sentences) and float(sentences[best - 1]["end"]) - float(
+                    sentences[cursor]["start"]) < min_dur:
                 best += 1
         groups.append(sentences[cursor:best])
         cursor = best
@@ -11225,12 +13334,33 @@ def calculate_pause_aligned_intervals(
                        "_sentence_from": group[0]["id"], "_sentence_to": group[-1]["id"]})
     if result:
         result[-1]["end"] = float(audio_duration)
-    return [x for x in result if x["end"] > x["start"]]
+    # Final hard cap: split any residual >22s interval at the nearest Whisper word boundary.
+    capped = []
+    for interval in result:
+        pending = dict(interval)
+        while float(pending["end"]) - float(pending["start"]) > 22.0:
+            left = float(pending["start"]);
+            right = float(pending["end"])
+            target = (left + right) / 2.0
+            cut = _nearest_whisper_cut(segments, target, left + 5.5, right - 5.5)
+            if cut <= left + 0.05 or cut >= right - 0.05:
+                cut = target
+            second = dict(pending)
+            pending["end"] = round(cut, 3)
+            pending["duration"] = round(cut - left, 3)
+            second["start"] = round(cut, 3)
+            second["scene_break"] = False
+            second["pause_before"] = 0.0
+            pending["_split_continuation"] = True
+            capped.append(pending)
+            pending = second
+        capped.append(pending)
+    return [x for x in capped if x["end"] > x["start"]]
 
 
 def fit_semantic_scene_count(
-    scenes: list[dict[str, Any]], segments, target_count: int,
-    start_time: float, audio_duration: float,
+        scenes: list[dict[str, Any]], segments, target_count: int,
+        start_time: float, audio_duration: float,
 ) -> list[dict[str, Any]]:
     """Adjust semantic grouping to an existing project's scene count without extra Flow work."""
     result = [dict(x) for x in scenes]
@@ -11242,8 +13372,12 @@ def fit_semantic_scene_count(
         candidates = []
         for i in range(len(result) - 1):
             combined = float(result[i + 1]["end"]) - float(result[i]["start"])
-            pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
-            candidates.append((pause, abs(combined - 15.0), i))
+            # Preserve the old scene count only when a merge cannot recreate long still holds.
+            if combined <= min(10.5, SLIDE_MAX_DUR + 1.0):
+                pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
+                candidates.append((pause, abs(combined - 8.5), i))
+        if not candidates:
+            break
         _, _, index = min(candidates)
         result[index]["end"] = result[index + 1]["end"]
         result[index]["_sentence_to"] = result[index + 1].get("_sentence_to")
@@ -11264,7 +13398,8 @@ def fit_semantic_scene_count(
         if not possible:
             break
         midpoint = (float(scene["start"]) + float(scene["end"])) * 0.5
-        split_id = min(possible, key=lambda k: abs((float(by_id[k]["end"]) + float(by_id[k + 1]["start"])) * 0.5 - midpoint))
+        split_id = min(possible,
+                       key=lambda k: abs((float(by_id[k]["end"]) + float(by_id[k + 1]["start"])) * 0.5 - midpoint))
         cut, pause = _semantic_boundary_time(by_id[split_id], by_id[split_id + 1])
         if cut - float(scene["start"]) < 6.5 or float(scene["end"]) - cut < 6.5:
             break
@@ -11283,8 +13418,8 @@ def fit_semantic_scene_count(
 
 
 def plan_semantic_scene_intervals(
-    segments, audio_duration: float, start_time: float, min_dur: float = 8.0,
-    target_dur: float = 15.0, max_dur: float = 22.0,
+        segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
+        target_dur: float = 10.0, max_dur: float = 13.5,
 ) -> list[dict[str, Any]]:
     """Ask the text model for semantic sentence groups; locally validate and align every cut."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -11311,13 +13446,13 @@ def plan_semantic_scene_intervals(
         target_count = max(1, round(block_duration / target_dur))
         numbered = "\n".join(f'{x["id"]}: {x["text"]}' for x in units)
         prompt = (
-            "Group these numbered Whisper transcript sentences into visual scenes for a documentary. "
-            f"Each scene should last {min_dur:.0f}-{max_dur:.0f} seconds; target about {target_count} scenes "
-            "(acceptable count ±20%). Start a new scene when action, location, character, or time changes. "
-            "Set scene_break=true only for a noticeable location/time/meaning-block change. "
-            "Return ONLY strict JSON array: [{\"from\":1,\"to\":3,\"scene_break\":false}, ...]. "
-            "Cover every sentence exactly once, in order, with contiguous ranges. Do not invent IDs.\n"
-            + numbered
+                "Group these numbered Whisper transcript sentences into visual scenes for a documentary. Prioritize the main physical action and visible result in this exact narration interval; do not depict a static pose just because an incidental object is mentioned. "
+                f"Each scene should last {min_dur:.0f}-{max_dur:.0f} seconds; target about {target_count} scenes "
+                "(acceptable count ±20%). Start a new scene when action, location, character, or time changes. "
+                "Set scene_break=true only for a genuine location, time, or story-act change; aim for roughly 25-35% of scenes, not every sentence boundary. "
+                "Return ONLY strict JSON array: [{\"from\":1,\"to\":3,\"scene_break\":false}, ...]. "
+                "Cover every sentence exactly once, in order, with contiguous ranges. Do not invent IDs.\n"
+                + numbered
         )
         parsed = None
         try:
@@ -11340,7 +13475,8 @@ def plan_semantic_scene_intervals(
                     raise ValueError("scene count outside ±20% target")
                 parsed = checked
         except Exception as exc:
-            log.warning("[Semantic Planning] Блок %s: LLM JSON/coverage invalid (%s); использую локальные паузы.", block_index + 1, exc)
+            log.warning("[Semantic Planning] Блок %s: LLM JSON/coverage invalid (%s); использую локальные паузы.",
+                        block_index + 1, exc)
 
         if parsed is None:
             # Reuse the local pause aligner for this block only; do not make another ASR call.
@@ -11364,13 +13500,20 @@ def plan_semantic_scene_intervals(
                 {"words": block_words}, block_end, block_start, min_dur, target_dur, max_dur
             )
             local_groups: list[dict] = []
-            for interval in fallback_intervals:
-                matched = [unit for unit in units
-                           if float(unit["end"]) > float(interval["start"])
-                           and float(unit["start"]) < float(interval["end"])]
-                if matched:
+            if fallback_intervals:
+                by_iv: dict[int, list[dict]] = {}
+                for unit in units:
+                    u_mid = 0.5 * (float(unit["start"]) + float(unit["end"]))
+                    iv_idx = len(fallback_intervals) - 1
+                    for k_iv, iv in enumerate(fallback_intervals):
+                        if u_mid <= float(iv["end"]) or k_iv == len(fallback_intervals) - 1:
+                            iv_idx = k_iv
+                            break
+                    by_iv.setdefault(iv_idx, []).append(unit)
+                for k_iv in sorted(by_iv):
+                    grp_units = by_iv[k_iv]
                     local_groups.append({
-                        "from": matched[0]["id"], "to": matched[-1]["id"], "scene_break": False
+                        "from": grp_units[0]["id"], "to": grp_units[-1]["id"], "scene_break": False
                     })
             parsed = local_groups or [{"from": units[0]["id"], "to": units[-1]["id"], "scene_break": False}]
 
@@ -11382,7 +13525,7 @@ def plan_semantic_scene_intervals(
             pieces: list[list[dict]] = []
             piece: list[dict] = []
             for sentence in chunk:
-                if piece and float(sentence["end"]) - float(piece[0]["start"]) > 23.0:
+                if piece and float(sentence["end"]) - float(piece[0]["start"]) > max_dur:
                     pieces.append(piece)
                     piece = []
                 piece.append(sentence)
@@ -11391,29 +13534,51 @@ def plan_semantic_scene_intervals(
             for pidx, piece in enumerate(pieces):
                 repaired.append({"from": piece[0]["id"], "to": piece[-1]["id"],
                                  "scene_break": bool(group.get("scene_break", False)) if pidx == 0 else False})
-        # Merge tiny groups with the preceding group to avoid flash-scene cuts.
+        # Merge a short remainder only when the resulting still remains within the rhythm ceiling.
         merged = []
         pending_short = None
         for group in repaired:
             chunk = [x for x in units if group["from"] <= x["id"] <= group["to"]]
             dur = float(chunk[-1]["end"]) - float(chunk[0]["start"])
             if dur < 6.5:
-                if merged:
+                prev_start = (
+                    float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
+                    if merged else 0.0
+                )
+                combined_with_previous = float(chunk[-1]["end"]) - prev_start
+                if merged and combined_with_previous <= min(10.5, max_dur + 1.0):
                     merged[-1]["to"] = group["to"]
                 elif pending_short is None:
                     pending_short = dict(group)
                 else:
-                    pending_short["to"] = group["to"]
+                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+                    pending_end = float(chunk[-1]["end"])
+                    if pending_end - pending_start <= min(10.5, max_dur + 1.0):
+                        pending_short["to"] = group["to"]
+                    else:
+                        merged.append(pending_short)
+                        pending_short = dict(group)
             else:
                 if pending_short is not None:
-                    group = dict(group)
-                    group["from"] = pending_short["from"]
-                    group["scene_break"] = pending_short.get("scene_break", False)
+                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+                    combined_pending = float(chunk[-1]["end"]) - pending_start
+                    if combined_pending <= min(10.5, max_dur + 1.0):
+                        group = dict(group)
+                        group["from"] = pending_short["from"]
+                        group["scene_break"] = pending_short.get("scene_break", False)
+                    else:
+                        merged.append(pending_short)
                     pending_short = None
                 merged.append(dict(group))
         if pending_short is not None:
+            pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
+            pending_end = float(next(x["end"] for x in units if x["id"] == pending_short["to"]))
             if merged:
-                merged[-1]["to"] = pending_short["to"]
+                previous_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
+                if pending_end - previous_start <= min(10.5, max_dur + 1.0):
+                    merged[-1]["to"] = pending_short["to"]
+                else:
+                    merged.append(pending_short)
             else:
                 merged.append(pending_short)
         all_groups.extend(merged)
@@ -11444,38 +13609,65 @@ def plan_semantic_scene_intervals(
     if result:
         result[0]["start"] = float(start_time)
         result[-1]["end"] = float(audio_duration)
-    return [x for x in result if x["end"] > x["start"]]
+    capped_result = []
+    for _item in result:
+        if float(_item["end"]) <= float(_item["start"]):
+            continue
+        _stack = [dict(_item)]
+        while _stack:
+            _cur = _stack.pop(0)
+            _s, _e = float(_cur["start"]), float(_cur["end"])
+            if (_e - _s) > max_dur + 0.05:
+                _mid = _s + (_e - _s) * 0.5
+                _lo = max(_s + min_dur * 0.65, _s + 5.0)
+                _hi = min(_e - min_dur * 0.65, _e - 5.0)
+                if _hi > _lo:
+                    _cut = _nearest_whisper_cut(segments, _mid, _lo, _hi)
+                    if not (_lo <= _cut <= _hi):
+                        _cut = round(_mid, 3)
+                else:
+                    _cut = round(_mid, 3)
+                _left = dict(_cur)
+                _left["end"] = round(_cut, 3)
+                _right = dict(_cur)
+                _right["start"] = round(_cut, 3)
+                _right["scene_break"] = False
+                _right["pause_before"] = 0.0
+                _stack = [_left, _right] + _stack
+            else:
+                capped_result.append(_cur)
+    return [x for x in capped_result if x["end"] > x["start"]]
 
 
 def calculate_dynamic_slide_intervals(
-    audio_duration: float,
-    start_time: float = 0.0,
-    min_dur: float = SLIDE_MIN_DUR,
-    max_dur: float = SLIDE_MAX_DUR,
+        audio_duration: float,
+        start_time: float = 0.0,
+        min_dur: float = SLIDE_MIN_DUR,
+        max_dur: float = SLIDE_MAX_DUR,
 ) -> list[tuple[float, float]]:
-    intervals=[]
-    current_time=start_time
+    intervals = []
+    current_time = start_time
     while current_time < audio_duration - 0.01:
-        remaining=audio_duration-current_time
+        remaining = audio_duration - current_time
         if remaining <= max_dur:
-            intervals.append((current_time,audio_duration))
+            intervals.append((current_time, audio_duration))
             break
-        target=round(random.uniform(min_dur,max_dur),2)
-        if remaining-target < min_dur*0.65:
-            target=round(remaining/2.0,2)
-        end_time=min(current_time+target,audio_duration)
-        intervals.append((current_time,end_time))
-        current_time=end_time
+        target = round(random.uniform(min_dur, max_dur), 2)
+        if remaining - target < min_dur * 0.65:
+            target = round(remaining / 2.0, 2)
+        end_time = min(current_time + target, audio_duration)
+        intervals.append((current_time, end_time))
+        current_time = end_time
     return intervals
 
 
 def generate_vpy_script(
-    image_path: Path,
-    script_path: Path,
-    frames: int,
-    zoom_dir: str,
-    pan_dir: str,
-    speed_factor: float,
+        image_path: Path,
+        script_path: Path,
+        frames: int,
+        zoom_dir: str,
+        pan_dir: str,
+        speed_factor: float,
 ) -> None:
     safe_path = str(image_path).replace("\\", "/")
     start_scale, end_scale = (1.0, 1.20) if zoom_dir == "in" else (1.20, 1.0)
@@ -11525,52 +13717,61 @@ final_clip.set_output()"""
 
 
 def render_slide(
-    vpy_path: Path,
-    output_path: Path,
-    duration: float,
-    fps: int = FPS,
-    fade_out_dur: float = 0.0,
-    max_retries: int = 2,
+        vpy_path: Path,
+        output_path: Path,
+        duration: float,
+        fps: int = FPS,
+        fade_out_dur: float = 0.0,
+        max_retries: int = 2,
 ) -> bool:
-    for attempt in range(max_retries+1):
+    for attempt in range(max_retries + 1):
         try:
             if not vpy_path.exists():
                 return False
-            temp_out=output_path.with_suffix('.temp.mp4')
-            grain=1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
-            contrast=round(random.uniform(*COLOR_CONTRAST_JITTER),3)
-            brightness=round(random.uniform(*COLOR_BRIGHTNESS_JITTER),3)
-            saturation=round(random.uniform(*COLOR_SATURATION_JITTER),3)
-            bitrate=f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
+            temp_out = output_path.with_suffix('.temp.mp4')
+            grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(
+                *FILM_GRAIN_STRENGTH)
+            contrast = round(random.uniform(*COLOR_CONTRAST_JITTER), 3)
+            brightness = round(random.uniform(*COLOR_BRIGHTNESS_JITTER), 3)
+            saturation = round(random.uniform(*COLOR_SATURATION_JITTER), 3)
+            bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
             log.info(
                 "🎛️ [Монтаж] Grain=%s Contrast=%.3f Brightness=%.3f Saturation=%.3f Bitrate=%s",
-                grain,contrast,brightness,saturation,bitrate,
+                grain, contrast, brightness, saturation, bitrate,
             )
-            vf=f"noise=alls={grain}:allf=t+u,eq=contrast={contrast}:brightness={brightness}:saturation={saturation}"
-            encoder=HW_ENCODER if attempt==0 else 'libx264'
-            preset=ENCODER_PRESET if attempt==0 else 'fast'
-            rc=['-rc','vbr','-b:v',bitrate,'-maxrate','12000k'] if attempt==0 else ['-crf','18','-b:v',bitrate]
+            vf = f"noise=alls={grain}:allf=t+u,eq=contrast={contrast}:brightness={brightness}:saturation={saturation}"
+            encoder = HW_ENCODER if attempt == 0 else 'libx264'
+            preset = ENCODER_PRESET if attempt == 0 else 'fast'
+            rc = ['-rc', 'vbr', '-b:v', bitrate, '-maxrate', '12000k'] if attempt == 0 else ['-crf', '18', '-b:v',
+                                                                                             bitrate]
 
             if shutil.which('vspipe'):
-                p1=subprocess.Popen(['vspipe',str(vpy_path),'-c','y4m','-'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-                cmd=['ffmpeg','-y','-i','pipe:','-vf',vf,'-c:v',encoder,'-preset',preset,*rc,'-pix_fmt','yuv420p','-r',str(fps),'-t',str(duration),*FFMPEG_CLEAN_META_VIDEO,str(temp_out)]
-                p2=subprocess.Popen(cmd,stdin=p1.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                p1 = subprocess.Popen(['vspipe', str(vpy_path), '-c', 'y4m', '-'], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+                cmd = ['ffmpeg', '-y', '-i', 'pipe:', '-vf', vf, '-c:v', encoder, '-preset', preset, *rc, '-pix_fmt',
+                       'yuv420p', '-r', str(fps), '-t', str(duration), *FFMPEG_CLEAN_META_VIDEO, str(temp_out)]
+                p2 = subprocess.Popen(cmd, stdin=p1.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 p1.stdout.close()
                 try:
-                    p2.wait(timeout=900); p1.wait(timeout=900)
+                    p2.wait(timeout=900);
+                    p1.wait(timeout=900)
                 except subprocess.TimeoutExpired:
-                    p1.kill(); p2.kill(); raise TimeoutError('Таймаут рендера слайда')
-                if p2.returncode!=0:
+                    p1.kill();
+                    p2.kill();
+                    raise TimeoutError('Таймаут рендера слайда')
+                if p2.returncode != 0:
                     raise RuntimeError(f'FFmpeg code {p2.returncode}')
             else:
                 raise RuntimeError('vspipe не найден')
 
-            if fade_out_dur>0:
-                fade=min(float(fade_out_dur), max(0.05,float(duration)-0.05))
-                fade_tmp=output_path.with_suffix('.fade_temp.mp4')
+            if fade_out_dur > 0:
+                fade = min(float(fade_out_dur), max(0.05, float(duration) - 0.05))
+                fade_tmp = output_path.with_suffix('.fade_temp.mp4')
                 subprocess.run(
-                    ['ffmpeg','-y','-i',str(temp_out),'-vf',f'fade=t=out:st={max(0.0,duration-fade):.3f}:d={fade:.3f}','-c:v',encoder,'-preset',preset,*rc,'-pix_fmt','yuv420p','-r',str(fps),*FFMPEG_CLEAN_META_VIDEO,str(fade_tmp)],
-                    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    ['ffmpeg', '-y', '-i', str(temp_out), '-vf',
+                     f'fade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}', '-c:v', encoder, '-preset', preset,
+                     *rc, '-pix_fmt', 'yuv420p', '-r', str(fps), *FFMPEG_CLEAN_META_VIDEO, str(fade_tmp)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 fade_tmp.replace(output_path)
                 temp_out.unlink(missing_ok=True)
@@ -11578,8 +13779,8 @@ def render_slide(
                 temp_out.replace(output_path)
             return is_valid_video(output_path)
         except Exception as e:
-            log.warning('⚠️ [Монтаж] Ошибка рендера слайда: %s',e)
-            if attempt<max_retries:
+            log.warning('⚠️ [Монтаж] Ошибка рендера слайда: %s', e)
+            if attempt < max_retries:
                 time.sleep(2)
 
     # Last-resort standard FFmpeg still clip; project does not fail just because
@@ -11591,24 +13792,76 @@ def render_slide(
 
 
 def image_to_clip(image_path: Path, output_path: Path, duration: float) -> bool:
-    """Fallback still renderer with the same visual finish as the primary scene renderer."""
+    """Render a still fallback with smooth, continuous 12-15% push/pull zoom."""
+    try:
+        duration_value = float(duration)
+    except (TypeError, ValueError):
+        return False
+    if duration_value <= 0.0 or not is_valid_image(image_path):
+        return False
+
+    total_frames = max(2, int(round(duration_value * FPS)))
+    frame_denominator = max(1, total_frames - 1)
+    zoom_delta = random.uniform(0.12, 0.15)
+    zoom_direction = random.choice(("push_in", "pull_out"))
+    progress = f"(on/{frame_denominator})"
+    eased = f"({progress})*({progress})*(3-2*({progress}))"
+    if zoom_direction == "push_in":
+        zoom_expr = f"1+{zoom_delta:.6f}*({eased})"
+    else:
+        zoom_expr = f"1+{zoom_delta:.6f}*(1-({eased}))"
+
     angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
-    contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(*COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
+    contrast = random.uniform(*COLOR_CONTRAST_JITTER)
+    brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
+    saturation = random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
-    vf = f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*0.965:ih*0.965,scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,setsar=1"
+
+    # Upscale to 4K before zoompan so the 12-15% crop movement is sampled down
+    # to FHD smoothly, rather than exposing source-pixel stepping on small JPGs.
+    vf = (
+        f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
+        "crop=iw*0.965:ih*0.965,"
+        "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=3840:2160,"
+        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d=1:s=1920x1080:fps={FPS},"
+        f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
+        f"noise=alls={grain}:allf=t+u,fps={FPS},setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,setsar=1,format=yuv420p"
+    )
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
-    base = [FFMPEG_BIN, "-y", "-loop", "1", "-i", str(image_path), "-t", f"{duration:.3f}", "-vf", vf, "-r", str(FPS), "-pix_fmt", "yuv420p", "-an"]
-    attempts = [base + ["-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-b:v", bitrate, "-maxrate", "12000k", *FFMPEG_CLEAN_META_VIDEO, str(output_path)], base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", *FFMPEG_CLEAN_META_VIDEO, str(output_path)]]
+    color_vui_args = [
+        "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
+    base = [
+        FFMPEG_BIN, "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(image_path),
+        "-vf", vf, "-frames:v", str(total_frames), "-t", f"{duration_value:.3f}",
+        "-r", str(FPS), "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
+        "-movflags", "+faststart", "-an", *color_vui_args,
+    ]
+    attempts = [
+        base + ["-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate,
+                "-maxrate", "12000k", *FFMPEG_CLEAN_META_VIDEO, str(output_path)],
+        base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                *FFMPEG_CLEAN_META_VIDEO, str(output_path)],
+    ]
+    ensure_directory(output_path.parent)
+    log.info(
+        "🎞️ [image_to_clip] Smooth %s zoom %.0f%% over %.2fs: %s",
+        zoom_direction, zoom_delta * 100.0, duration_value, image_path.name,
+    )
     for cmd in attempts:
         try:
+            output_path.unlink(missing_ok=True)
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
-            if is_valid_video(output_path):
+            actual_duration = get_duration(output_path)
+            if is_valid_video(output_path) and actual_duration is not None and abs(actual_duration - duration_value) <= max(0.10, 1.0 / FPS):
                 return True
-        except Exception:
+        except Exception as exc:
+            log.warning("[image_to_clip] Encoder attempt failed: %s", str(exc)[:300])
             output_path.unlink(missing_ok=True)
     return False
-
-
 
 
 def _load_depth_estimator() -> tuple[Any, Any, Any]:
@@ -11659,7 +13912,8 @@ def initialize_parallax_backend() -> bool:
     if not ENABLE_2_5D_PARALLAX:
         return False
     try:
-        _load_depth_estimator()
+        with _DEPTH_RENDER_LOCK:
+            _load_depth_estimator()
         return True
     except Exception as exc:
         log.warning("⚠️ [Parallax] 2.5D недоступен; используем прежний Ken Burns: %s", exc)
@@ -11673,9 +13927,9 @@ def _depth_cache_is_current(image_path: Path, depth_path: Path, meta_path: Path)
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         stat = image_path.stat()
         return (
-            int(meta.get("source_size", -1)) == stat.st_size
-            and int(meta.get("source_mtime_ns", -1)) == stat.st_mtime_ns
-            and int(meta.get("version", 0)) == 1
+                int(meta.get("source_size", -1)) == stat.st_size
+                and int(meta.get("source_mtime_ns", -1)) == stat.st_mtime_ns
+                and int(meta.get("version", 0)) == 1
         )
     except Exception:
         return False
@@ -11803,15 +14057,42 @@ _LIVING_SUBJECT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-
 _LIVING_NEGATION_PATTERN = re.compile(
     r"\b(?:no|without|exclude|excluding|avoid|absent|absence\s+of|free\s+of|none|nobody|not\s+visible|not\s+present|not\s+shown|no\s+visible)\b",
     re.IGNORECASE,
 )
 
 
+def _strip_prompt_boilerplate(text: str) -> str:
+    cleaned = str(text or "")
+    cleaned = re.sub(
+        rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
+        " ", cleaned, flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.split(rf"(?i){re.escape(FLOW_FINAL_STYLE_LOCK_START)}", cleaned, maxsplit=1)[0]
+    for st in ("photorealistic", "colorful_painterly", "comic_explainer", "cartoon_2d"):
+        for mk in ("image", "video"):
+            for snippet in (visual_style_description(mk, st), visual_style_rules(mk, st)):
+                if snippet:
+                    cleaned = cleaned.replace(snippet, " ")
+    for sep_pat in (
+            r"(?im)^\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|VISUAL MEDIUM(?:\s+FIRST)?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES|LANGUAGE RULE|TEXT RULE|AUDIO RULE|DO NOT|AVOID|IMPORTANT|CRITICAL)\s*[:\-]",
+            r"(?i)(?<=[.!?\n])\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES)\s*[:\-]",
+    ):
+        parts = re.split(sep_pat, cleaned, maxsplit=1)
+        if len(parts) > 1 and parts[0].strip():
+            cleaned = parts[0]
+    cleaned = re.sub(
+        r"(?i)\b(?:first|second|third)[-\s]person\b|\bman[-\s]made\b|\bsimplified\s+rounded\s+human\s+character\s+designs?\b|\bexpressive\s+(?:but\s+coherent\s+)?faces?\b|\bkeep\s+faces?\s+recognisable\b|\bbelievable\s+anatomy\b|\bno\s+(?:talking[-\s]head|people|persons?|humans?|figures?|characters?)\b|\bwithout\s+(?:any\s+)?(?:a\s+)?(?:people|persons?|humans?|figures?|characters?)\b|\b(?:when|if)\s+a\s+(?:person|face)\s+is\s+visible\b",
+        " ",
+        cleaned,
+    )
+    return cleaned
+
+
 def _find_positive_living_match(text: str):
-    """Find a positive person/animal cue while ignoring common negative prompt text."""
+    """Find a positive person/animal cue while ignoring common negative/boilerplate prompt text."""
+    text = _strip_prompt_boilerplate(text)
     for match in _LIVING_SUBJECT_PATTERN.finditer(text or ""):
         token = match.group(0).lower()
         # Avoid matching "man" inside the style phrase "man-made structure".
@@ -11830,10 +14111,10 @@ def _find_positive_living_match(text: str):
 
 
 def scene_has_living_subject(
-    record: dict,
-    scene_plan: Any = None,
-    characters: Any = None,
-    image_path: Path | None = None,
+        record: dict,
+        scene_plan: Any = None,
+        characters: Any = None,
+        image_path: Path | None = None,
 ) -> tuple[bool, str]:
     """Classify living subjects from the VISUAL PROMPT only (no face detector).
 
@@ -11846,7 +14127,7 @@ def scene_has_living_subject(
         str(record.get("visual_prompt", "")),
         str(record.get("scene_description", "")),
     ]
-    visual_prompt = " ".join(p for p in visual_prompt_parts if p).strip()
+    visual_prompt = _strip_prompt_boilerplate(" ".join(p for p in visual_prompt_parts if p)).strip()
     plan_text = str(scene_plan or record.get("plan", ""))
 
     if visual_prompt:
@@ -11879,19 +14160,91 @@ def scene_has_living_subject(
     return False, "no living-subject cue in visual prompt"
 
 
+def _scene_whisper_beat_offset(
+        segments: list[dict[str, Any]],
+        scene_start: float,
+        scene_end: float,
+) -> float | None:
+    """Return a scene-relative Whisper sentence/pause boundary in the central 32-68% window."""
+    duration = float(scene_end) - float(scene_start)
+    if duration < 0.5:
+        return None
+    lower = float(scene_start) + duration * 0.32
+    upper = float(scene_start) + duration * 0.68
+    midpoint = float(scene_start) + duration * 0.50
+    candidates: list[tuple[float, float, float]] = []
+    ordered_segments = []
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        try:
+            ordered_segments.append((float(segment.get("start", 0.0)),
+                                     float(segment.get("end", 0.0)), segment))
+        except (TypeError, ValueError):
+            continue
+    ordered_segments.sort(key=lambda item: (item[0], item[1]))
+    for segment_index, (seg_start, seg_end, segment) in enumerate(ordered_segments):
+        words = segment.get("words") or []
+        if isinstance(words, list) and words:
+            valid_words = []
+            for word in words:
+                if not isinstance(word, dict):
+                    continue
+                try:
+                    word_start = float(word.get("start", 0.0))
+                    word_end = float(word.get("end", word_start))
+                except (TypeError, ValueError):
+                    continue
+                valid_words.append((word_start, word_end, str(word.get("word", ""))))
+            valid_words.sort(key=lambda item: (item[0], item[1]))
+            for word_index, (word_start, word_end, word_text) in enumerate(valid_words):
+                if word_index + 1 < len(valid_words):
+                    next_start = valid_words[word_index + 1][0]
+                    gap = max(0.0, next_start - word_end)
+                    if gap >= 0.12:
+                        boundary = word_end + gap * 0.5
+                        candidates.append((boundary, gap, abs(boundary - midpoint)))
+                if re.search(r"[.!?…][\"'»)]*$", word_text.strip()):
+                    candidates.append((word_end, 0.0, abs(word_end - midpoint)))
+        if re.search(r"[.!?…][\"'»)]*$", str(segment.get("text", "")).strip()):
+            candidates.append((seg_end, 0.0, abs(seg_end - midpoint)))
+        if segment_index + 1 < len(ordered_segments):
+            next_start = ordered_segments[segment_index + 1][0]
+            gap = max(0.0, next_start - seg_end)
+            if gap >= 0.12:
+                boundary = seg_end + gap * 0.5
+                candidates.append((boundary, gap, abs(boundary - midpoint)))
+    eligible = [item for item in candidates if lower <= item[0] <= upper]
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: (item[2], -item[1], item[0]))
+    return round(eligible[0][0] - float(scene_start), 3)
+
+
 def choose_parallax_motion_profile(
-    record: dict,
-    scene_plan: Any,
-    characters: Any,
-    image_path: Path,
-    scene_index: int | None = None,
-    prev_zooms: list[str] | None = None,
-    forced_zoom_dir: str | None = None,
+        record: dict,
+        scene_plan: Any,
+        characters: Any,
+        image_path: Path,
+        scene_index: int | None = None,
+        prev_zooms: list[str] | None = None,
+        forced_zoom_dir: str | None = None,
+        scene_duration: float = 8.0,
+        prev_modes: list[str] | None = None,
+        has_prev_image: bool = False,
+        beat_time_offset: float | None = None,
+        prev_pan_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Choose deterministic 2.5D movement; living subjects retain centered calibrated depth."""
     living, reason = scene_has_living_subject(record, scene_plan=scene_plan, characters=characters, image_path=None)
-    prompt = " ".join([str(record.get("prompt", "")), str(record.get("visual_prompt", "")),
-                       str(record.get("scene_description", "")), str(scene_plan or record.get("plan", ""))]).lower()
+    raw_visual_prompt = " ".join([str(record.get("prompt", "")), str(record.get("visual_prompt", "")),
+                                  str(record.get("scene_description", ""))])
+    raw_visual_prompt = \
+    re.split(r"(?im)^\s*(?:STYLE LOCK|NEGATIVE(?: PROMPT)?|DO NOT|AVOID|INSTRUCTIONS?)\s*[:\-]", raw_visual_prompt)[0]
+    raw_visual_prompt = re.sub(
+        r"(?i)\b(?:no person|without people|no humans|first-person|third-person|no talking[- ]head)\b", " ",
+        raw_visual_prompt)
+    prompt = raw_visual_prompt.lower()
     landscape_cues = re.compile(
         r"\b(?:landscape|wide shot|panorama|desert|mountain|mountains|valley|plain|road|trail|forest|woods|coast|ocean|sea|river|lake|field|horizon|skyline|cityscape|village|architecture|building|buildings|ruins|temple|castle|fortress|street|courtyard|interior|hall|room|corridor|canyon|cliff|waterfall|bridge|object|objects|still life|пейзаж|горы|пустыня|долина|дорога|лес|река|озеро|море|океан|поле|горизонт|здание|архитектура|руины|замок|улица|двор|интерьер|зал|комната|коридор|предмет)\b",
         re.IGNORECASE,
@@ -11900,51 +14253,111 @@ def choose_parallax_motion_profile(
     seed_source = f"{image_path.name}|{record.get('prompt', '')}|{scene_plan or ''}|{scene_index}"
     seed = int(hashlib.md5(seed_source.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
     rng = random.Random(seed)
+    scene_seconds = max(0.0, float(scene_duration or 0.0))
     if living:
         strength = 0.34
-        zoom_amount = rng.choice([0.20, 0.21, 0.22, 0.23])
+        zoom_amount = min(0.15, max(0.06, scene_seconds * rng.uniform(0.0115, 0.0145)))
         pan_dir, pan_multiplier = "center", 0.0
     elif environment_scene:
         strength = 1.00
-        zoom_amount = rng.choice([0.23, 0.24, 0.25, 0.26])
-        pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
-        pan_multiplier = rng.uniform(0.45, 0.55)
+        zoom_amount = min(0.18, max(0.07, scene_seconds * rng.uniform(0.0135, 0.0170)))
     else:
         strength = 0.76
-        zoom_amount = rng.choice([0.21, 0.22, 0.23, 0.24])
-        pan_dir = rng.choice(["left", "right", "diagonal_left", "diagonal_right", "center"])
-        pan_multiplier = rng.uniform(0.45, 0.55)
+        zoom_amount = min(0.16, max(0.065, scene_seconds * rng.uniform(0.0125, 0.0155)))
+
+    # Avoid repeating the same horizontal direction family on adjacent rendered
+    # scenes. No vertical pan directions are selected; their movement stays subtle.
+    pan_options = ["left", "right", "diagonal_left", "diagonal_right", "center"]
+    previous_pan = str((prev_pan_dirs or [])[-1]).strip().lower() if prev_pan_dirs else ""
+    def _pan_family(value: str) -> str:
+        if value in {"left", "diagonal_left"}:
+            return "left"
+        if value in {"right", "diagonal_right"}:
+            return "right"
+        return "center" if value == "center" else value
+    previous_family = _pan_family(previous_pan)
+    available_pan_options = [
+        value for value in pan_options
+        if _pan_family(value) != previous_family
+    ] if previous_pan else list(pan_options)
+    if living:
+        pan_dir, pan_multiplier = "center", 0.0
+    else:
+        pan_dir = rng.choice(available_pan_options or pan_options)
+        if scene_seconds <= 6.0:
+            pan_multiplier = rng.uniform(0.20, 0.32)
+        else:
+            pan_multiplier = rng.uniform(0.35, 0.50)
+            pan_multiplier *= min(1.0, max(0.55, scene_seconds / 9.0))
     zoom_dir = str(forced_zoom_dir) if forced_zoom_dir in {"in", "out"} else rng.choice(["in", "out"])
     prior = list(prev_zooms or [])
     if forced_zoom_dir not in {"in", "out"} and len(prior) >= 2 and prior[-1] == prior[-2] == zoom_dir:
         zoom_dir = "out" if zoom_dir == "in" else "in"
     profile = "pull_out" if zoom_dir == "out" else "push_in"
-    turn_strength = rng.choice([0.62, 0.66, 0.70])
+    turn_strength = rng.choice([0.42, 0.48, 0.54])
     turn_direction = rng.choice([-1.0, 1.0])
+
+    # A separate deterministic stream preserves the existing depth/zoom/pan choices.
+    motion_rng = random.Random(seed ^ 0x5A17C3E9)
+    previous_modes = list(prev_modes or [])
+    eligible_modes = ["punch_in_drift", "cinematic_breath"]
+    if float(scene_duration) >= 7.5:
+        eligible_modes.append("two_phase_beat")
+    draw = motion_rng.random()
+    if "two_phase_beat" in eligible_modes and draw < 0.34:
+        motion_mode = "two_phase_beat"
+    elif draw < 0.67:
+        motion_mode = "punch_in_drift"
+    else:
+        motion_mode = "cinematic_breath"
+    if previous_modes and motion_mode == previous_modes[-1]:
+        alternatives = [mode for mode in eligible_modes if mode != previous_modes[-1]]
+        if alternatives:
+            motion_mode = alternatives[motion_rng.randrange(len(alternatives))]
+        else:
+            motion_mode = "punch_in_drift" if previous_modes[-1] != "punch_in_drift" else "cinematic_breath"
+    beat_ratio = None
+    try:
+        candidate_ratio = float(beat_time_offset) / max(0.001, float(scene_duration))
+        if 0.30 <= candidate_ratio <= 0.70:
+            beat_ratio = candidate_ratio
+    except (TypeError, ValueError):
+        pass
+    if beat_ratio is None:
+        beat_ratio = random.Random(seed ^ 0xA1B2C3D4).uniform(0.45, 0.56)
+
     return {
         "living_subject": living,
-        "reason": reason if living else ("landscape/environment prompt" if environment_scene else "general visual prompt"),
+        "reason": reason if living else (
+            "landscape/environment prompt" if environment_scene else "general visual prompt"),
         "depth_strength": strength, "zoom_amount": zoom_amount, "profile": profile,
         "pan_dir": pan_dir, "zoom_dir": zoom_dir, "pan_multiplier": pan_multiplier,
         "turn_strength": turn_strength, "turn_direction": turn_direction,
+        "motion_mode": motion_mode, "motion_seed": seed,
+        "beat_ratio": beat_ratio if motion_mode == "two_phase_beat" else None,
     }
 
 
-def render_parallax_slide(
-    image_path: Path,
-    depth_map_path: Path,
-    output_path: Path,
-    duration: float,
-    fps: int = FPS,
-    fade_out_dur: float = 0.0,
-    zoom_dir: str = "in",
-    pan_dir: str = "right",
-    depth_strength: float = 1.0,
-    zoom_amount: float | None = None,
-    pan_multiplier: float = 1.0,
-    motion_profile: str = "push_in",
-    turn_strength: float = 0.45,
-    turn_direction: float = 1.0,
+def _render_parallax_slide_impl(
+        image_path: Path,
+        depth_map_path: Path,
+        output_path: Path,
+        duration: float,
+        fps: int = FPS,
+        fade_out_dur: float = 0.0,
+        zoom_dir: str = "in",
+        pan_dir: str = "right",
+        depth_strength: float = 1.0,
+        zoom_amount: float | None = None,
+        pan_multiplier: float = 1.0,
+        motion_profile: str = "push_in",
+        turn_strength: float = 0.45,
+        turn_direction: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        motion_mode: str = "cinematic_breath",
+        prev_image_path: Path | None = None,
+        beat_time_offset: float | None = None,
+        seed: int | None = None,
 ) -> bool:
     """Render a still with a centered one-way zoom and the existing MiDaS 2.5D depth effect.
 
@@ -11954,6 +14367,8 @@ def render_parallax_slide(
     """
     torch, cv2, np = _load_depth_estimator()
     estimate_depth_map(image_path, depth_map_path)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("background parallax render cancelled after MiDaS inference")
 
     image = _cv2_read_unicode(image_path, cv2.IMREAD_COLOR, cv2, np)
     depth_u8 = _cv2_read_unicode(depth_map_path, cv2.IMREAD_GRAYSCALE, cv2, np)
@@ -11987,7 +14402,10 @@ def render_parallax_slide(
     # horizontal/vertical shift per depth layer, regardless of the scene category.
     # The low fixed amplitude and contrast-shaped depth map are meant to show
     # separation without relying on strong lateral camera panning.
-    turn_strength = max(0.0, min(1.0, float(turn_strength)))
+    turn_strength = max(0.0, min(0.58, float(turn_strength)))
+    scene_seconds = max(0.0, float(duration))
+    pan_cap = 0.32 if scene_seconds <= 6.0 else 0.55
+    pan_multiplier = min(pan_cap, max(0.0, float(pan_multiplier)))
     turn_dx = (depth_canvas - 0.5) * PARALLAX_CAMERA_TURN_X * turn_strength * (1.0 if turn_direction >= 0 else -1.0)
     turn_dy = (depth_canvas - 0.5) * PARALLAX_CAMERA_TURN_Y * turn_strength * (1.0 if turn_direction >= 0 else -1.0)
 
@@ -12018,6 +14436,9 @@ def render_parallax_slide(
     # map arithmetic on every frame while retaining the native-resolution color source.
     offset_x = (-depth_dx * move_x + turn_dx).astype(np.float32)
     offset_y = (-depth_dy * move_y + turn_dy).astype(np.float32)
+    # Reserve room for the largest depth-layer displacement as well as camera motion.
+    depth_margin_x = max(abs(float(offset_x.min())), abs(float(offset_x.max())))
+    depth_margin_y = max(abs(float(offset_y.min())), abs(float(offset_y.max())))
 
     total_frames = max(1, int(round(float(duration) * fps)))
     log.info(
@@ -12033,10 +14454,84 @@ def render_parallax_slide(
     out_y_grid, out_x_grid = np.mgrid[0:output_h, 0:output_w].astype(np.float32)
     out_x_centered = out_x_grid - output_w * 0.5
     out_y_centered = out_y_grid - output_h * 0.5
-    rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
-    rotation_cos, rotation_sin = math.cos(rotation_angle), math.sin(rotation_angle)
-    rot_x_centered = out_x_centered * rotation_cos - out_y_centered * rotation_sin
-    rot_y_centered = out_x_centered * rotation_sin + out_y_centered * rotation_cos
+    rot_x_centered = np.empty_like(out_x_centered)
+    rot_y_centered = np.empty_like(out_y_centered)
+    rotation_temp = np.empty_like(out_x_centered)
+    base_rotation_angle = math.radians(random.choice((-1, 1)) * random.uniform(0.25, 0.45))
+    motion_mode = str(motion_mode or "cinematic_breath").strip().lower()
+    if motion_mode == "comic_panel_pop":
+        motion_mode = "cinematic_breath"
+    if motion_mode not in {"punch_in_drift", "two_phase_beat", "cinematic_breath"}:
+        motion_mode = "cinematic_breath"
+    motion_seed = int(seed) if seed is not None else int(
+        hashlib.md5(str(image_path).encode("utf-8", errors="ignore")).hexdigest()[:8], 16
+    )
+    motion_rng = random.Random(motion_seed ^ 0x31B7A42D)
+    breath_phase = motion_rng.uniform(0.0, math.tau)
+    punch_duration = motion_rng.uniform(0.38, 0.45)
+    comic_side = ("left", "right", "bottom")[motion_seed % 3]
+    comic_tilt = -0.75 if (motion_seed // 3) % 2 else 0.75
+    comic_background = None
+    comic_shadow_mask = None
+    comic_shadow_black = None
+    comic_shadow_keep_u8 = None
+    comic_panel_width = int(round(output_w * 0.92))
+    comic_panel_height = int(round(output_h * 0.92))
+    comic_shadow_pad = 54
+    if motion_mode == "comic_panel_pop":
+        try:
+            previous_image = _cv2_read_unicode(
+                Path(prev_image_path), cv2.IMREAD_COLOR, cv2, np
+            ) if prev_image_path is not None else None
+            if previous_image is None:
+                raise RuntimeError("previous scene still is unavailable")
+            comic_background = _resize_cover_cv2(previous_image, output_w, output_h, cv2)
+            comic_background = cv2.GaussianBlur(comic_background, (0, 0), sigmaX=30.0)
+            comic_background = np.clip(
+                comic_background.astype(np.float32) * 0.42, 0, 255
+            ).astype(np.uint8)
+            shadow_h = comic_panel_height + comic_shadow_pad * 2
+            shadow_w = comic_panel_width + comic_shadow_pad * 2
+            comic_shadow_mask = np.zeros((shadow_h, shadow_w), dtype=np.uint8)
+            cv2.rectangle(
+                comic_shadow_mask,
+                (comic_shadow_pad, comic_shadow_pad),
+                (comic_shadow_pad + comic_panel_width - 1, comic_shadow_pad + comic_panel_height - 1),
+                255, thickness=-1,
+            )
+            comic_shadow_mask = cv2.GaussianBlur(comic_shadow_mask, (0, 0), sigmaX=24.0)
+            blur_mask_0_to_1 = comic_shadow_mask.astype(np.float32) / 255.0
+            keep_float = 1.0 - (blur_mask_0_to_1 * 0.56)
+            comic_shadow_keep_u8 = np.clip(np.round(keep_float * 256.0), 0, 256).astype(np.uint16)
+            comic_shadow_black = np.zeros((shadow_h, shadow_w, 3), dtype=np.uint8)
+        except Exception:
+            motion_mode = "punch_in_drift"
+            comic_background = None
+            comic_shadow_mask = None
+            comic_shadow_black = None
+            comic_shadow_keep_u8 = None
+    focus_x = canvas_w * 0.5
+    focus_y = canvas_h * 0.5
+    if motion_mode == "two_phase_beat":
+        try:
+            depth_small = cv2.resize(depth_canvas, (96, 54), interpolation=cv2.INTER_AREA)
+            threshold = float(np.percentile(depth_small, 80.0))
+            weights = np.maximum(depth_small - threshold, 0.0)
+            weight_sum = float(weights.sum())
+            if weight_sum > 1e-6:
+                focus_grid_y, focus_grid_x = np.mgrid[0:54, 0:96].astype(np.float32)
+                focus_x_ratio = float((weights * focus_grid_x).sum() / weight_sum) / 95.0
+                focus_y_ratio = float((weights * focus_grid_y).sum() / weight_sum) / 53.0
+                focus_x = min(0.72, max(0.28, focus_x_ratio)) * canvas_w
+                focus_y = min(0.68, max(0.26, focus_y_ratio)) * canvas_h
+        except Exception:
+            focus_x, focus_y = canvas_w * 0.5, canvas_h * 0.5
+    try:
+        beat_ratio = float(beat_time_offset) / max(0.001, float(duration))
+        if not 0.30 <= beat_ratio <= 0.70:
+            raise ValueError("beat offset outside safe scene window")
+    except (TypeError, ValueError):
+        beat_ratio = random.Random(motion_seed ^ 0xA1B2C3D4).uniform(0.45, 0.56)
     temp_path = output_path.with_suffix(".parallax-temp.mp4")
     ensure_directory(output_path.parent)
 
@@ -12059,40 +14554,55 @@ def render_parallax_slide(
     video_filter = ",".join(vf_parts)
 
     def frame_iter():
+        scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(
+            0.05, min(0.26, float(zoom_amount))
+        )
+        output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.95
+        transition_ratio = min(1.0, punch_duration / max(0.001, float(duration)))
         for frame_idx in range(total_frames):
             t = frame_idx / max(1, total_frames - 1)
-            # Quintic smootherstep: zero velocity and acceleration at both ends.
-            # motion progresses only 0 -> 1 (never reverses across the midpoint),
-            # which avoids the apparent mid-shot snap in the previous -1 -> +1 path.
-            eased = t * t * (3.0 - 2.0 * t)
-            # Cubic smoothstep gives a natural S-curve with zero endpoint velocity.
-            motion = eased
-            # Single-direction depth motion only. Each depth layer moves gradually
-            # in the same direction for the entire clip; there is no arc that
-            # reverses around mid-shot. More conservative offsets limit rubbery
-            # distortion at object boundaries.
-            scene_zoom_amount = PARALLAX_ZOOM_AMOUNT if zoom_amount is None else max(0.06, min(0.26, float(zoom_amount)))
-            if zoom_dir == "out":
-                scale = 1.0 + scene_zoom_amount * (1.0 - eased)
+            ease_out = 1.0 - (1.0 - t) ** 3
+            if motion_mode == "punch_in_drift":
+                progress = 0.30 * (1.0 - (1.0 - t) ** 2.4) + 0.70 * t
+            elif motion_mode == "two_phase_beat":
+                transition_width = min(0.65, 3.0 / max(0.001, float(duration)))
+                transition_start = max(0.0, beat_ratio - transition_width * 0.5)
+                transition_u = min(
+                    1.0, max(0.0, (t - transition_start) / max(1e-6, transition_width))
+                )
+                phase_smooth = transition_u * transition_u * (3.0 - 2.0 * transition_u)
+                progress = 0.35 * t + 0.65 * phase_smooth
+            elif motion_mode == "cinematic_breath":
+                smooth = t * t * (3.0 - 2.0 * t)
+                progress = 0.65 * smooth + 0.35 * (1.0 - (1.0 - t) ** 1.8)
             else:
-                scale = 1.0 + scene_zoom_amount * eased
+                progress = ease_out
+            motion = progress
 
-            # IMPORTANT: use floating-point source coordinates for every output
-            # pixel. The previous implementation rounded crop width/height and
-            # camera position to integers, so zoom changed in visible 1-pixel
-            # steps every several frames ("staircase" motion). Remap directly
-            # to the 1920x1080 output grid with sub-pixel coordinates instead.
-            # Camera center drifts in one direction only; no sine/orbit term.
-            cam_cx = canvas_w * 0.5 + camera_move_x * eased * PARALLAX_PAN_AMOUNT_X * pan_multiplier
-            cam_cy = canvas_h * 0.5 + camera_move_y * eased * PARALLAX_PAN_AMOUNT_Y * pan_multiplier
+            if motion_mode == "two_phase_beat":
+                close_scale = 1.0 + max(0.09, scene_zoom_amount * 0.78)
+                end_scale = 1.0 if zoom_dir == "out" else 1.0 + scene_zoom_amount
+                scale = close_scale + (end_scale - close_scale) * progress
+            elif zoom_dir == "out":
+                scale = 1.0 + scene_zoom_amount * (1.0 - progress)
+            else:
+                scale = 1.0 + scene_zoom_amount * progress
 
-            # Preserve headroom smoothly rather than shifting the crop by
-            # rounded integers. When a face/head sits near the top, bias the
-            # source window upward in proportion to the zoomed crop's height.
-            # Convert output FHD pixels to source-canvas pixels with the same scale on
-            # both axes. Using the smaller ratio fills the FHD frame while preserving
-            # aspect ratio (a few source pixels may be cropped horizontally).
-            output_pixel_scale = min(canvas_w / output_w, canvas_h / output_h) * 0.97
+            cam_cx = canvas_w * 0.5 + camera_move_x * progress * PARALLAX_PAN_AMOUNT_X * pan_multiplier
+            cam_cy = canvas_h * 0.5 + camera_move_y * progress * PARALLAX_PAN_AMOUNT_Y * pan_multiplier
+            if motion_mode == "two_phase_beat":
+                cam_cx = focus_x + (canvas_w * 0.5 - focus_x) * progress
+                cam_cy = focus_y + (canvas_h * 0.5 - focus_y) * progress
+
+            if motion_mode in {"punch_in_drift", "cinematic_breath"}:
+                cam_cx += math.sin(t * math.tau * 0.47 + breath_phase) * 4.0 * output_pixel_scale / scale
+                cam_cy += math.sin(t * math.tau * 0.33 + breath_phase * 1.37) * 3.5 * output_pixel_scale / scale
+                rotation_angle = math.radians(
+                    0.35 * math.sin(t * math.tau * 0.29 + breath_phase * 0.73)
+                )
+            else:
+                rotation_angle = base_rotation_angle
+
             if preserve_headroom:
                 visible_h = output_h * output_pixel_scale / scale
                 vertical_room = max(0.0, canvas_h - visible_h)
@@ -12104,14 +14614,36 @@ def render_parallax_slide(
             vertical_room = max(0.0, canvas_h - visible_h)
             cam_cx += camera_move_x * float(pan_multiplier) * horizontal_room * 0.12 * motion
             cam_cy += camera_move_y * float(pan_multiplier) * vertical_room * 0.12 * motion
-            map_x_out = cam_cx + rot_x_centered * output_pixel_scale / scale
-            map_y_out = cam_cy + rot_y_centered * output_pixel_scale / scale
-            map_x_out = map_x_out.astype(np.float32)
-            map_y_out = map_y_out.astype(np.float32)
 
-            # Sample the precomputed offset fields on the FHD camera view, then
-            # sample the native-resolution color image once. The final encoded frame
-            # is FHD, but no reduced-resolution color canvas is used before this step.
+            # Clamp the rotated crop plus breathing headroom to the source canvas.
+            rotation_cos = math.cos(rotation_angle)
+            rotation_sin = math.sin(rotation_angle)
+            half_extent_x = (
+                visible_w * 0.5 * abs(rotation_cos)
+                + visible_h * 0.5 * abs(rotation_sin)
+            )
+            half_extent_y = (
+                visible_h * 0.5 * abs(rotation_cos)
+                + visible_w * 0.5 * abs(rotation_sin)
+            )
+            breathing_margin = 7.0 * output_pixel_scale / max(0.75, scale)
+            margin_x = depth_margin_x + breathing_margin
+            margin_y = depth_margin_y + breathing_margin
+            min_cx, max_cx = half_extent_x + margin_x, canvas_w - half_extent_x - margin_x
+            min_cy, max_cy = half_extent_y + margin_y, canvas_h - half_extent_y - margin_y
+            cam_cx = min(max_cx, max(min_cx, cam_cx)) if min_cx <= max_cx else canvas_w * 0.5
+            cam_cy = min(max_cy, max(min_cy, cam_cy)) if min_cy <= max_cy else canvas_h * 0.5
+
+            # Dynamic rotation uses two linear combinations of cached coordinate grids.
+            np.multiply(out_x_centered, rotation_cos, out=rot_x_centered)
+            np.multiply(out_y_centered, rotation_sin, out=rotation_temp)
+            np.subtract(rot_x_centered, rotation_temp, out=rot_x_centered)
+            np.multiply(out_x_centered, rotation_sin, out=rot_y_centered)
+            np.multiply(out_y_centered, rotation_cos, out=rotation_temp)
+            np.add(rot_y_centered, rotation_temp, out=rot_y_centered)
+            map_x_out = (cam_cx + rot_x_centered * output_pixel_scale / scale).astype(np.float32)
+            map_y_out = (cam_cy + rot_y_centered * output_pixel_scale / scale).astype(np.float32)
+
             offset_x_view = cv2.remap(
                 offset_x, map_x_out, map_y_out,
                 interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
@@ -12124,10 +14656,98 @@ def render_parallax_slide(
             source_map_y = (map_y_out + offset_y_view * motion).astype(np.float32)
             frame = cv2.remap(
                 image_canvas, source_map_x, source_map_y,
-                # Cubic sampling is sharper than bilinear when mapping native pixels
-                # down to FHD, without the much higher cost of an 8x8 Lanczos kernel.
                 interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101,
             )
+
+            if motion_mode == "comic_panel_pop" and comic_background is not None:
+                bg_scale = 1.0 + 0.035 * progress
+                bg_matrix = cv2.getRotationMatrix2D(
+                    (output_w * 0.5, output_h * 0.5), 0.0, bg_scale
+                )
+                bg_matrix[0, 2] += math.sin(t * math.tau * 0.16 + breath_phase) * 7.0
+                bg_matrix[1, 2] += math.cos(t * math.tau * 0.13 + breath_phase) * 5.0
+                composite = cv2.warpAffine(
+                    comic_background, bg_matrix, (output_w, output_h),
+                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT101,
+                )
+
+                elapsed_sec = frame_idx / max(1.0, float(fps))
+                entry_u = min(1.0, max(0.0, elapsed_sec / 0.72))
+                entry_ease = 1.0 - (1.0 - entry_u) ** 3
+                panel_scale = 0.94 + 0.06 * entry_ease
+                if comic_side == "left":
+                    entry_dx, entry_dy = -output_w * 0.07 * (1.0 - entry_ease), 0.0
+                elif comic_side == "right":
+                    entry_dx, entry_dy = output_w * 0.07 * (1.0 - entry_ease), 0.0
+                else:
+                    entry_dx, entry_dy = 0.0, output_h * 0.07 * (1.0 - entry_ease)
+
+                scaled_w = max(2, int(round(comic_panel_width * panel_scale)))
+                scaled_h = max(2, int(round(comic_panel_height * panel_scale)))
+                panel = cv2.resize(frame, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
+                panel = cv2.copyMakeBorder(
+                    panel, 5, 5, 5, 5, cv2.BORDER_CONSTANT, value=(244, 242, 236)
+                )
+                panel = cv2.copyMakeBorder(
+                    panel, 3, 3, 3, 3, cv2.BORDER_CONSTANT, value=(24, 24, 24)
+                )
+                angle = comic_tilt * (1.0 - entry_ease)
+                rotated_w = panel.shape[1]
+                rotated_h = panel.shape[0]
+                panel_matrix = cv2.getRotationMatrix2D(
+                    (panel.shape[1] * 0.5, panel.shape[0] * 0.5), angle, 1.0
+                )
+                rotated_panel = cv2.warpAffine(
+                    panel, panel_matrix, (rotated_w, rotated_h),
+                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(28, 28, 28),
+                )
+                center_x = output_w * 0.5 + entry_dx
+                center_y = output_h * 0.5 + entry_dy
+                shadow_x = int(round(center_x - (comic_panel_width + comic_shadow_pad * 2) * 0.5 + 6))
+                shadow_y = int(round(center_y - (comic_panel_height + comic_shadow_pad * 2) * 0.5 + 10))
+                shadow_h, shadow_w = comic_shadow_mask.shape
+                sx0, sy0 = max(0, shadow_x), max(0, shadow_y)
+                sx1, sy1 = min(output_w, shadow_x + shadow_w), min(output_h, shadow_y + shadow_h)
+                if sx1 > sx0 and sy1 > sy0:
+                    # Only the four exposed strips need shadow; the panel covers the center.
+                    strips = (
+                        (0, 0, shadow_w, comic_shadow_pad),
+                        (0, comic_shadow_pad + comic_panel_height, shadow_w, shadow_h),
+                        (0, comic_shadow_pad, comic_shadow_pad, comic_panel_height),
+                        (comic_shadow_pad + comic_panel_width, comic_shadow_pad, shadow_w, comic_panel_height),
+                    )
+                    for strip_x, strip_y, strip_w, strip_h in strips:
+                        tx0 = max(sx0, shadow_x + strip_x)
+                        ty0 = max(sy0, shadow_y + strip_y)
+                        tx1 = min(sx1, shadow_x + strip_x + strip_w)
+                        ty1 = min(sy1, shadow_y + strip_y + strip_h)
+                        if tx1 <= tx0 or ty1 <= ty0:
+                            continue
+                        mask_roi = comic_shadow_keep_u8[
+                            ty0 - shadow_y:ty1 - shadow_y,
+                            tx0 - shadow_x:tx1 - shadow_x,
+                        ]
+                        background_roi = composite[ty0:ty1, tx0:tx1]
+                        background_roi[:] = (
+                            (background_roi.astype(np.uint16) * mask_roi[:, :, None]) >> 8
+                        ).astype(np.uint8)
+
+                card_x = int(round(center_x - rotated_w * 0.5))
+                card_y = int(round(center_y - rotated_h * 0.5))
+                cx0, cy0 = max(0, card_x), max(0, card_y)
+                cx1, cy1 = min(output_w, card_x + rotated_w), min(output_h, card_y + rotated_h)
+                if cx1 > cx0 and cy1 > cy0:
+                    card_roi = rotated_panel[
+                        cy0 - card_y:cy1 - card_y, cx0 - card_x:cx1 - card_x
+                    ]
+                    dest_roi = composite[cy0:cy1, cx0:cx1]
+                    alpha = min(1.0, max(0.0, elapsed_sec / 0.28))
+                    if alpha < 1.0:
+                        cv2.addWeighted(dest_roi, 1.0 - alpha, card_roi, alpha, 0.0, dst=dest_roi)
+                    else:
+                        dest_roi[:] = card_roi
+                frame = composite
             yield np.ascontiguousarray(frame)
 
     last_error = None
@@ -12143,7 +14763,8 @@ def render_parallax_slide(
             "-s", f"{output_w}x{output_h}", "-r", str(fps), "-i", "pipe:0",
             "-vf", video_filter,
             "-c:v", encoder, *encoder_args,
-            "-pix_fmt", "yuv420p", "-an", "-t", f"{duration:.3f}",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-an", "-t",
+            f"{duration:.3f}",
             *FFMPEG_CLEAN_META_VIDEO, str(temp_path),
         ]
         proc = None
@@ -12154,7 +14775,11 @@ def render_parallax_slide(
             )
             assert proc.stdin is not None
             for frame in frame_iter():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("background parallax render cancelled")
                 proc.stdin.write(frame.tobytes())
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("background parallax render cancelled")
             proc.stdin.close()
             proc.stdin = None
             return_code = proc.wait(timeout=max(900, int(duration * 4)))
@@ -12187,13 +14812,88 @@ def render_parallax_slide(
     raise RuntimeError(f"Не удалось закодировать 2.5D-слайд: {last_error}")
 
 
+def render_parallax_slide(
+        *args,
+        motion_mode: str = "cinematic_breath",
+        prev_image_path: Path | None = None,
+        beat_time_offset: float | None = None,
+        seed: int | None = None,
+        **kwargs,
+) -> bool:
+    """Serialize MiDaS model access and 2.5D rendering across intro/scene callers."""
+    with _DEPTH_RENDER_LOCK:
+        return _render_parallax_slide_impl(
+            *args, motion_mode=motion_mode, prev_image_path=prev_image_path,
+            beat_time_offset=beat_time_offset, seed=seed, **kwargs,
+        )
+
+
+@dataclass(frozen=True)
+class ParallaxRenderTask:
+    scene_index: int
+    image_path: Path
+    clip_path: Path
+    depth_map_path: Path
+    duration: float
+    fps: int
+    zoom_dir: str
+    pan_dir: str
+    depth_strength: float
+    zoom_amount: float
+    pan_multiplier: float
+    motion_profile: str
+    turn_strength: float
+    turn_direction: float
+    motion_mode: str = "cinematic_breath"
+    prev_image_path: Path | None = None
+    beat_time_offset: float | None = None
+    motion_seed: int = 0
+
+
+def _render_scene_parallax_task(
+        task: ParallaxRenderTask,
+        cancel_event: threading.Event | None = None,
+) -> float:
+    """Render one immutable task and atomically publish only a validated MP4."""
+    started = time.monotonic()
+    temp_output = task.clip_path.with_suffix(".bg.tmp.mp4")
+    ensure_directory(task.clip_path.parent)
+    temp_output.unlink(missing_ok=True)
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("background parallax render cancelled before start")
+        rendered = render_parallax_slide(
+            task.image_path, task.depth_map_path, temp_output, task.duration,
+            fps=task.fps, fade_out_dur=0.0, zoom_dir=task.zoom_dir,
+            pan_dir=task.pan_dir, depth_strength=task.depth_strength,
+            zoom_amount=task.zoom_amount, pan_multiplier=task.pan_multiplier,
+            motion_profile=task.motion_profile, turn_strength=task.turn_strength,
+            turn_direction=task.turn_direction, cancel_event=cancel_event,
+            motion_mode=task.motion_mode, prev_image_path=task.prev_image_path,
+            beat_time_offset=task.beat_time_offset, seed=task.motion_seed,
+        )
+        if not rendered or not is_valid_video(temp_output):
+            raise RuntimeError("MiDaS worker produced an invalid temporary MP4")
+        actual_duration = get_duration(temp_output)
+        tolerance = max(0.35, 1.0 / max(1, int(task.fps)))
+        if actual_duration is None or abs(float(actual_duration) - task.duration) > tolerance:
+            raise RuntimeError(
+                f"temporary MP4 duration mismatch: expected={task.duration:.3f}s actual={actual_duration}"
+            )
+        os.replace(temp_output, task.clip_path)
+        return time.monotonic() - started
+    finally:
+        temp_output.unlink(missing_ok=True)
+
+
 def audit_mp4_container(path: Path) -> list[str]:
     """Inspect top-level MP4 boxes; skip mdat payloads and inspect moov metadata."""
     issues: list[str] = []
     if not path.is_file():
         return ["file_missing"]
     size = path.stat().st_size
-    markers = (b"lavf", b"lavc", b"google", b"encoder", b"writing application", b"creation_time", b"com.apple.quicktime", b"handler_name")
+    markers = (b"lavf", b"lavc", b"google", b"encoder", b"writing application", b"creation_time",
+               b"com.apple.quicktime", b"handler_name")
     try:
         with path.open("rb") as media:
             while media.tell() + 8 <= size:
@@ -12275,7 +14975,7 @@ def inspect_mp4_provenance(path: Path) -> dict[str, Any]:
     try:
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         if probe.returncode == 0 and probe.stdout.strip():
             parsed = json.loads(probe.stdout)
@@ -12321,7 +15021,7 @@ def has_audio_stream(path: Path) -> bool:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=30,
         )
         return bool(result.stdout.strip())
@@ -12368,11 +15068,12 @@ def _is_native_fhd_h264(path: Path, target_duration: float | None = None) -> boo
         result = subprocess.run(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height,pix_fmt,avg_frame_rate",
+                "-show_entries",
+                "stream=codec_name,profile,width,height,pix_fmt,avg_frame_rate,sample_aspect_ratio,time_base",
                 "-of", "json", str(path),
             ],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=30, check=True,
+            text=True, encoding="utf-8", errors="replace", timeout=30, check=True,
         )
         streams = json.loads(result.stdout).get("streams", [])
         if not streams:
@@ -12385,11 +15086,14 @@ def _is_native_fhd_h264(path: Path, target_duration: float | None = None) -> boo
         except Exception:
             return False
         if not (
-            stream.get("codec_name") == "h264"
-            and int(stream.get("width", 0)) == 1920
-            and int(stream.get("height", 0)) == 1080
-            and stream.get("pix_fmt") == "yuv420p"
-            and abs(fps_value - FPS) < 0.02
+                stream.get("codec_name") == "h264"
+                and int(stream.get("width", 0)) == 1920
+                and int(stream.get("height", 0)) == 1080
+                and stream.get("pix_fmt") == "yuv420p"
+                and stream.get("profile") in {"High", "Main"}
+                and stream.get("sample_aspect_ratio") == "1:1"
+                and stream.get("time_base") == "1/15360"
+                and abs(fps_value - FPS) < 0.02
         ):
             return False
         if target_duration is not None:
@@ -12402,53 +15106,30 @@ def _is_native_fhd_h264(path: Path, target_duration: float | None = None) -> boo
 
 
 def normalize_clip(
-    input_path: Path,
-    output_path: Path,
-    target_duration: float | None = None,
-    preserve_audio: bool = False,
+        input_path: Path,
+        output_path: Path,
+        target_duration: float | None = None,
+        preserve_audio: bool = False,
 ) -> None:
-    """Normalize clips but stream-copy an already-compliant FHD video stream.
+    """Re-encode every montage input to a shared CFR/H.264 stream and zero-based PTS.
 
-    This avoids an unnecessary lossy video encode after the native-resolution MiDaS
-    render. Only audio may be re-encoded when the montage requires a uniform audio track.
+    A deterministic video stream contract is more important here than avoiding one
+    additional encode: it prevents intro/main concat seams from inheriting irregular
+    packet timestamps or incompatible MP4 time bases.
     """
     duration_arg = ["-t", f"{target_duration:.3f}"] if target_duration is not None else []
+    color_vui_args = [
+        "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
+    clean_meta_args = FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO
 
-    if _is_native_fhd_h264(input_path, target_duration):
-        duration = target_duration if target_duration is not None else (get_duration(input_path) or 0.1)
-        if preserve_audio and not has_audio_stream(input_path):
-            fast_cmd = [
-                "ffmpeg", "-y", "-i", str(input_path),
-                "-f", "lavfi", "-t", f"{duration:.3f}", "-i",
-                "anullsrc=channel_layout=stereo:sample_rate=44100",
-                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                "-t", f"{duration:.3f}", str(output_path),
-            ]
-        elif preserve_audio:
-            fast_cmd = [
-                "ffmpeg", "-y", "-i", str(input_path),
-                "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                "-af", "aresample=async=1:first_pts=0",
-                "-t", f"{duration:.3f}", str(output_path),
-            ]
-        else:
-            fast_cmd = [
-                "ffmpeg", "-y", "-i", str(input_path),
-                "-map", "0:v:0", "-c:v", "copy", "-an",
-                "-t", f"{duration:.3f}", str(output_path),
-            ]
-        try:
-            subprocess.run(fast_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except Exception as exc:
-            output_path.unlink(missing_ok=True)
-            log.warning("[Montage] Не удалось быстро скопировать совместимый FHD-поток; выполняю полную нормализацию: %s", exc)
+    # Always re-encode concat inputs: packet-copy can retain non-zero/irregular PTS
+    # and incompatible time bases at the intro/main seam.
 
     vf = (
         "scale=1920:1080:force_original_aspect_ratio=decrease,"
-        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setsar=1,setpts=PTS-STARTPTS"
     )
 
     if preserve_audio:
@@ -12462,7 +15143,7 @@ def normalize_clip(
                 "-i", str(input_path),
                 "-vf", vf,
                 "-r", str(FPS),
-                "-pix_fmt", "yuv420p",
+                "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
                 "-c:v", HW_ENCODER,
                 "-preset", ENCODER_PRESET,
                 "-b:v", "8000k",
@@ -12473,6 +15154,8 @@ def normalize_clip(
                 "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
                 *duration_arg,
+                *color_vui_args,
+                *clean_meta_args,
                 str(output_path),
             ]
         else:
@@ -12489,11 +15172,14 @@ def normalize_clip(
                 "-map", "1:a:0",
                 "-c:v", HW_ENCODER,
                 "-preset", ENCODER_PRESET,
+                "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
                 "-b:v", "8000k",
                 "-c:a", "aac",
                 "-ar", "44100",
                 "-ac", "2",
                 "-t", f"{duration:.3f}",
+                *color_vui_args,
+                *clean_meta_args,
                 str(output_path),
             ]
     else:
@@ -12502,12 +15188,14 @@ def normalize_clip(
             "-i", str(input_path),
             "-vf", vf,
             "-r", str(FPS),
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
             "-c:v", HW_ENCODER,
             "-preset", ENCODER_PRESET,
             "-b:v", "8000k",
             "-an",
             *duration_arg,
+            *color_vui_args,
+            *clean_meta_args,
             str(output_path),
         ]
 
@@ -12550,10 +15238,10 @@ def normalize_clip(
 
 
 def normalize_clip_for_concat(
-    input_path: Path,
-    output_path: Path,
-    target_duration: float | None = None,
-    preserve_audio: bool = False,
+        input_path: Path,
+        output_path: Path,
+        target_duration: float | None = None,
+        preserve_audio: bool = False,
 ) -> None:
     normalize_clip(
         input_path,
@@ -12561,6 +15249,7 @@ def normalize_clip_for_concat(
         target_duration=target_duration,
         preserve_audio=preserve_audio,
     )
+
 
 def trim_video(input_path: Path, output_path: Path, duration: float) -> None:
     """Trim a media file to an explicitly requested duration."""
@@ -12599,24 +15288,93 @@ def _write_ffconcat_listing(paths: list[Path], listing: Path) -> None:
             handle.write(_ffconcat_file_line(path))
 
 
+def _parse_ffconcat_input_paths(listing: Path) -> list[Path]:
+    """Parse file directives written by _ffconcat_file_line, reversing its escaping."""
+    paths: list[Path] = []
+    try:
+        lines = listing.read_text(encoding="utf-8-sig").splitlines()
+    except Exception as exc:
+        log.warning("[A/V Timing] Could not read ffconcat listing %s: %s", listing.name, exc)
+        return paths
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line.startswith("file '") or not line.endswith("'"):
+            continue
+        value = line[6:-1]
+        # _ffconcat_file_line escapes apostrophes as '\\'' and backslashes as '\\\\'.
+        value = value.replace("'\\''", "'").replace("\\\\", "\\")
+        path = Path(value)
+        if not path.is_absolute():
+            path = listing.parent / path
+        paths.append(path)
+    return paths
+
+
+def _sum_ffconcat_input_durations(
+        listing: Path,
+        input_paths: list[Path] | None = None,
+) -> float | None:
+    """Sum actual media-file durations; concat-list format.duration is often N/A."""
+    paths = list(input_paths) if input_paths is not None else _parse_ffconcat_input_paths(listing)
+    if not paths:
+        return None
+    total = 0.0
+    for path in paths:
+        duration = get_duration(path)
+        if duration is None or float(duration) <= 0.0 or not math.isfinite(float(duration)):
+            log.warning(
+                "[A/V Timing] Cannot determine positive duration for ffconcat input: %s",
+                path,
+            )
+            return None
+        total += float(duration)
+    return total if total > 0.0 and math.isfinite(total) else None
+
+
+def _video_stream_signature(path: Path) -> tuple[Any, ...] | None:
+    """Read fields that must match before a safe MP4 stream-copy concat."""
+    try:
+        result = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+             "-show_entries",
+             "stream=codec_name,profile,pix_fmt,r_frame_rate,time_base,width,height,sample_aspect_ratio",
+             "-of", "json", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", timeout=30, check=True,
+        )
+        streams = json.loads(result.stdout).get("streams", [])
+        if not streams:
+            return None
+        stream = streams[0]
+        keys = ("codec_name", "profile", "pix_fmt", "r_frame_rate", "time_base",
+                "width", "height", "sample_aspect_ratio")
+        return tuple(stream.get(key) for key in keys)
+    except Exception as exc:
+        log.warning("[Montage] ffprobe stream signature failed for %s: %s", path.name, exc)
+        return None
+
+
 def _run_concat_demuxer_with_fallback(
-    listing: Path,
-    temp_output: Path,
-    output_path: Path,
-    *,
-    preserve_audio: bool,
-    context: str,
-    duration_hint: float | None = None,
+        listing: Path,
+        temp_output: Path,
+        output_path: Path,
+        *,
+        preserve_audio: bool,
+        context: str,
+        duration_hint: float | None = None,
+        allow_stream_copy: bool = True,
 ) -> bool:
-    """Try packet-copy first, then re-encode if streams aren't concat-compatible."""
+    """Try packet-copy only when the caller has verified compatible stream signatures."""
     timeout = max(300, int(duration_hint * 10)) if duration_hint else 900
     base = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "concat", "-safe", "0", "-i", str(listing),
     ]
-    strategies: list[tuple[str, list[str]]] = [
-        ("stream-copy", ["-c", "copy", *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO)]),
-    ]
+    strategies: list[tuple[str, list[str]]] = []
+    if allow_stream_copy:
+        strategies.append(
+            ("stream-copy", ["-c", "copy", *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO)]))
     audio_args = (
         ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
         if preserve_audio
@@ -12627,13 +15385,15 @@ def _run_concat_demuxer_with_fallback(
             "-map", "0:v:0", *audio_args,
             "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET,
             "-b:v", "8000k", "-maxrate", "10000k",
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-movflags", "+faststart",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
+            "-vf", f"fps={FPS},setpts=PTS-STARTPTS,setsar=1", "-r", str(FPS), "-movflags", "+faststart",
             *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO),
         ]),
         ("software-reencode", [
             "-map", "0:v:0", *audio_args,
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-movflags", "+faststart",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360",
+            "-vf", f"fps={FPS},setpts=PTS-STARTPTS,setsar=1", "-r", str(FPS), "-movflags", "+faststart",
             *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO),
         ]),
     ])
@@ -12646,8 +15406,7 @@ def _run_concat_demuxer_with_fallback(
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
+                text=True, encoding="utf-8", errors="replace",
                 timeout=timeout,
             )
             if is_valid_video(temp_output):
@@ -12669,31 +15428,301 @@ def _run_concat_demuxer_with_fallback(
 
 
 def _concat_normalized_parts(parts: list[Path], output_path: Path, temp_dir: Path, preserve_audio: bool = True) -> bool:
-    """Hard-cut fallback for already normalized parts."""
+    """CFR re-encode hard-cut runs; never packet-copy scene boundaries into the montage clock."""
     if not parts:
         return False
     listing = temp_dir / f"{output_path.stem}_fallback_concat.txt"
     _write_ffconcat_listing(parts, listing)
-    temp = output_path.with_suffix(".fallback-temp.mp4")
-    total_duration = sum(get_duration(path) or 0.0 for path in parts)
-    return _run_concat_demuxer_with_fallback(
-        listing, temp, output_path, preserve_audio=preserve_audio,
-        context=output_path.name, duration_hint=total_duration or None,
+    total_duration = _sum_ffconcat_input_durations(listing, parts)
+    if total_duration is None:
+        raise RuntimeError(
+            f"[A/V Timing] Cannot determine input duration; refusing duration padding: {output_path.name}")
+    return _reencode_ffconcat_to_duration(
+        listing, output_path, total_duration, preserve_audio=preserve_audio,
+        context=f"{output_path.name} normalized cut-run", input_paths=parts,
     )
 
 
+def _reencode_ffconcat_to_duration(
+        listing: Path,
+        output_path: Path,
+        expected_duration: float,
+        *,
+        preserve_audio: bool = False,
+        context: str = "concat",
+        input_paths: list[Path] | None = None,
+) -> bool:
+    """Re-encode independently decoded inputs through filter_complex concat.
+
+    The concat demuxer can silently stop at H.264 SPS/PPS/VUI changes between
+    otherwise valid MP4 inputs. Each source is therefore opened as its own input
+    and normalized before the filter concat. Large lists are reduced as a tree
+    of <=12-file batches to bound Windows command-line length and decoder use.
+    """
+    target = max(0.1, float(expected_duration))
+    source_paths = list(input_paths) if input_paths is not None else _parse_ffconcat_input_paths(listing)
+    if not source_paths:
+        raise RuntimeError(f"[A/V Timing] {context}: ffconcat listing contains no readable input paths")
+
+    source_duration = _sum_ffconcat_input_durations(listing, source_paths)
+    if source_duration is None:
+        raise RuntimeError(f"[A/V Timing] {context}: cannot determine input duration; refusing duration padding")
+    missing = max(0.0, target - source_duration)
+    if missing > MAX_ALIGNMENT_PAD_SECONDS:
+        raise RuntimeError(
+            f"[A/V Timing] {context}: source is short by {missing:.3f}s "
+            f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s); rebuild from original all_parts required"
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    run_token = f"{os.getpid()}-{time.time_ns()}"
+    temporary_outputs: list[Path] = []
+    final_temp = output_path.with_name(f".{output_path.stem}.exact-temp-{run_token}.mp4")
+
+    def render_filter_batch(
+            paths: list[Path],
+            destination: Path,
+            batch_target: float,
+            *,
+            batch_context: str,
+    ) -> bool:
+        """Render one bounded batch; caller owns cleanup of destination."""
+        if not paths or len(paths) > 12:
+            raise ValueError(f"{batch_context}: filter concat batch must contain 1..12 files")
+
+        durations: list[float] = []
+        audio_present: list[bool] = []
+        for path in paths:
+            duration = get_duration(path)
+            if duration is None or not math.isfinite(float(duration)) or float(duration) <= 0.0:
+                raise RuntimeError(f"[A/V Timing] {batch_context}: invalid input duration: {path}")
+            durations.append(float(duration))
+            audio_present.append(bool(has_audio_stream(path)) if preserve_audio else False)
+
+        measured_total = sum(durations)
+        batch_pad = max(0.0, float(batch_target) - measured_total)
+        if batch_pad > MAX_ALIGNMENT_PAD_SECONDS:
+            raise RuntimeError(
+                f"[A/V Timing] {batch_context}: batch is short by {batch_pad:.3f}s "
+                f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s)"
+            )
+
+        cmd = [
+            FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
+            "-fflags", "+genpts", "-filter_complex_threads", "2",
+        ]
+        for path in paths:
+            # Paths are passed as argv elements, so Cyrillic and spaces remain safe on Windows.
+            cmd.extend(["-i", str(path)])
+
+        silence_input_indices: dict[int, int] = {}
+        next_input_index = len(paths)
+        if preserve_audio:
+            for index, (duration, has_audio) in enumerate(zip(durations, audio_present)):
+                if not has_audio:
+                    silence_input_indices[index] = next_input_index
+                    cmd.extend([
+                        "-f", "lavfi", "-t", f"{duration:.6f}", "-i",
+                        "anullsrc=channel_layout=stereo:sample_rate=44100",
+                    ])
+                    next_input_index += 1
+
+        filters: list[str] = []
+        for index, duration in enumerate(durations):
+            filters.append(
+                f"[{index}:v:0]fps={FPS},settb=AVTB,setpts=PTS-STARTPTS,"
+                f"format=yuv420p,setsar=1[v{index}]"
+            )
+            if preserve_audio:
+                if audio_present[index]:
+                    filters.append(
+                        f"[{index}:a:0]aresample=44100:async=1:first_pts=0,"
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"asetpts=PTS-STARTPTS,apad,atrim=duration={duration:.6f},"
+                        f"asetpts=PTS-STARTPTS[a{index}]"
+                    )
+                else:
+                    silence_index = silence_input_indices[index]
+                    filters.append(
+                        f"[{silence_index}:a:0]aresample=44100,"
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"atrim=duration={duration:.6f},asetpts=PTS-STARTPTS[a{index}]"
+                    )
+
+        if len(paths) == 1:
+            filters.append(
+                f"[v0]tpad=stop_mode=clone:stop_duration={batch_pad:.6f},"
+                f"fps={FPS},trim=duration={batch_target:.6f},"
+                "setpts=PTS-STARTPTS,setsar=1[vout]"
+            )
+            if preserve_audio:
+                filters.append(
+                    f"[a0]apad,atrim=duration={batch_target:.6f},"
+                    "asetpts=PTS-STARTPTS[aout]"
+                )
+        else:
+            concat_inputs = "".join(
+                f"[v{index}]" + (f"[a{index}]" if preserve_audio else "")
+                for index in range(len(paths))
+            )
+            filters.append(
+                f"{concat_inputs}concat=n={len(paths)}:v=1:a={1 if preserve_audio else 0}"
+                + ("[vcat][acat]" if preserve_audio else "[vcat]")
+            )
+            filters.append(
+                f"[vcat]tpad=stop_mode=clone:stop_duration={batch_pad:.6f},"
+                f"fps={FPS},trim=duration={batch_target:.6f},"
+                "setpts=PTS-STARTPTS,setsar=1[vout]"
+            )
+            if preserve_audio:
+                filters.append(
+                    f"[acat]apad,atrim=duration={batch_target:.6f},"
+                    "asetpts=PTS-STARTPTS[aout]"
+                )
+
+        cmd.extend(["-filter_complex", ";".join(filters), "-map", "[vout]"])
+        if preserve_audio:
+            cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"])
+        else:
+            cmd.append("-an")
+
+        encoders = [
+            (HW_ENCODER, ["-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", "8000k", "-maxrate", "10000k"]),
+            ("libx264", ["-preset", "fast", "-crf", "18"]),
+        ]
+        failures: list[str] = []
+        destination.unlink(missing_ok=True)
+        for encoder, encoder_args in encoders:
+            try:
+                destination.unlink(missing_ok=True)
+                output_args = [
+                    "-c:v", encoder, *encoder_args,
+                    "-pix_fmt", "yuv420p", "-profile:v", "high",
+                    "-color_range", "tv", "-colorspace", "bt709",
+                    "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-r", str(FPS), "-video_track_timescale", "15360",
+                    "-t", f"{batch_target:.6f}", "-movflags", "+faststart",
+                    *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO),
+                    str(destination),
+                ]
+                completed = subprocess.run(
+                    cmd + output_args,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=max(300, int(batch_target * 10)),
+                )
+                actual = get_duration(destination)
+                delta = abs(float(actual) - float(batch_target)) if actual is not None else float("inf")
+                if is_valid_video(destination) and actual is not None and delta < 0.25:
+                    log.info(
+                        "[A/V Timing] %s batch PASS | files=%s target=%.3fs actual=%.3fs "
+                        "delta=%.3fs pad=%.3fs encoder=%s",
+                        batch_context, len(paths), batch_target, actual, delta, batch_pad, encoder,
+                    )
+                    return True
+                stderr_text = completed.stderr.decode("utf-8", errors="replace") if isinstance(
+                    completed.stderr, bytes
+                ) else str(completed.stderr or "")
+                failures.append(f"{encoder}: invalid output or duration delta={delta:.3f}s {stderr_text[-700:]}")
+            except Exception as exc:
+                detail = getattr(exc, "stderr", b"")
+                if isinstance(detail, bytes):
+                    detail = detail.decode("utf-8", errors="replace")
+                elif not isinstance(detail, str):
+                    detail = str(detail)
+                failures.append(f"{encoder}: {(detail or str(exc))[-1000:]}")
+        destination.unlink(missing_ok=True)
+        log.error("[A/V Timing] %s batch failed: %s", batch_context, " | ".join(failures))
+        return False
+
+    try:
+        # Reduce long lists level-by-level. Every FFmpeg invocation opens <=12
+        # media files; all intermediate MP4s are deleted in the outer finally.
+        current_paths = list(source_paths)
+        level = 0
+        while len(current_paths) > 12:
+            next_level: list[Path] = []
+            for batch_index in range(0, len(current_paths), 12):
+                batch_paths = current_paths[batch_index:batch_index + 12]
+                batch_duration = _sum_ffconcat_input_durations(listing, batch_paths)
+                if batch_duration is None:
+                    raise RuntimeError(
+                        f"[A/V Timing] {context}: cannot sum durations for tree batch {level}:{batch_index // 12}"
+                    )
+                intermediate = output_path.with_name(
+                    f".{output_path.stem}.concat-L{level}-{batch_index // 12}-{run_token}.mp4"
+                )
+                temporary_outputs.append(intermediate)
+                if not render_filter_batch(
+                    batch_paths, intermediate, batch_duration,
+                    batch_context=f"{context} tree L{level} batch {batch_index // 12 + 1}",
+                ):
+                    raise RuntimeError(
+                        f"[A/V Timing] {context}: filter concat tree batch "
+                        f"L{level}/{batch_index // 12 + 1} failed"
+                    )
+                next_level.append(intermediate)
+            current_paths = next_level
+            level += 1
+
+        final_input_duration = 0.0
+        for path in current_paths:
+            duration = get_duration(path)
+            if duration is None or not math.isfinite(float(duration)) or float(duration) <= 0.0:
+                raise RuntimeError(f"[A/V Timing] {context}: invalid reduced input duration: {path}")
+            final_input_duration += float(duration)
+        final_pad = max(0.0, target - final_input_duration)
+        if final_pad > MAX_ALIGNMENT_PAD_SECONDS:
+            raise RuntimeError(
+                f"[A/V Timing] {context}: reduced input is short by {final_pad:.3f}s "
+                f"(limit {MAX_ALIGNMENT_PAD_SECONDS:.3f}s); refusing long freeze"
+            )
+
+        if not render_filter_batch(
+            current_paths, final_temp, target,
+            batch_context=f"{context} final ({len(current_paths)} inputs)",
+        ):
+            raise RuntimeError(
+                f"[A/V Timing] {context}: filter_complex concat failed for {len(current_paths)} inputs"
+            )
+
+        actual = get_duration(final_temp)
+        delta = abs(float(actual) - target) if actual is not None else float("inf")
+        if not is_valid_video(final_temp) or actual is None or delta >= 0.25:
+            raise RuntimeError(
+                f"[A/V Timing] {context}: final duration check failed; "
+                f"target={target:.3f}s actual={actual} delta={delta:.3f}s"
+            )
+        final_temp.replace(output_path)
+        log.info(
+            "[A/V Timing] %s filter_complex concat PASS | source=%.3fs target=%.3fs "
+            "actual=%.3fs delta=%.3fs | inputs=%s | batches=%s",
+            context, source_duration, target, actual, delta, len(source_paths), level,
+        )
+        return True
+    finally:
+        final_temp.unlink(missing_ok=True)
+        for temp_path in temporary_outputs:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                log.warning("[A/V Timing] Не удалось удалить временный concat batch %s: %s",
+                            temp_path, cleanup_exc)
+
+
+
 def _render_crossfade_group(
-    input_paths: list[Path],
-    durations: list[float],
-    output_path: Path,
-    temp_dir: Path,
-    preserve_audio: bool,
-    transitions: list[dict[str, Any]] | None = None,
+        input_paths: list[Path],
+        durations: list[float],
+        output_path: Path,
+        temp_dir: Path,
+        preserve_audio: bool,
+        transitions: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Render only requested dissolves/fade-to-black seams; hard-cut runs are pre-concatenated."""
     if len(input_paths) < 2 or len(input_paths) != len(durations):
         return False
-    transitions = transitions or [{"type": "dissolve", "duration": SLIDE_CROSSFADE_SECONDS} for _ in range(len(input_paths) - 1)]
+    transitions = transitions or [{"type": "dissolve", "duration": SLIDE_CROSSFADE_SECONDS} for _ in
+                                  range(len(input_paths) - 1)]
     if len(transitions) != len(input_paths) - 1:
         return False
     total_duration = sum(max(0.1, float(d)) for d in durations)
@@ -12707,11 +15736,15 @@ def _render_crossfade_group(
             return False
         # Freeze the incoming first frame for T seconds. The scene's actual motion
         # therefore starts on its exact scheduled boundary after the overlap.
-        filters.append(f"[{i}:v]tpad=start_mode=clone:start_duration={transition:.3f},fps={FPS},settb=AVTB,format=yuv420p[p{i}]")
+        filters.append(
+            f"[{i}:v]tpad=start_mode=clone:start_duration={transition:.3f},fps={FPS},settb=AVTB,format=yuv420p[p{i}]")
         next_label = f"xf{i}"
-        kind = "fadeblack" if str(spec.get("type", "dissolve")) == "fadeblack" else "fade"
+        kind = {"whip_left": "smoothleft", "whip_right": "smoothright",
+                "zoom_punch": "zoomin", "dissolve": "fade", "fadeblack": "fadeblack"}.get(
+                    str(spec.get("type", "dissolve")).lower(), "fade")
         offset = max(0.0, accumulated_duration - transition)
-        filters.append(f"[{current_label}][p{i}]xfade=transition={kind}:duration={transition:.3f}:offset={offset:.3f}[{next_label}]")
+        filters.append(
+            f"[{current_label}][p{i}]xfade=transition={kind}:duration={transition:.3f}:offset={offset:.3f}[{next_label}]")
         current_label = next_label
         accumulated_duration += float(durations[i])
     temp_output = output_path.with_suffix(".xfade-temp.mp4")
@@ -12720,8 +15753,10 @@ def _render_crossfade_group(
     for path in input_paths:
         base_cmd.extend(["-i", str(path)])
     if preserve_audio:
-        base_cmd.extend(["-f", "lavfi", "-t", f"{total_duration:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
-    base_cmd.extend(["-filter_complex", ";".join(filters), "-map", f"[{current_label}]"])
+        base_cmd.extend(
+            ["-f", "lavfi", "-t", f"{total_duration:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+    filters.append(f"[{current_label}]setsar=1[vout]")
+    base_cmd.extend(["-filter_complex", ";".join(filters), "-map", "[vout]"])
     if preserve_audio:
         base_cmd.extend(["-map", f"{len(input_paths)}:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"])
     else:
@@ -12730,34 +15765,53 @@ def _render_crossfade_group(
                 ("libx264", ["-preset", "fast", "-crf", "20"])]
     for encoder, encoder_args in encoders:
         temp_output.unlink(missing_ok=True)
-        cmd = base_cmd + ["-c:v", encoder, *encoder_args, "-pix_fmt", "yuv420p", "-r", str(FPS),
-                          "-t", f"{total_duration:.3f}", *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO), str(temp_output)]
+        cmd = base_cmd + ["-c:v", encoder, *encoder_args, "-pix_fmt", "yuv420p", "-profile:v", "high",
+                          "-video_track_timescale", "15360", "-r", str(FPS),
+                          "-t", f"{total_duration:.3f}",
+                          *(FFMPEG_CLEAN_META_AV if preserve_audio else FFMPEG_CLEAN_META_VIDEO), str(temp_output)]
         try:
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=max(900, int(total_duration * 5)))
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=max(900, int(total_duration * 5)))
             actual = get_duration(temp_output)
             if is_valid_video(temp_output) and actual is not None and abs(actual - total_duration) < 0.25:
                 temp_output.replace(output_path)
-                log.info("[Transitions] %s segments; duration %.3fs; transition specs=%s", len(input_paths), actual, transitions)
+                log.info("[Transitions] %s segments; duration %.3fs; transition specs=%s", len(input_paths), actual,
+                         transitions)
                 return True
         except Exception as exc:
-            log.warning("[Transitions] xfade group failed on %s: %s", encoder, exc)
+            stderr_tail = getattr(exc, "stderr", b"")
+            if isinstance(stderr_tail, bytes):
+                stderr_tail = stderr_tail.decode("utf-8", errors="replace")
+            elif not isinstance(stderr_tail, str):
+                stderr_tail = str(stderr_tail)
+            stderr_tail = (stderr_tail or "").strip()[-1000:]
+            log.warning(
+                "[Transitions] xfade group failed on %s: %s | stderr tail (last ~1000 chars): %s",
+                encoder, exc, stderr_tail or "<empty>",
+            )
     temp_output.unlink(missing_ok=True)
+    special_types = {"whip_left", "whip_right", "zoom_punch"}
+    if any(str((item or {}).get("type", "")).lower() in special_types for item in transitions):
+        fallback_specs = [dict(item or {}) for item in transitions]
+        for item in fallback_specs:
+            if str(item.get("type", "")).lower() in special_types:
+                item["type"] = "dissolve"
+        log.warning("[Transitions] Retrying unsupported dynamic xfade as fade before hard-cut fallback")
+        return _render_crossfade_group(input_paths, durations, output_path, temp_dir, preserve_audio, fallback_specs)
     return False
 
 
-
-
-
 def concatenate_videos(
-    video_parts: list[tuple[Path, float | None]],
-    output_path: Path,
-    temp_dir: Path,
-    preserve_audio: bool = False,
-    crossfade_duration: float = 0.0,
-    transition_start_index: int = 0,
-    transitions: list[dict[str, Any]] | None = None,
+        video_parts: list[tuple[Path, float | None]],
+        output_path: Path,
+        temp_dir: Path,
+        preserve_audio: bool = False,
+        crossfade_duration: float = 0.0,
+        transition_start_index: int = 0,
+        transitions: list[dict[str, Any]] | None = None,
+        expected_total: float | None = None,
 ) -> bool:
-    """Normalize once, stream-copy hard-cut runs, and xfade only flagged boundaries."""
+    """Normalize once, xfade requested boundaries, and enforce the requested final clock."""
     indexed = [(idx, p, d) for idx, (p, d) in enumerate(video_parts) if p.exists() and is_valid_video(p)]
     if not indexed:
         return False
@@ -12778,7 +15832,8 @@ def concatenate_videos(
         def spec_after(source_index: int) -> dict[str, Any]:
             if transitions and source_index < len(transitions):
                 item = transitions[source_index] or {}
-                return {"type": str(item.get("type", "cut")), "duration": max(0.0, float(item.get("duration", 0.0) or 0.0))}
+                return {"type": str(item.get("type", "cut")),
+                        "duration": max(0.0, float(item.get("duration", 0.0) or 0.0))}
             if crossfade_duration > 0 and source_index >= transition_start_index:
                 return {"type": "dissolve", "duration": float(crossfade_duration)}
             return {"type": "cut", "duration": 0.0}
@@ -12786,27 +15841,31 @@ def concatenate_videos(
         prefix = [x for x in normalized if x[0] < transition_start_index]
         slides = [x for x in normalized if x[0] >= transition_start_index]
         last_source_index = max((x[0] for x in slides), default=-1)
-        # Merge contiguous hard-cut scenes into one stream-copy file each.
+        # Merge contiguous hard-cut scenes into one deterministic CFR file each.
         runs: list[tuple[Path, float]] = []
         run_transitions: list[dict[str, Any]] = []
         current: list[tuple[int, Path, float]] = []
         for item in slides:
             current.append(item)
             boundary = spec_after(item[0]) if item[0] < last_source_index else {"type": "cut", "duration": 0.0}
-            if boundary["type"] in {"dissolve", "fadeblack"} and boundary["duration"] > 0:
-                run_path = current[0][1] if len(current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
+            if boundary["type"] in {"dissolve", "fadeblack", "whip_left", "whip_right", "zoom_punch"} and boundary["duration"] > 0:
+                run_path = current[0][1] if len(
+                    current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
                 if len(current) > 1:
-                    if not _concat_normalized_parts([x[1] for x in current], run_path, temp_dir, preserve_audio=preserve_audio):
-                        raise RuntimeError("stream-copy concat of cut run failed")
+                    if not _concat_normalized_parts([x[1] for x in current], run_path, temp_dir,
+                                                    preserve_audio=preserve_audio):
+                        raise RuntimeError("CFR re-encode concat of cut run failed")
                     created.append(run_path)
                 runs.append((run_path, sum(x[2] for x in current)))
                 run_transitions.append({"type": boundary["type"], "duration": boundary["duration"]})
                 current = []
         if current:
-            run_path = current[0][1] if len(current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
+            run_path = current[0][1] if len(
+                current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
             if len(current) > 1:
-                if not _concat_normalized_parts([x[1] for x in current], run_path, temp_dir, preserve_audio=preserve_audio):
-                    raise RuntimeError("stream-copy concat of final cut run failed")
+                if not _concat_normalized_parts([x[1] for x in current], run_path, temp_dir,
+                                                preserve_audio=preserve_audio):
+                    raise RuntimeError("CFR re-encode concat of final cut run failed")
                 created.append(run_path)
             runs.append((run_path, sum(x[2] for x in current)))
 
@@ -12817,10 +15876,22 @@ def concatenate_videos(
             slide_output = temp_dir / f"{output_path.stem}_mixed_transitions.mp4"
             if not _render_crossfade_group([x[0] for x in runs], [x[1] for x in runs],
                                            slide_output, temp_dir, preserve_audio, run_transitions):
-                # If transition render fails, retain every scene and preserve exact clock via hard cuts.
-                log.warning("[Transitions] Mixed xfade fallback to stream-copy hard cuts; all scenes retained.")
-                if not _concat_normalized_parts([x[0] for x in runs], slide_output, temp_dir, preserve_audio=preserve_audio):
-                    raise RuntimeError("fallback stream-copy concat failed")
+                # Do not packet-copy the mixed-transition fallback: packet boundaries can
+                # drop a terminal frame or shorten a cut-run. Re-encode to the scheduled clock.
+                slide_expected = sum(float(x[2]) for x in slides)
+                log.warning(
+                    "[Transitions] Mixed xfade fallback: deterministic hard-cut re-encode | scenes=%s target=%.3fs",
+                    len(slides), slide_expected)
+                # Rebuild from every normalized source scene, not the intermediate
+                # stream-copied cut-runs that were prepared only as xfade inputs.
+                fallback_listing = temp_dir / f"{output_path.stem}_mixed_fallback_inputs.txt"
+                _write_ffconcat_listing([x[1] for x in slides], fallback_listing)
+                if not _reencode_ffconcat_to_duration(
+                        fallback_listing, slide_output, slide_expected,
+                        preserve_audio=preserve_audio, context=f"{output_path.name} mixed-xfade fallback",
+                        input_paths=[x[1] for x in slides],
+                ):
+                    raise RuntimeError("fallback re-encode concat failed")
             created.append(slide_output)
 
         final_parts = [x[1] for x in prefix]
@@ -12831,15 +15902,48 @@ def concatenate_videos(
         listing = temp_dir / f"{output_path.stem}_concat_inputs.txt"
         _write_ffconcat_listing(final_parts, listing)
         temp = output_path.with_suffix(".temp.mp4")
-        total_duration = sum(get_duration(p) or 0.0 for p in final_parts)
-        if not _run_concat_demuxer_with_fallback(listing, temp, output_path, preserve_audio=preserve_audio,
-                                                  context=output_path.name, duration_hint=total_duration or None):
+        packet_duration = sum(get_duration(p) or 0.0 for p in final_parts)
+        timeline_duration = sum(float(x[2]) for x in normalized)
+        target_duration = max(0.1, float(expected_total)) if expected_total is not None else timeline_duration
+        signatures = [_video_stream_signature(part) for part in final_parts]
+        signatures_match = bool(signatures) and all(sig is not None and sig == signatures[0] for sig in signatures)
+        if not signatures_match:
+            log.warning(
+                "[Montage] prefix/slide stream mismatch; disabling stream-copy and forcing CFR re-encode | inputs=%s",
+                [part.name for part in final_parts],
+            )
+        if not _run_concat_demuxer_with_fallback(
+                listing, temp, output_path, preserve_audio=preserve_audio,
+                context=output_path.name, duration_hint=target_duration or packet_duration or None,
+                # With more than one file (notably intro + main montage), prefer a
+                # fresh CFR encode even if ffprobe fields happen to match: this resets PTS
+                # at the seam and avoids packet-timestamp discontinuities.
+                allow_stream_copy=signatures_match and len(final_parts) == 1,
+        ):
             raise RuntimeError(f"Не удалось собрать {output_path.name}")
         actual_total = get_duration(output_path)
-        expected_total = sum(x[2] for x in normalized)
-        if actual_total is not None and abs(actual_total - expected_total) >= 0.25:
-            log.error("[A/V Timing] concat duration mismatch: expected=%.3fs actual=%.3fs delta=%.3fs",
-                      expected_total, actual_total, actual_total - expected_total)
+        if actual_total is None:
+            raise RuntimeError(f"Не удалось определить длительность {output_path.name}")
+        frame_tolerance = max(0.01, 1.0 / max(1, int(FPS)))
+        if abs(actual_total - target_duration) > frame_tolerance:
+            log.warning(
+                "[A/V Timing] concat clock differs from target; exact re-encode required | timeline=%.3fs target=%.3fs actual=%.3fs",
+                timeline_duration, target_duration, actual_total)
+            if not _reencode_ffconcat_to_duration(
+                    listing, output_path, target_duration,
+                    preserve_audio=preserve_audio, context=f"{output_path.name} final clock alignment",
+                    input_paths=final_parts,
+            ):
+                raise RuntimeError(
+                    f"A/V duration alignment failed: target={target_duration:.3f}s actual={actual_total:.3f}s")
+            actual_total = get_duration(output_path)
+        final_delta = abs(float(actual_total) - target_duration) if actual_total is not None else float("inf")
+        log.info("[A/V Timing] concat final | timeline=%.3fs target=%.3fs actual=%s delta=%.3fs",
+                 timeline_duration, target_duration,
+                 f"{actual_total:.3f}s" if actual_total is not None else "unknown", final_delta)
+        if actual_total is None or final_delta >= 0.25:
+            raise RuntimeError(
+                f"A/V duration mismatch: target={target_duration:.3f}s actual={actual_total} delta={final_delta:.3f}s")
         log.info("✅ [Montage] %s | scenes=%s | cut-runs=%s | transition boundaries=%s",
                  output_path.name, len(normalized), len(runs), len(run_transitions))
         return is_valid_video(output_path)
@@ -12851,26 +15955,32 @@ def concatenate_videos(
                 pass
 
 
-
-
-
 def ensure_resolution(video_path: Path, output_path: Path):
     try:
-        subprocess.run(['ffmpeg','-y','-i',str(video_path),'-vf','scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1','-r',str(FPS),'-pix_fmt','yuv420p','-c:v',HW_ENCODER,'-preset',ENCODER_PRESET,'-b:v','8000k','-an',str(output_path)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run(['ffmpeg', '-y', '-i', str(video_path), '-vf',
+                        'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1',
+                        '-r', str(FPS), '-pix_fmt', 'yuv420p', '-c:v', HW_ENCODER, '-preset', ENCODER_PRESET, '-b:v',
+                        '8000k', '-an', str(output_path)], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
     except Exception:
-        subprocess.run(['ffmpeg','-y','-i',str(video_path),'-vf','scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1','-r',str(FPS),'-pix_fmt','yuv420p','-c:v','libx264','-preset','fast','-crf','18','-an',str(output_path)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run(['ffmpeg', '-y', '-i', str(video_path), '-vf',
+                        'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1',
+                        '-r', str(FPS), '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'fast', '-crf', '18',
+                        '-an', str(output_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def concatenate_slides(slide_paths: list[Path], output_video_path: Path) -> bool:
-    existing=[p for p in slide_paths if p.exists() and is_valid_video(p)]
+    existing = [p for p in slide_paths if p.exists() and is_valid_video(p)]
     if not existing: return False
-    temp_dir=existing[0].parent
-    norm_slides=[]
-    for i,p in enumerate(existing):
-        norm=temp_dir/f'norm_{i:04d}.mp4'; ensure_resolution(p,norm); norm_slides.append(norm)
-    txt=temp_dir/'inputs.txt'
+    temp_dir = existing[0].parent
+    norm_slides = []
+    for i, p in enumerate(existing):
+        norm = temp_dir / f'norm_{i:04d}.mp4';
+        ensure_resolution(p, norm);
+        norm_slides.append(norm)
+    txt = temp_dir / 'inputs.txt'
     _write_ffconcat_listing(norm_slides, txt)
-    temp=output_video_path.with_suffix('.temp.mp4')
+    temp = output_video_path.with_suffix('.temp.mp4')
     ok = _run_concat_demuxer_with_fallback(
         txt, temp, output_video_path, preserve_audio=False,
         context=output_video_path.name,
@@ -12881,9 +15991,9 @@ def concatenate_slides(slide_paths: list[Path], output_video_path: Path) -> bool
 
 
 def prepare_background_music(
-    files: list[Path],
-    target_duration: float,
-    temp_dir: Path,
+        files: list[Path],
+        target_duration: float,
+        temp_dir: Path,
 ) -> Path | None:
     valid = [f for f in files if is_valid_audio(f)]
     if not valid:
@@ -12928,11 +16038,317 @@ def prepare_background_music(
     return output
 
 
+def _chapter_title_for_language(index: int, language: str) -> str:
+    """Return a short, neutral, non-spoiler documentary intertitle in narration language."""
+    lang = str(language or "en").strip().lower().split("-")[0]
+    titles = {
+        "ru": ["Начало истории", "Новый этап", "Смена обстоятельств", "Дальнейший путь", "Важные события",
+               "Следующий поворот"],
+        "en": ["The Beginning", "A New Chapter", "Changing Circumstances", "The Road Ahead", "Key Developments",
+               "Another Turning Point"],
+        "es": ["El comienzo", "Una nueva etapa", "Nuevas circunstancias", "El camino sigue", "Hechos importantes",
+               "Otro giro"],
+        "pl": ["Początek historii", "Nowy etap", "Zmiana okoliczności", "Dalsza droga", "Ważne wydarzenia",
+               "Kolejny zwrot"],
+        "de": ["Der Anfang", "Ein neuer Abschnitt", "Neue Umstände", "Der weitere Weg", "Wichtige Ereignisse",
+               "Eine neue Wendung"],
+        "fr": ["Le début", "Une nouvelle étape", "Nouveaux éléments", "La suite du parcours", "Les faits marquants",
+               "Un autre tournant"],
+        "it": ["L’inizio", "Una nuova fase", "Nuove circostanze", "Il percorso continua", "Fatti importanti",
+               "Un’altra svolta"],
+        "pt": ["O começo", "Uma nova etapa", "Novas circunstâncias", "O caminho adiante", "Fatos importantes",
+               "Outra virada"],
+    }
+    options = titles.get(lang, titles["en"])
+    return options[min(max(0, int(index)), len(options) - 1)]
+
+
+def _contextual_chapter_title(scene: dict[str, Any], index: int, language: str,
+                              at: float, duration: float) -> str:
+    """Prefer a concise scene-derived heading; use position-aware act labels as fallback."""
+    explicit = str(scene.get("chapter_title", "") or "").strip()
+    source = explicit or str(scene.get("text", "") or "").strip()
+    if source:
+        source = re.sub(r"\s+", " ", source)
+        source = re.sub(r"^[\s\-–—•\d.]+", "", source)
+        clause = re.split(r"(?<=[.!?])\s+|[;:]", source, maxsplit=1)[0].strip(" .,:;—-")
+        words = clause.split()
+        if len(words) >= 3:
+            candidate = " ".join(words[:8]).strip(" ,;:.")
+            if len(candidate) > 54:
+                candidate = candidate[:51].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
+            return candidate[:56]
+    # "Beginning" is reserved for cards in the opening 40 seconds only.
+    if at <= 40.0:
+        return _chapter_title_for_language(0, language)
+    position = min(5, max(1, int((max(0.0, at) / max(1.0, duration)) * 6)))
+    return _chapter_title_for_language(position, language)
+
+
+def build_chapter_plan(
+        main_clips: list[dict[str, Any]],
+        audio_duration: float,
+        narration_language: str,
+) -> list[dict[str, Any]]:
+    """Build deterministic, sparse chapter cards from scene breaks and Whisper pause cues."""
+    try:
+        duration = max(0.0, float(audio_duration))
+    except (TypeError, ValueError):
+        return []
+    if duration < 180.0 or len(main_clips) < 3 or not ENABLE_CHAPTER_TITLE_CARDS:
+        return []
+
+    # For 7–15 minute stories, aim for 2–4 cards. Longer stories scale slowly,
+    # while the hard 60s spacing prevents clusters even when many scene_break flags exist.
+    if 420.0 <= duration <= 900.0:
+        target_count = min(4, max(2, int(round(duration / 240.0))))
+    else:
+        target_count = min(6, max(1, int(round(duration / 240.0))))
+
+    candidates: list[dict[str, Any]] = []
+    time_cues = re.compile(
+        r"\b(?:meanwhile|years later|months later|the next day|later that year|"
+        r"meanwhile|in another place|back in|in \d{3,4}|"
+        r"тем временем|на следующий день|через несколько лет|спустя годы|"
+        r"позже в том же году|в другом месте|в \d{3,4}|"
+        r"następnego dnia|kilka lat później|tymczasem|"
+        r"al día siguiente|años después|mientras tanto|"
+        r"am nächsten tag|jahre später|unterdessen)\b",
+        re.IGNORECASE,
+    )
+    for index in range(1, len(main_clips)):
+        scene = main_clips[index] if isinstance(main_clips[index], dict) else {}
+        try:
+            at = float(scene.get("start", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if at < 15.0 or duration - at < 15.0:
+            continue
+        text_value = str(scene.get("text", "") or "")
+        is_break = bool(scene.get("scene_break", False))
+        pause = float(scene.get("pause_before", 0.0) or 0.0)
+        cue = bool(time_cues.search(text_value))
+        if is_break or cue or pause >= 0.8:
+            priority = 0 if is_break else (1 if cue else 2)
+            candidates.append({"time": at, "priority": priority, "scene_index": index})
+
+    # Deterministic fallback: use major scene boundaries nearest evenly spaced
+    # targets if the semantic planner supplied too few explicit breaks/pauses.
+    if len(candidates) < target_count:
+        known = {round(float(item["time"]), 2) for item in candidates}
+        for index in range(1, len(main_clips)):
+            scene = main_clips[index] if isinstance(main_clips[index], dict) else {}
+            try:
+                at = float(scene.get("start", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if 15.0 < at < duration - 15.0 and round(at, 2) not in known:
+                candidates.append({
+                    "time": at,
+                    "priority": 3,
+                    "scene_index": index,
+                })
+    if not candidates:
+        log.info("[Chapters] 0 cards: no eligible scene boundaries")
+        return []
+
+    candidates.sort(key=lambda item: (int(item["priority"]), float(item["time"]), int(item["scene_index"])))
+    selected: list[dict[str, Any]] = []
+    for slot in range(1, target_count + 1):
+        target_time = duration * slot / (target_count + 1)
+        available = [
+            item for item in candidates
+            if all(abs(float(item["time"]) - float(chosen["time"])) >= 60.0 for chosen in selected)
+        ]
+        if not available:
+            break
+        chosen = min(
+            available,
+            key=lambda item: (
+                abs(float(item["time"]) - target_time),
+                int(item["priority"]),
+                float(item["time"]),
+            ),
+        )
+        selected.append(chosen)
+    selected.sort(key=lambda item: float(item["time"]))
+
+    result: list[dict[str, Any]] = []
+    for index, item in enumerate(selected):
+        at = round(float(item["time"]), 3)
+        result.append({
+            "index": index + 1,
+            "start": at,
+            "end": round(min(duration - 1.0, at + 4.2), 3),
+            "text": _contextual_chapter_title(
+                main_clips[int(item["scene_index"])] if int(item["scene_index"]) < len(main_clips) and isinstance(
+                    main_clips[int(item["scene_index"])], dict) else {},
+                index, narration_language, at, duration,
+            ),
+            "scene_index": int(item["scene_index"]),
+            "source": "scene_break" if int(item["priority"]) == 0 else (
+                "time_or_location_cue" if int(item["priority"]) == 1 else (
+                    "whisper_pause" if int(item["priority"]) == 2 else "sparse_fallback"
+                )
+            ),
+        })
+    return result
+
+
+def _ass_timestamp(seconds: float) -> str:
+    value = max(0.0, float(seconds))
+    hours = int(value // 3600)
+    minutes = int((value % 3600) // 60)
+    whole = int(value % 60)
+    centiseconds = int(round((value - int(value)) * 100.0))
+    if centiseconds >= 100:
+        whole += 1
+        centiseconds = 0
+    if whole >= 60:
+        minutes += 1
+        whole = 0
+    if minutes >= 60:
+        hours += 1
+        minutes = 0
+    return f"{hours}:{minutes:02d}:{whole:02d}.{centiseconds:02d}"
+
+
+def _write_chapter_ass_file(path: Path, chapters: list[dict[str, Any]], visual_style_id: str) -> bool:
+    """Write a transparent, top-left ASS overlay so main captions remain unobstructed."""
+    if not chapters:
+        return False
+    comic = str(visual_style_id or "").strip().lower() == "comic_explainer"
+    bold = -1 if comic else 0
+    outline = 4 if comic else 2
+    # ASS colours are AABBGGRR. Top-left placement avoids the lower subtitle safe area.
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "PlayResX: 1920",
+        "PlayResY: 1080",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Chapter,Roboto Condensed Black,38,&H00FFFFFF,&H000000FF,&HCC080808,&H70000000,{bold},0,0,0,100,100,0,0,3,{outline},1,7,92,100,92,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for chapter in chapters:
+        try:
+            start = float(chapter.get("start", 0.0) or 0.0)
+            end = float(chapter.get("end", start + 4.2) or (start + 4.2))
+            if end <= start:
+                continue
+            label = re.sub(r"\s+", " ", str(chapter.get("text", "") or "")).strip()
+            label = label.replace("{", "").replace("}", "").replace("\\", "").replace("\r", " ").replace("\n", " ")
+            label = label[:100]
+            if not label:
+                continue
+            lines.append(
+                f"Dialogue: 1,{_ass_timestamp(start)},{_ass_timestamp(end)},Chapter,,0,0,0,,{{\\fad(250,400)}}{label}"
+            )
+        except (TypeError, ValueError, AttributeError):
+            continue
+    try:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        return path.is_file() and path.stat().st_size > 100
+    except OSError as exc:
+        log.warning("[Chapters] Не удалось записать ASS-плашки: %s", exc)
+        return False
+
+
+def apply_micro_sfx_to_video(
+        input_path: Path,
+        output_path: Path,
+        event_times: list[float],
+        expected_duration: float,
+) -> bool:
+    """Mix a very quiet low-frequency pulse into an already narrated video, without changing its clock."""
+    if not ENABLE_MICRO_SFX or not event_times or not is_valid_video(input_path):
+        return False
+    duration = get_duration(input_path)
+    if duration is None:
+        return False
+    pulse_duration = max(0.20, min(0.60, float(MICRO_SFX_DURATION)))
+    gain = max(0.0, min(0.04, float(MICRO_SFX_GAIN)))
+    frequency = max(35, min(120, int(MICRO_SFX_FREQUENCY)))
+    pulses = []
+    last_pulse_time = -1e9
+    for raw_time in sorted(set(round(float(value), 3) for value in event_times)):
+        if raw_time < 15.0 or duration - raw_time < 15.0 or raw_time - last_pulse_time < 22.0:
+            continue
+        end_time = min(duration - 0.02, raw_time + pulse_duration)
+        actual_span = end_time - raw_time
+        if actual_span <= 0.10:
+            continue
+        pulses.append(
+            f"if(between(t,{raw_time:.3f},{end_time:.3f}),"
+            f"sin(PI*(t-{raw_time:.3f})/{actual_span:.3f}),0)"
+        )
+        last_pulse_time = raw_time
+    if not pulses:
+        return False
+    envelope = "+".join(pulses)
+    filter_complex = (
+        f"[1:a]volume='{gain:.5f}*({envelope})':eval=frame,lowpass=f=170,"
+        "alimiter=limit=0.12:level=false[sfx];"
+        "[0:a][sfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
+        "alimiter=limit=0.95:level=false[a]"
+    )
+    temp = output_path.with_name(output_path.stem + ".tmp.mp4")
+    try:
+        temp.unlink(missing_ok=True)
+    except OSError as cleanup_exc:
+        log.warning("[SFX] Could not clear stale render temp; skipping accents: %s", cleanup_exc)
+        return False
+    cmd = [
+        FFMPEG_BIN, "-y", "-i", str(input_path),
+        "-f", "lavfi", "-i",
+        f"sine=frequency={frequency}:sample_rate=44100:duration={duration:.3f}",
+        "-filter_complex", filter_complex,
+        "-map", "0:v:0", "-map", "[a]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-ar", "44100", "-ac", "2", "-t", f"{duration:.3f}",
+        *FFMPEG_CLEAN_META_AV, str(temp),
+    ]
+    try:
+        subprocess.run(
+            cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=max(180, int(duration * 2.5)),
+        )
+        actual = get_duration(temp)
+        delta = abs(float(actual) - float(expected_duration)) if actual is not None else float("inf")
+        if not is_valid_video(temp) or actual is None or delta >= 0.25:
+            log.warning(
+                "[SFX] Output rejected: valid=%s duration=%s expected=%.3f delta=%.3f",
+                is_valid_video(temp), actual, expected_duration, delta,
+            )
+            temp.unlink(missing_ok=True)
+            return False
+        temp.replace(output_path)
+        log.info(
+            "[SFX] %s micro-accents mixed | gain=%.4f (%.1f dBFS approx) | A/V Timing=PASS delta=%.3fs",
+            len(pulses), gain, 20.0 * math.log10(max(gain, 1e-8)), delta,
+        )
+        return True
+    except Exception as exc:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        log.warning("[SFX] Micro-accent mix skipped safely: %s", exc)
+        return False
+
+
 def add_audio_to_video(
-    video_path: Path,
-    voice_path: Path,
-    music_path: Path | None,
-    output_path: Path,
+        video_path: Path,
+        voice_path: Path,
+        music_path: Path | None,
+        output_path: Path,
+        micro_sfx_times: list[float] | None = None,
 ) -> bool:
     """Mix narration with optional intro ambience/music, using finite audio streams.
 
@@ -13031,13 +16447,40 @@ def add_audio_to_video(
         if not temp.exists() or temp.stat().st_size < 100_000:
             log.error("[Audio Mix] FFmpeg завершился, но временный MP4 отсутствует/слишком мал: %s", temp)
             return False
+        if not ENABLE_BACKGROUND_MUSIC and ENABLE_MICRO_SFX and micro_sfx_times:
+            sfx_temp = output_path.with_name(output_path.stem + ".micro_sfx_mix.tmp.mp4")
+            try:
+                sfx_temp.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                log.warning("[SFX] Could not clear stale temporary output; skipping accents: %s", cleanup_exc)
+            if apply_micro_sfx_to_video(temp, sfx_temp, micro_sfx_times, video_duration):
+                sfx_temp.replace(temp)
+            else:
+                log.warning("[SFX] Transition accents were not applied; narration/video master remains unchanged.")
+        elif ENABLE_BACKGROUND_MUSIC:
+            log.info("[SFX] 0 micro-accents: background music is configured ON")
+        else:
+            log.info("[SFX] 0 micro-accents: disabled or no eligible fadeblack transitions")
         temp.replace(output_path)
         elapsed = time.monotonic() - started_at
         log.info("[Audio Mix] FFmpeg завершён за %.1f s; проверяю результат %s", elapsed, output_path.name)
         valid = is_valid_video(output_path)
-        if not valid:
-            log.error("[Audio Mix] Итоговый файл не прошёл проверку: %s", output_path)
-        return valid
+        final_duration = get_duration(output_path) if valid else None
+        av_delta = abs(float(final_duration) - float(video_duration)) if final_duration is not None else float("inf")
+        log.info(
+            "[SFX] Final audio/video master A/V Timing=%s | video_clock=%.3fs | muxed_clock=%s | delta=%.3fs",
+            "PASS" if valid and av_delta < 0.25 else "FAIL",
+            video_duration,
+            f"{final_duration:.3f}s" if final_duration is not None else "unknown",
+            av_delta,
+        )
+        if not valid or final_duration is None or av_delta >= 0.25:
+            log.error(
+                "[Audio Mix] Итоговый файл не прошёл проверку/тайминг: valid=%s duration=%s delta=%.3fs path=%s",
+                valid, final_duration, av_delta, output_path,
+            )
+            return False
+        return True
     except subprocess.TimeoutExpired:
         temp_size = 0
         try:
@@ -13073,7 +16516,8 @@ def ensure_final_full_hd(video_path: Path) -> bool:
     attempts = [
         ["ffmpeg", "-y", "-i", str(video_path), "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
          "-c:v", "h264_nvenc", "-preset", ENCODER_PRESET, "-rc", "vbr", "-cq", "18", "-b:v", "10M",
-         "-maxrate", "14M", "-bufsize", "20M", "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_path)],
+         "-maxrate", "14M", "-bufsize", "20M", "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV,
+         str(temp_path)],
         ["ffmpeg", "-y", "-i", str(video_path), "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
          "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
          "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_path)],
@@ -13087,9 +16531,11 @@ def ensure_final_full_hd(video_path: Path) -> bool:
                 log.warning("[Final QA] Было %sx%s; итоговое видео приведено к 1920x1080 Full HD.", width, height)
                 return True
         except Exception as exc:
-            log.warning("[Final QA] Full HD re-encode attempt failed (%s); trying fallback if available.", type(exc).__name__)
+            log.warning("[Final QA] Full HD re-encode attempt failed (%s); trying fallback if available.",
+                        type(exc).__name__)
         temp_path.unlink(missing_ok=True)
-    log.error("[Final QA] Не удалось подтвердить/получить 1920x1080; исходное видео сохранено без изменений (%sx%s).", width, height)
+    log.error("[Final QA] Не удалось подтвердить/получить 1920x1080; исходное видео сохранено без изменений (%sx%s).",
+              width, height)
     return False
 
 
@@ -13130,10 +16576,12 @@ def _stage_subtitle_file_for_ffmpeg(subtitle_file: Path) -> Path:
 
 
 def add_subtitles_to_video(
-    video_path: Path,
-    subtitle_file: Path,
-    output_dir: Path,
-    video_name: str,
+        video_path: Path,
+        subtitle_file: Path,
+        output_dir: Path,
+        video_name: str,
+        chapter_cards: list[dict[str, Any]] | None = None,
+        visual_style_id: str = "realistic",
 ) -> Path | None:
     """Burn captions into the video. A silent copy is never treated as a subtitle success."""
     ensure_directory(output_dir)
@@ -13153,6 +16601,8 @@ def add_subtitles_to_video(
         pass
 
     staged_subtitle: Path | None = None
+    staged_chapters: Path | None = None
+    chapter_ass_path: Path | None = None
     failures: list[str] = []
     try:
         staged_subtitle = _stage_subtitle_file_for_ffmpeg(subtitle_file)
@@ -13166,20 +16616,36 @@ def add_subtitles_to_video(
             "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
         )
         vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
+        if False and chapter_cards:
+            chapter_ass_path = output_dir / f".{video_name}.chapter_cards.ass"
+            if _write_chapter_ass_file(chapter_ass_path, chapter_cards, visual_style_id):
+                staged_chapters = _stage_subtitle_file_for_ffmpeg(chapter_ass_path)
+                chapter_ref = _ffmpeg_filter_quote(str(staged_chapters.resolve()))
+                # Chapter ASS is a second libass layer: top-left placement keeps it clear
+                # of the standard lower-third narration subtitles.
+                vf += f",subtitles=filename={chapter_ref}"
+                log.info(
+                    "[Chapters] Rendering %s cards with preset=%s",
+                    len(chapter_cards), visual_style_id,
+                )
+            else:
+                raise RuntimeError("chapter ASS generation failed")
 
         strategies = [
             (
                 "GPU",
-                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
+                [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
                  "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
                  "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", "8000k",
+                 "-pix_fmt", "yuv420p", "-profile:v", "high", "-r", str(FPS), "-video_track_timescale", "15360",
                  "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_output)],
             ),
             (
                 "CPU",
-                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
+                [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
                  "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
                  "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                 "-profile:v", "high", "-r", str(FPS), "-video_track_timescale", "15360",
                  "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_output)],
             ),
         ]
@@ -13187,8 +16653,8 @@ def add_subtitles_to_video(
         for strategy_name, cmd in strategies:
             try:
                 result = subprocess.run(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    encoding="utf-8", errors="replace", timeout=1800,
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                    timeout=1800,
                 )
                 if result.returncode == 0 and is_valid_video(temp_output):
                     os.replace(temp_output, output)
@@ -13218,6 +16684,16 @@ def add_subtitles_to_video(
                 staged_subtitle.unlink(missing_ok=True)
             except OSError:
                 pass
+        if staged_chapters is not None:
+            try:
+                staged_chapters.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if chapter_ass_path is not None:
+            try:
+                chapter_ass_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             temp_output.unlink(missing_ok=True)
         except OSError:
@@ -13230,6 +16706,7 @@ def add_subtitles_to_video(
     log.error("❌ [Subtitles] Не удалось встроить субтитры; финал НЕ будет отмечен готовым. Подробности: %s", ffmpeg_log)
     return None
 
+
 def check_disk_space(disk_path: Path, required_space_mb: int = 2048) -> bool:
     try:
         return psutil.disk_usage(str(disk_path)).free >= required_space_mb * 1024 * 1024
@@ -13238,16 +16715,17 @@ def check_disk_space(disk_path: Path, required_space_mb: int = 2048) -> bool:
 
 
 def get_unique_temp_dir() -> Path:
-    base=Path(tempfile.gettempdir()) / "flow_pipeline"
-    base.mkdir(parents=True,exist_ok=True)
-    path=base/f"run_{int(time.time())}_{random.randint(1000,9999)}"
-    path.mkdir(parents=True,exist_ok=False)
+    base = Path(tempfile.gettempdir()) / "flow_pipeline"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"run_{int(time.time())}_{random.randint(1000, 9999)}"
+    path.mkdir(parents=True, exist_ok=False)
     return path
 
 
 def clear_temp(temp_to_clear: Path | None) -> None:
     if temp_to_clear and temp_to_clear.exists():
-        shutil.rmtree(temp_to_clear,ignore_errors=True)
+        shutil.rmtree(temp_to_clear, ignore_errors=True)
+
 
 # ============================================================================
 # TITLES / PREVIEWS
@@ -13312,10 +16790,10 @@ def extract_script_body(text: str) -> str:
 
 
 def append_title_variants_to_source_file(
-    script_path: Path,
-    variants_path: Path,
-    fallback_title: str = "",
-    target_lang: str = "ru",
+        script_path: Path,
+        variants_path: Path,
+        fallback_title: str = "",
+        target_lang: str = "ru",
 ) -> list[str]:
     """Append/replace title options in the source .txt without duplicating them on reruns."""
     raw_variants: list[str] = []
@@ -13365,7 +16843,6 @@ def append_title_variants_to_source_file(
     script_path.write_text(body + "\n\n" + "\n".join(appendix) + "\n", encoding="utf-8")
     log.info("[Titles] В исходный текст добавлено вариантов названия: %s", len(raw_variants))
     return raw_variants
-
 
 
 def generate_story_title_seed(story_text: str, target_lang: str = "ru", fallback_name: str = "Documentary") -> str:
@@ -13482,9 +16959,9 @@ def title_variants_need_russian_translation(path: Path, target_lang: str) -> boo
 
 
 def translate_and_paraphrase_title(
-    title: str,
-    output_dir: Path,
-    target_lang: str = "ru",
+        title: str,
+        output_dir: Path,
+        target_lang: str = "ru",
 ) -> str:
     if target_lang == "es":
         prompt = f"""
@@ -13578,11 +17055,13 @@ Original: {title}
     # If the model returned fewer than five distinct options, use a few neutral
     # editorial framings rather than repeating identical titles. They add no new factual claims.
     if target_lang == "es":
-        safe_suffixes = (" — Historia Y Contexto", " — Relato Documental", " — Datos Y Antecedentes", " — Análisis De Los Hechos")
+        safe_suffixes = (" — Historia Y Contexto", " — Relato Documental", " — Datos Y Antecedentes",
+                         " — Análisis De Los Hechos")
     elif target_lang == "pl":
         safe_suffixes = (" — Historia I Kontekst", " — Opowieść Dokumentalna", " — Fakty I Tło", " — Przegląd Wydarzeń")
     else:
-        safe_suffixes = (" — История И Контекст", " — Документальный Рассказ", " — Факты И Предыстория", " — Обзор Событий")
+        safe_suffixes = (" — История И Контекст", " — Документальный Рассказ", " — Факты И Предыстория",
+                         " — Обзор Событий")
     base = candidates[0] if candidates else fallback
     for suffix in safe_suffixes:
         if len(candidates) >= 5 or not base:
@@ -13617,9 +17096,9 @@ Original: {title}
 
 
 def make_clip_intervals(
-    start_time: float,
-    end_time: float,
-    chunk: float = FLOW_CLIP_SECONDS,
+        start_time: float,
+        end_time: float,
+        chunk: float = FLOW_CLIP_SECONDS,
 ) -> list[tuple[float, float]]:
     result = []
     current = start_time
@@ -13635,17 +17114,19 @@ def make_clip_intervals(
 # ============================================================================
 
 
-
 def create_silent_intro_fallback(
-    state: ProjectState,
-    shot_index: int,
-    output_path: Path,
-    matching_image: Path | None = None,
+        state: ProjectState,
+        shot_index: int,
+        output_path: Path,
+        matching_image: Path | None = None,
+        shot_record: dict[str, Any] | None = None,
+        scene_plan: Any = None,
+        characters: Any = None,
 ) -> bool:
-    """Create a silent 8-second clip only from an image generated for this exact shot.
+    """Render the exact matched intro still with MiDaS 2.5D, retaining an FFmpeg reserve.
 
-    Never reuse a previous intro clip, an unrelated character reference, a main-story
-    still, or a neutral dark frame: those would make the visual contradict narration.
+    The depth map is stored in this project's work directory and reused through the
+    standard MiDaS cache. No other shot/image is substituted if the source is missing.
     """
     if matching_image is None or not is_valid_image(Path(matching_image)):
         log.error(
@@ -13655,39 +17136,97 @@ def create_silent_intro_fallback(
         )
         return False
 
+    image_path = Path(matching_image)
     ensure_directory(output_path.parent)
     temp_output = output_path.with_name(output_path.stem + ".matched_still_fallback.tmp.mp4")
     temp_output.unlink(missing_ok=True)
+    record = shot_record if isinstance(shot_record, dict) else {"prompt": ""}
+    character_context = characters if isinstance(characters, (dict, list)) else {}
+
+    # Primary renderer: same semantic profile selection and depth-map cache as
+    # ordinary scenes, with a unique cache file for each intro shot.
     try:
-        # A gentle 5% Ken Burns push keeps the matched still from looking like a frozen
-        # poster, while preserving the exact subject/action chosen for this narration slot.
+        motion_choice = choose_parallax_motion_profile(
+            record,
+            scene_plan=scene_plan if scene_plan is not None else record.get("plan", ""),
+            characters=character_context,
+            image_path=image_path,
+            scene_index=max(0, int(shot_index) - 1),
+            scene_duration=float(FLOW_CLIP_SECONDS),
+        )
+        depth_path = state.work_dir / "depth_maps" / f"intro_{int(shot_index):02d}_depth.png"
+        ensure_directory(depth_path.parent)
+        rendered = render_parallax_slide(
+            image_path,
+            depth_path,
+            temp_output,
+            FLOW_CLIP_SECONDS,
+            fps=FPS,
+            fade_out_dur=0.0,
+            zoom_dir=str(motion_choice["zoom_dir"]),
+            pan_dir=str(motion_choice["pan_dir"]),
+            depth_strength=float(motion_choice["depth_strength"]),
+            zoom_amount=float(motion_choice["zoom_amount"]),
+            pan_multiplier=float(motion_choice["pan_multiplier"]),
+            motion_profile=str(motion_choice["profile"]),
+            turn_strength=float(motion_choice["turn_strength"]),
+            turn_direction=float(motion_choice["turn_direction"]),
+            motion_mode=str(motion_choice.get("motion_mode", "cinematic_breath")),
+            seed=int(motion_choice.get("motion_seed", 0)),
+        )
+        if not rendered or not is_valid_video(temp_output):
+            raise RuntimeError("MiDaS 2.5D renderer returned an invalid clip")
+        actual_duration = get_duration(temp_output)
+        if actual_duration is None or abs(actual_duration - FLOW_CLIP_SECONDS) > 0.10:
+            raise RuntimeError(f"MiDaS 2.5D duration mismatch: {actual_duration}")
+        temp_output.replace(output_path)
+        log.warning(
+            "[Intro Fallback] Flow video shot %s недоступен; fallback отрендерен MiDaS 2.5D "
+            "(profile=%s, zoom=%s, depth=%.2f) из matching still %s.",
+            shot_index, motion_choice["profile"], motion_choice["zoom_dir"],
+            float(motion_choice["depth_strength"]), image_path.name,
+        )
+        return True
+    except Exception as parallax_exc:
+        temp_output.unlink(missing_ok=True)
+        log.warning(
+            "[Intro Fallback] MiDaS 2.5D недоступен для shot %s (%s: %s); "
+            "перехожу ко второму резерву FFmpeg zoom.",
+            shot_index, type(parallax_exc).__name__, str(parallax_exc)[:240],
+        )
+
+    # Second reserve only: retain the previous gentle FFmpeg zoom if MiDaS fails.
+    try:
         cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(matching_image),
+            FFMPEG_BIN, "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(image_path),
             "-t", f"{FLOW_CLIP_SECONDS:.3f}",
             "-vf",
-            "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
-            "zoompan=z='min(zoom+0.000208333,1.05)':x='iw/2-(iw/zoom/2)':"
-            "y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=30,noise=alls=2:allf=t+u,setsar=1",
+            f"scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
+            f"zoompan=z='min(zoom+0.000208333,1.05)':x='iw/2-(iw/zoom/2)':"
+            f"y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps={FPS},noise=alls=2:allf=t+u,setsar=1,format=yuv420p",
             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(temp_output),
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            *FFMPEG_CLEAN_META_VIDEO, str(temp_output),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
-        if is_valid_video(temp_output):
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        actual_duration = get_duration(temp_output)
+        if is_valid_video(temp_output) and actual_duration is not None and abs(
+                actual_duration - FLOW_CLIP_SECONDS) <= 0.10:
             temp_output.replace(output_path)
             log.warning(
-                "[Intro Fallback] Flow video shot %s недоступен; использую 8s-клип "
-                "с лёгким zoom из отдельного изображения той же сцены: %s.",
-                shot_index, Path(matching_image).name,
+                "[Intro Fallback] Shot %s отрендерен резервным FFmpeg zoom (MiDaS 2.5D недоступен): %s.",
+                shot_index, image_path.name,
             )
             return True
+        raise RuntimeError(f"FFmpeg zoom fallback invalid/duration mismatch: {actual_duration}")
     except Exception as exc:
-        log.warning(
-            "[Intro Fallback] Не удалось анимировать согласованное изображение для shot %s (%s).",
-            shot_index, type(exc).__name__,
+        log.error(
+            "[Intro Fallback] Не удалось отрендерить shot %s ни через MiDaS 2.5D, ни через FFmpeg zoom: %s",
+            shot_index, str(exc)[:400],
         )
+        return False
     finally:
         temp_output.unlink(missing_ok=True)
-    return False
 
 
 def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP_SECONDS) -> bool:
@@ -13701,15 +17240,27 @@ def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP
     temp.unlink(missing_ok=True)
     speed_pts = random.uniform(0.985, 1.015)
     pad_seconds = max(0.0, target_duration - current * speed_pts + 0.25)
+    if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
+        log.warning(
+            "[Intro Master] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs.",
+            path.name, pad_seconds, MAX_ALIGNMENT_PAD_SECONDS,
+        )
+        return False
     angle = math.radians(random.choice((-1, 1)) * random.uniform(0.30, 0.45))
     crop = random.uniform(0.950, 0.962)
-    contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(*COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
+    contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
+        *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
-    vf = f"setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+    vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
-        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r", str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
-        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r", str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
+        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+         str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
+         "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
+         *FFMPEG_CLEAN_META_VIDEO, str(temp)],
+        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+         str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
+         "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
     try:
         last_error = None
@@ -13718,7 +17269,8 @@ def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP
             try:
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
                 actual = get_duration(temp)
-                if is_valid_video(temp) and actual is not None and abs(actual - target_duration) <= 0.10 and not has_audio_stream(temp):
+                if is_valid_video(temp) and actual is not None and abs(
+                        actual - target_duration) <= 0.10 and not has_audio_stream(temp):
                     temp.replace(path)
                     log.info("[Intro Master] %s: %.3fs -> %.3fs; silent output", path.name, current, target_duration)
                     return True
@@ -13732,17 +17284,30 @@ def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP
         temp.unlink(missing_ok=True)
 
 
-
 async def build_intro(
-    state: ProjectState,
-    text_content: str,
-    manager: FlowAccountManager,
-    playwright,
-    target_lang: str = "ru",
-    narration_segments: list[dict[str, Any]] | None = None,
+        state: ProjectState,
+        text_content: str,
+        manager: FlowAccountManager,
+        playwright,
+        target_lang: str = "ru",
+        narration_segments: list[dict[str, Any]] | None = None,
 ) -> float:
     intro = state.data["intro"]
-    INTRO_MASTER_VERSION = "intro-silent-fhd-film-master-v1"
+    narration_duration = max((float(x.get("end", 0) or 0) for x in (narration_segments or []) if isinstance(x, dict)),
+                             default=0.0)
+    if narration_duration <= 0.0:
+        narration_duration = float(state.data.get("timing", {}).get("audio_duration", 0.0) or 0.0)
+    saved_plan = intro.get("plan") if isinstance(intro.get("plan"), dict) else None
+    intro_plan = saved_plan if saved_plan and isinstance(saved_plan.get("clip_durations"),
+                                                         list) else plan_floating_intro(narration_segments or [],
+                                                                                        narration_duration)
+    intro["plan"] = intro_plan
+    intro["clip_durations"] = list(intro_plan["clip_durations"])
+    intro["intro_end_time"] = float(intro_plan["intro_end_time"])
+    intro_count = len(intro_plan["clip_durations"])
+    intro_durations = [float(x) for x in intro_plan["clip_durations"]]
+    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v2"
+    state.save()
     if intro.get("master_version") != INTRO_MASTER_VERSION:
         intro["master_version"] = INTRO_MASTER_VERSION
         intro["mastered_clips"] = []
@@ -13756,33 +17321,35 @@ async def build_intro(
 
     prompts = intro.get("prompts", [])
     storyboard_needs_refresh = (
-        not isinstance(prompts, list)
-        or len(prompts) != INTRO_SHOT_COUNT
-        or intro.get("storyboard_version") != INTRO_STORYBOARD_VERSION
+            not isinstance(prompts, list)
+            or len(prompts) != intro_count
+            or intro.get("storyboard_version") != INTRO_STORYBOARD_VERSION
     )
     if storyboard_needs_refresh:
         old_output = Path(str(intro.get("output", ""))) if intro.get("output") else None
         montage_state_at_refresh = state.data.get("montage", {}) if isinstance(state.data.get("montage"), dict) else {}
         final_state_at_refresh = state.data.get("final", {}) if isinstance(state.data.get("final"), dict) else {}
         had_legacy_intro = (
-            bool(prompts)
-            or bool(intro.get("done"))
-            or bool(old_output and old_output.exists())
-            or any(
-                (state.media_dir / f"{kind}_{shot_index:02d}.mp4").is_file()
-                for shot_index in range(1, INTRO_SHOT_COUNT + 1)
-                for kind in ("intro_raw", "intro_clip")
-            )
-            or any(
-                Path(str(montage_state_at_refresh.get(key, "") or "")).is_file()
-                for key in ("no_audio", "with_audio")
-                if str(montage_state_at_refresh.get(key, "") or "").strip()
-            )
-            or bool(str(final_state_at_refresh.get("video", "") or "").strip() and Path(str(final_state_at_refresh.get("video"))).is_file())
+                bool(prompts)
+                or bool(intro.get("done"))
+                or bool(old_output and old_output.exists())
+                or any(
+            (state.media_dir / f"{kind}_{shot_index:02d}.mp4").is_file()
+            for shot_index in range(1, intro_count + 1)
+            for kind in ("intro_raw", "intro_clip")
+        )
+                or any(
+            Path(str(montage_state_at_refresh.get(key, "") or "")).is_file()
+            for key in ("no_audio", "with_audio")
+            if str(montage_state_at_refresh.get(key, "") or "").strip()
+        )
+                or bool(str(final_state_at_refresh.get("video", "") or "").strip() and Path(
+            str(final_state_at_refresh.get("video"))).is_file())
         )
         chars = state.data.get("analysis", {}).get("characters", {})
         ctx = state.data.get("analysis", {}).get("context", {})
-        timed_windows = build_intro_narration_windows(narration_segments)
+        timed_windows = build_intro_narration_windows(narration_segments, shot_count=intro_count,
+                                                      clip_durations=intro_durations)
         timed_opening_text = " ".join(
             str(item.get("text", "") or "").strip() for item in timed_windows
             if str(item.get("text", "") or "").strip()
@@ -13794,27 +17361,27 @@ async def build_intro(
             narration_words = str(text_content or "").split()
             if narration_words:
                 for window_index, window in enumerate(timed_windows):
-                    left = round(window_index * len(narration_words) / INTRO_SHOT_COUNT)
-                    right = round((window_index + 1) * len(narration_words) / INTRO_SHOT_COUNT)
+                    left = round(window_index * len(narration_words) / intro_count)
+                    right = round((window_index + 1) * len(narration_words) / intro_count)
                     window["text"] = " ".join(narration_words[left:right]).strip()
                 timed_opening_text = " ".join(
                     str(item.get("text", "") or "") for item in timed_windows
                 ).strip()
             log.warning(
                 "[Intro Alignment] Whisper timestamps unavailable; using ordered text chunks as a degraded fallback. "
-                "Exact 8-second phrase synchronization cannot be guaranteed in this fallback mode."
+                "Exact Whisper-word synchronization cannot be guaranteed in this fallback mode."
             )
         else:
             log.info(
-                "[Intro Alignment] Создаю 8 shot-промптов по реальным Whisper-таймкодам; "
-                "каждый клип привязан к своей 8-секундной фразе озвучки."
+                "[Intro Alignment] Создаю %s shot-промптов по реальным Whisper-таймкодам; "
+                "каждый клип привязан к своему сохранённому временному окну озвучки.", intro_count
             )
         new_prompts = generate_intro_storyboard_gemini(
             timed_opening_text, chars, ctx, target_lang=target_lang, timed_windows=timed_windows
         )
-        if len(new_prompts) != INTRO_SHOT_COUNT:
+        if len(new_prompts) != intro_count:
             raise FlowTechnicalError(
-                f"Раскадровка интро содержит {len(new_prompts)} кадров вместо {INTRO_SHOT_COUNT}"
+                f"Раскадровка интро содержит {len(new_prompts)} кадров вместо {intro_count}"
             )
 
         # A legacy short intro must not be mistaken for a completed eight-shot intro.
@@ -13823,7 +17390,7 @@ async def build_intro(
             legacy_backup_dir = ensure_directory(state.work_dir / "intro_legacy_backup")
             legacy_assets = [
                 state.media_dir / pattern
-                for shot_index in range(1, INTRO_SHOT_COUNT + 1)
+                for shot_index in range(1, intro_count + 1)
                 for pattern in (f"intro_raw_{shot_index:02d}.mp4", f"intro_clip_{shot_index:02d}.mp4")
             ]
             if old_output and old_output.exists():
@@ -13886,10 +17453,10 @@ async def build_intro(
             final_state["done"] = False
             final_state["subtitles_burned"] = False
 
-        intro["output"] = str(state.media_dir / "intro_64s.mp4")
+        intro["output"] = str(state.media_dir / "intro_floating.mp4")
         intro["prompts"] = new_prompts
         intro["storyboard_version"] = INTRO_STORYBOARD_VERSION
-        intro["target_duration"] = INTRO_TARGET_SECONDS
+        intro["target_duration"] = float(intro_plan["intro_end_time"])
         state.save()
 
     # Older checkpoints may contain prompts made before safety/audio constraints existed.
@@ -13906,25 +17473,30 @@ async def build_intro(
                 )
             )
     state.save()
-    log.info("[Intro Audio] Оставляю природную дорожку Flow примерно на 15%% исходной амплитуды; пики ограничиваются защитным потолком. Gain=%.3f; peak limiter=%.2f.", FLOW_INTRO_AUDIO_GAIN, FLOW_INTRO_AUDIO_PEAK_LIMIT)
+    log.info("[Intro Audio] Используются беззвучно мастеренные клипы; аудиодорожка Flow не включается.")
 
     clip_paths: list[Path] = []
     clip_durations: list[float] = []
     intro_analysis = state.data.get("analysis", {}) if isinstance(state.data.get("analysis"), dict) else {}
     intro_hero_path, intro_hero_entry = get_project_hero_etalon(intro_analysis)
-    intro_character_bible = intro_analysis.get("character_bible", {}) if isinstance(intro_analysis.get("character_bible"), dict) else {}
+    intro_character_bible = intro_analysis.get("character_bible", {}) if isinstance(
+        intro_analysis.get("character_bible"), dict) else {}
     if intro_hero_path:
-        log.info("[Intro Reference] Найден эталон канала для интро: %s; он прикрепляется только к кадрам CAST=PROTAGONIST/BOTH.", intro_hero_path.name)
+        log.info(
+            "[Intro Reference] Найден эталон канала для интро: %s; он прикрепляется только к кадрам CAST=PROTAGONIST/BOTH.",
+            intro_hero_path.name)
 
     for idx, shot in enumerate(intro["prompts"], start=1):
         raw_path = state.media_dir / f"intro_raw_{idx:02d}.mp4"
         clip_path = state.media_dir / f"intro_clip_{idx:02d}.mp4"
-        shot_start = float(shot.get("narration_start", (idx - 1) * FLOW_CLIP_SECONDS) or 0.0)
-        shot_end = float(shot.get("narration_end", idx * FLOW_CLIP_SECONDS) or idx * FLOW_CLIP_SECONDS)
+        shot_target_duration = intro_durations[idx - 1]
+        shot_start = float(shot.get("narration_start", sum(intro_durations[:idx - 1])) or 0.0)
+        shot_end = float(
+            shot.get("narration_end", shot_start + shot_target_duration) or shot_start + shot_target_duration)
         shot_excerpt = re.sub(r"\s+", " ", str(shot.get("narration_excerpt", "") or "").strip())
         log.info(
             "[Intro Alignment] Shot %s/%s -> %s-%s | narration=%s",
-            idx, INTRO_SHOT_COUNT, _format_intro_timecode(shot_start), _format_intro_timecode(shot_end),
+            idx, intro_count, _format_intro_timecode(shot_start), _format_intro_timecode(shot_end),
             shot_excerpt[:260] if shot_excerpt else "[no speech in this window]",
         )
 
@@ -13954,15 +17526,19 @@ async def build_intro(
                 if not any(str(path.resolve()).casefold() == hero_key for path in shot_references):
                     shot_references.insert(0, intro_hero_path)
             if intro_hero_path and cast_mode in {"PROTAGONIST", "BOTH"}:
-                log.info("[Intro Reference] Shot %s/%s CAST=%s; прикрепляю эталон главного героя %s.", idx, INTRO_SHOT_COUNT, cast_mode, intro_hero_path.name)
+                log.info("[Intro Reference] Shot %s/%s CAST=%s; прикрепляю эталон главного героя %s.", idx, intro_count,
+                         cast_mode, intro_hero_path.name)
             elif cast_mode == "NONE":
-                log.info("[Intro Reference] Shot %s/%s CAST=NONE; эталон героя не прикрепляется.", idx, INTRO_SHOT_COUNT)
+                log.info("[Intro Reference] Shot %s/%s CAST=NONE; эталон героя не прикрепляется.", idx, intro_count)
             else:
-                log.info("[Intro Reference] Shot %s/%s CAST=%s; secondary references=%s; герой-эталон не прикрепляется.", idx, INTRO_SHOT_COUNT, cast_mode, len(shot_references))
+                log.info(
+                    "[Intro Reference] Shot %s/%s CAST=%s; secondary references=%s; герой-эталон не прикрепляется.",
+                    idx, intro_count, cast_mode, len(shot_references))
 
             generation_prompt = str(shot.get("prompt", "")).strip()
             hero_key = str(intro_hero_path.resolve()).casefold() if intro_hero_path else ""
-            hero_attached = bool(hero_key and any(str(path.resolve()).casefold() == hero_key for path in shot_references))
+            hero_attached = bool(
+                hero_key and any(str(path.resolve()).casefold() == hero_key for path in shot_references))
             if hero_attached:
                 generation_prompt += (
                     "\n\nINTRO PROTAGONIST ETALON: The attached channel image is the identity reference for the central narrator/main protagonist only. "
@@ -14000,7 +17576,7 @@ async def build_intro(
             except Exception as exc:
                 log.error(
                     "❌ [Intro] Flow не создал клип %s/%s после повторов на профилях и упрощения Gemini: %s",
-                    idx, INTRO_SHOT_COUNT, str(exc)[:300],
+                    idx, intro_count, str(exc)[:300],
                 )
                 # Preserve semantic synchronization: if Flow cannot render this shot as
                 # video, request a still IMAGE from the exact same shot prompt and animate
@@ -14010,12 +17586,12 @@ async def build_intro(
                 fallback_image_path.unlink(missing_ok=True)
                 shot_core = _flow_prompt_core(generation_prompt).strip()
                 still_prompt = (
-                    "Create ONE single full-bleed 16:9 still illustration/frame for this exact intro shot. "
-                    "Preserve the same subject, character identity, visible action, object, location, era, "
-                    "composition and selected visual style from the prompt below. This still will be shown "
-                    "during the exact narration interval assigned to this shot, so do not substitute a generic "
-                    "portrait, unrelated location, stock image, or different story event. No collage, no text, "
-                    "no captions, no logo, no watermark.\n\n" + shot_core
+                        "Create ONE single full-bleed 16:9 still illustration/frame for this exact intro shot. "
+                        "Preserve the same subject, character identity, visible action, object, location, era, "
+                        "composition and selected visual style from the prompt below. This still will be shown "
+                        "during the exact narration interval assigned to this shot, so do not substitute a generic "
+                        "portrait, unrelated location, stock image, or different story event. No collage, no text, "
+                        "no captions, no logo, no watermark.\n\n" + shot_core
                 )
                 still_prompt = apply_visible_text_language_rule(
                     apply_youtube_content_safety_rules(still_prompt, "image"), target_lang
@@ -14038,10 +17614,13 @@ async def build_intro(
                     )
                 fallback_ok = create_silent_intro_fallback(
                     state, idx, raw_path, matching_image=fallback_image_path,
+                    shot_record=shot,
+                    scene_plan=shot.get("plan", "") if isinstance(shot, dict) else "",
+                    characters=intro_analysis.get("characters", {}) if isinstance(intro_analysis, dict) else {},
                 )
                 if not fallback_ok or not is_valid_video(raw_path):
                     raise FlowTechnicalError(
-                        f"Не удалось создать семантически соответствующий клип интро {idx}/{INTRO_SHOT_COUNT}. "
+                        f"Не удалось создать семантически соответствующий клип интро {idx}/{intro_count}. "
                         "Не подставляю чужой кадр; checkpoint сохранён для повторного запуска."
                     ) from exc
                 shutil.copy2(raw_path, clip_path)
@@ -14065,7 +17644,7 @@ async def build_intro(
         # survive. The prompt forbids dialogue/music; final mix keeps this track quiet.
 
         if clip_path.name not in mastered_clips or not is_valid_video(clip_path):
-            if not normalize_intro_clip_duration(clip_path, FLOW_CLIP_SECONDS):
+            if not normalize_intro_clip_duration(clip_path, shot_target_duration):
                 raise FlowTechnicalError(
                     f"Intro {idx}: не удалось выровнять клип по окну озвучки {shot_start:.3f}-{shot_end:.3f}s"
                 )
@@ -14073,9 +17652,9 @@ async def build_intro(
             intro["mastered_clips"] = sorted(mastered_clips)
             state.save()
         duration = get_duration(clip_path)
-        if duration is None or duration <= 0.05 or abs(duration - FLOW_CLIP_SECONDS) > 0.10:
+        if duration is None or duration <= 0.05 or abs(duration - shot_target_duration) > 0.10:
             raise FlowTechnicalError(
-                f"Intro {idx}: длительность {duration!r}s не совпадает с окном {FLOW_CLIP_SECONDS:.1f}s"
+                f"Intro {idx}: длительность {duration!r}s не совпадает с окном {shot_target_duration:.3f}s"
             )
 
         if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
@@ -14108,9 +17687,9 @@ async def build_intro(
         intro["actual_duration"] = sum(clip_durations)
         state.save()
 
-    if len(clip_paths) != INTRO_SHOT_COUNT:
+    if len(clip_paths) != intro_count:
         raise FlowTechnicalError(
-            f"Интро неполное: подготовлено {len(clip_paths)} из {INTRO_SHOT_COUNT} обязательных клипов."
+            f"Интро неполное: подготовлено {len(clip_paths)} из {intro_count} обязательных клипов."
         )
 
     temp = state.work_dir / "intro_concat_full.mp4"
@@ -14167,14 +17746,14 @@ async def build_intro(
         FLOW_INTRO_AUDIO_GAIN,
     )
     intro["actual_duration"] = get_duration(Path(intro["output"])) or actual
-    intro["target_duration"] = INTRO_TARGET_SECONDS
+    intro["target_duration"] = float(intro_plan["intro_end_time"])
     intro["done"] = is_valid_video(Path(intro["output"]))
     state.set_stage("intro_done" if intro["done"] else "intro")
     state.save()
 
     log.info(
-        "🎬 [Intro] Полная фактическая длительность: %.2fs; план: %s клипов примерно по %.1fs (около %.1fs); исходное аудио Flow подмешивается с gain=%.3f.",
-        intro["actual_duration"], INTRO_SHOT_COUNT, FLOW_CLIP_SECONDS, INTRO_TARGET_SECONDS, FLOW_INTRO_AUDIO_GAIN,
+        "🎬 [Intro] Полная фактическая длительность: %.2fs; план: %s клипов; беззвучный мастеринг и Whisper-синхронизация завершены.",
+        intro["actual_duration"], intro_count,
     )
     return intro["actual_duration"]
 
@@ -14204,9 +17783,9 @@ def find_fallback_scene_image(state: ProjectState, current_index: int, target_pa
         try:
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
                 verified_safe = (
-                    isinstance(review, dict)
-                    and review.get("decision") == "PASS"
-                    and review.get("sha256") == sha256_file(candidate)
+                        isinstance(review, dict)
+                        and review.get("decision") == "PASS"
+                        and review.get("sha256") == sha256_file(candidate)
                 )
             else:
                 # With remote vision review disabled, use technical QA and safe prompts.
@@ -14229,9 +17808,9 @@ def find_fallback_scene_image(state: ProjectState, current_index: int, target_pa
             review = matching.get("content_safety_review", {}) if isinstance(matching, dict) else {}
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
                 safe_hash_matches = (
-                    isinstance(review, dict)
-                    and review.get("decision") == "PASS"
-                    and review.get("sha256") == sha256_file(candidate)
+                        isinstance(review, dict)
+                        and review.get("decision") == "PASS"
+                        and review.get("sha256") == sha256_file(candidate)
                 )
             else:
                 safe_hash_matches = True
@@ -14256,7 +17835,8 @@ def find_fallback_scene_image(state: ProjectState, current_index: int, target_pa
             if is_valid_image(extracted) and not image_quality_issues(extracted):
                 if not ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
                     return extracted, "intro fallback frame (technical QA passed; safe-prompt workflow)"
-                intro_review = review_images_for_youtube([extracted], context="Fallback frame from intro video", media_kind="image")
+                intro_review = review_images_for_youtube([extracted], context="Fallback frame from intro video",
+                                                         media_kind="image")
                 if intro_review.get("decision") == "PASS":
                     return extracted, "intro fallback frame (content review passed)"
         except Exception as exc:
@@ -14300,17 +17880,18 @@ def archive_and_reset_for_language_change(state: ProjectState, new_lang: str) ->
         return
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    archive_dir = ensure_directory(state.work_dir / f"language_switch_archive_{previous_lang or 'legacy'}_to_{new_lang}_{timestamp}")
+    archive_dir = ensure_directory(
+        state.work_dir / f"language_switch_archive_{previous_lang or 'legacy'}_to_{new_lang}_{timestamp}")
     targets: list[Path] = []
     for key_path in (
-        state.data.get("audio", {}).get("path"),
-        state.data.get("whisper", {}).get("subtitle_path"),
-        state.data.get("whisper", {}).get("segments_path"),
-        state.data.get("intro", {}).get("output"),
-        state.data.get("montage", {}).get("no_audio"),
-        state.data.get("montage", {}).get("with_audio"),
-        state.data.get("final", {}).get("video"),
-        state.data.get("final", {}).get("subtitles"),
+            state.data.get("audio", {}).get("path"),
+            state.data.get("whisper", {}).get("subtitle_path"),
+            state.data.get("whisper", {}).get("segments_path"),
+            state.data.get("intro", {}).get("output"),
+            state.data.get("montage", {}).get("no_audio"),
+            state.data.get("montage", {}).get("with_audio"),
+            state.data.get("final", {}).get("video"),
+            state.data.get("final", {}).get("subtitles"),
     ):
         if key_path:
             targets.append(Path(str(key_path)))
@@ -14358,10 +17939,11 @@ def archive_and_reset_for_language_change(state: ProjectState, new_lang: str) ->
     intro["clip_durations"] = []
     intro["actual_duration"] = 0.0
     intro["done"] = False
-    intro["output"] = str(state.media_dir / "intro_64s.mp4")
+    intro["output"] = str(state.media_dir / "intro_floating.mp4")
     state.data["main_clips"] = []
     state.data["scene_plan"] = []
-    state.data["timing"] = {"intro_duration": 0.0, "audio_duration": 0.0, "main_timeline_start": 0.0, "timeline_signature": ""}
+    state.data["timing"] = {"intro_duration": 0.0, "audio_duration": 0.0, "main_timeline_start": 0.0,
+                            "timeline_signature": ""}
     state.data["montage"]["done"] = False
     state.data["final"]["title"] = ""
     state.data["final"]["video"] = ""
@@ -14383,14 +17965,37 @@ PROJECT_DONE_MARKER = ".flow_pipeline_done.json"
 THUMBNAIL_DELIVERY_VERSION = 6
 
 
+def _preview_visual_quality_score(path: Path) -> float:
+    """Bounded sharpness/contrast score for deterministic original-preview selection."""
+    try:
+        with Image.open(path) as image:
+            metadata = " ".join(str(value) for value in image.info.values()).casefold()
+            resampling = getattr(Image, "Resampling", Image)
+            gray = np.asarray(
+                image.convert("RGB").resize((256, 144), resampling.LANCZOS).convert("L"),
+                dtype=np.float32,
+            )
+        if gray.size == 0:
+            return 0.0
+        lap = -4.0 * gray[1:-1, 1:-1] + gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
+        score = min(24.0, math.log1p(max(0.0, float(np.var(lap)))) * 2.2)
+        score += min(12.0, float(np.percentile(gray, 95) - np.percentile(gray, 5)) * 0.12)
+        name = path.stem.casefold()
+        if any(term in name or term in metadata for term in ("protagonist", "main character", "hero", "главный герой")):
+            score += 2.0
+        return float(score)
+    except Exception:
+        return 0.0
+
+
 def find_project_preview(folder: Path) -> Path | None:
     """Find an existing user-supplied preview without mistaking scene images/character refs for it."""
     image_suffixes = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     keywords = ("preview", "thumbnail", "thumb", "cover", "poster", "обложка", "превью", "миниатюр", "okladka")
     excluded_parts = {STATE_DIR_NAME.casefold(), WORK_DIR_NAME.casefold(), CHARACTER_REFERENCE_DIR_NAME.casefold()}
 
-    candidates: list[tuple[int, int, int, Path]] = []
-    generic_images: list[tuple[int, int, float, Path]] = []
+    candidates: list[tuple[float, int, int, Path]] = []
+    generic_images: list[tuple[float, int, float, Path]] = []
     try:
         paths = folder.rglob("*")
         for candidate in paths:
@@ -14402,8 +18007,9 @@ def find_project_preview(folder: Path) -> Path | None:
                 if any(part in excluded_parts for part in parts):
                     continue
                 stem = candidate.stem.casefold()
-                if re.fullmatch(r"scene[_-]?\d+", stem) or stem.startswith("fallback_"):
+                if "remainder" in stem or stem.startswith("fallback_"):
                     continue
+                is_scene_image = bool(re.fullmatch(r"scene[_-]?\d+", stem))
                 if stem.startswith("thumb") and "flow_2k" in stem:
                     continue
                 size = candidate.stat().st_size
@@ -14411,15 +18017,14 @@ def find_project_preview(folder: Path) -> Path | None:
                     continue
                 matched = [word for word in keywords if word in stem or any(word in part for part in parts[:-1])]
                 if matched:
-                    score = 100 + len(matched) * 15
+                    score = 220 + len(matched) * 15 + 0.5 * _preview_visual_quality_score(candidate)
                     if len(rel.parts) == 1:
                         score += 40
                     if parts and parts[0] == MEDIA_DIR_NAME.casefold():
                         score -= 10
                     candidates.append((score, -len(rel.parts), size, candidate))
                 else:
-                    # Arbitrarily named source previews are still eligible, but scene renders,
-                    # references and work caches are excluded above.
+                    # Normal scene_XXXX stills can be a better original-preview source than remainder renders.
                     try:
                         with Image.open(candidate) as image:
                             width, height = image.size
@@ -14427,6 +18032,14 @@ def find_project_preview(folder: Path) -> Path | None:
                         aspect_penalty = abs(ratio - (16 / 9))
                         pixels = width * height
                         score = (100.0 - min(100.0, aspect_penalty * 80.0)) + min(100.0, pixels / 30_000.0)
+                        score += _preview_visual_quality_score(candidate)
+                        if is_scene_image:
+                            score += 7.0
+                            scene_match = re.fullmatch(r"scene[_-]?(\d+)", stem)
+                            if scene_match:
+                                scene_number = int(scene_match.group(1))
+                                early_hook_bonus = {1: 18.0, 2: 15.0, 3: 12.0, 4: 10.0}
+                                score += early_hook_bonus.get(scene_number, 0.0)
                         generic_images.append((score, size, float(-len(rel.parts)), candidate))
                     except Exception:
                         continue
@@ -14446,7 +18059,7 @@ def find_project_preview(folder: Path) -> Path | None:
             if not candidate.is_file() or candidate.suffix.casefold() not in image_suffixes:
                 continue
             stem = candidate.stem.casefold()
-            if stem.startswith(("scene_", "thumb", "character", "reference", "ref_", "logo", "avatar")):
+            if "remainder" in stem or stem.startswith(("thumb", "character", "reference", "ref_", "logo", "avatar")):
                 continue
             if candidate.stat().st_size >= 10_000 and is_valid_image(candidate):
                 root_images.append(candidate)
@@ -14466,12 +18079,17 @@ def find_project_preview(folder: Path) -> Path | None:
                 aspect_penalty = abs(ratio - (16 / 9))
                 pixels = width * height
                 score = (100.0 - min(100.0, aspect_penalty * 80.0)) + min(100.0, pixels / 30_000.0)
+                score += _preview_visual_quality_score(candidate)
+                if re.fullmatch(r"scene[_-]?\d+", candidate.stem.casefold()):
+                    score += 7.0
                 ranked.append((score, candidate.stat().st_size, candidate))
             except Exception:
                 continue
         if ranked:
             ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            log.warning("[Preview] Имя оригинального превью не распознано; выбрано самое подходящее широкоформатное изображение из корня: %s", ranked[0][2].name)
+            log.warning(
+                "[Preview] Имя оригинального превью не распознано; выбрано самое подходящее широкоформатное изображение из корня: %s",
+                ranked[0][2].name)
             return ranked[0][2]
     if generic_images:
         generic_images.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
@@ -14551,7 +18169,7 @@ if ($applied) { exit 0 } else { exit 2 }
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-            capture_output=True, text=True, timeout=18,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=18,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode == 0:
@@ -14589,27 +18207,27 @@ def get_project_hero_etalon(analysis: dict[str, Any] | None) -> tuple[Path | Non
 
 
 def append_thumbnail_hero_identity_instruction(
-    prompt: str, hero_entry: dict[str, Any] | None, reference_layout: str
+        prompt: str, hero_entry: dict[str, Any] | None, reference_layout: str
 ) -> str:
     """Tell Flow which attached image is the protagonist identity reference for thumbnail generation."""
     if not reference_layout:
         return str(prompt or "").strip()
     instruction = (
-        "\n\nTHUMBNAIL CHARACTER ETALON INSTRUCTION: " + reference_layout + ". "
-        "The attached channel etalon is a character identity reference, not a scene/composition reference. "
-        "When showing the protagonist, keep the same recognizable face/head shape, hair, eyes, skin tone, age and body proportions from the etalon. "
-        "The selected etalon outfit is the project's default wardrobe; do not revert to a generic outfit in the script if it conflicts. "
-        "Wardrobe may change only when the story context clearly requires a different outfit. Do not add unshown accessories, logos or tools."
+            "\n\nTHUMBNAIL CHARACTER ETALON INSTRUCTION: " + reference_layout + ". "
+                                                                                "The attached channel etalon is a character identity reference, not a scene/composition reference. "
+                                                                                "When showing the protagonist, keep the same recognizable face/head shape, hair, eyes, skin tone, age and body proportions from the etalon. "
+                                                                                "The selected etalon outfit is the project's default wardrobe; do not revert to a generic outfit in the script if it conflicts. "
+                                                                                "Wardrobe may change only when the story context clearly requires a different outfit. Do not add unshown accessories, logos or tools."
     )
     result = str(prompt or "").strip() + instruction
     return append_channel_hero_skin_lock(result, hero_entry, "thumbnail")
 
 
 def prepare_thumbnail_prompt_for_submission(
-    prompt: str,
-    reference_images: list[Path],
-    analysis: dict[str, Any] | None,
-    target_lang: str,
+        prompt: str,
+        reference_images: list[Path],
+        analysis: dict[str, Any] | None,
+        target_lang: str,
 ) -> str:
     """Apply standard thumbnail rules, then put the channel hero skin lock last if its etalon is attached."""
     prepared = apply_visible_text_language_rule(
@@ -14631,7 +18249,8 @@ def prepare_thumbnail_prompt_for_submission(
 def copy_original_preview(folder: Path, output_dir: Path) -> Path | None:
     source = find_project_preview(folder)
     if source is None:
-        log.warning("[Preview] В исходной папке не найдено оригинальное превью по имени/формату; будут сохранены два новых превью.")
+        log.warning(
+            "[Preview] В исходной папке не найдено оригинальное превью по имени/формату; будут сохранены два новых превью.")
         return None
     destination = output_dir / f"Preview_Original{source.suffix.casefold()}"
     try:
@@ -14649,7 +18268,8 @@ def copy_original_preview(folder: Path, output_dir: Path) -> Path | None:
     except Exception as exc:
         log.error("[Preview] Не удалось сохранить оригинальное превью в папку результата: %s", exc)
         # Do not let cleanup delete the only copy of the source preview.
-        raise FlowTechnicalError(f"Не удалось скопировать оригинальное превью в папку финального результата: {exc}") from exc
+        raise FlowTechnicalError(
+            f"Не удалось скопировать оригинальное превью в папку финального результата: {exc}") from exc
 
 
 def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
@@ -14686,9 +18306,9 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
         for thumb in thumbs:
             p = Path(str(thumb.get("path", "")))
             if (
-                not is_valid_image(p)
-                or not preview_image_has_delivery_size(p)
-                or p.name not in expected_names
+                    not is_valid_image(p)
+                    or not preview_image_has_delivery_size(p)
+                    or p.name not in expected_names
             ):
                 return False
             delivered_names.add(p.name)
@@ -14716,7 +18336,8 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
             return False
         # Final video, delivered story text, and images must live outside source folder.
         folder_resolved = folder.resolve()
-        required = [final_path.resolve(), story_text_path.resolve()] + [Path(str(t.get("path", ""))).resolve() for t in thumbs]
+        required = [final_path.resolve(), story_text_path.resolve()] + [Path(str(t.get("path", ""))).resolve() for t in
+                                                                        thumbs]
         if original_copy:
             required.append(Path(original_copy).resolve())
         if any(p == folder_resolved or folder_resolved in p.parents for p in required):
@@ -14739,17 +18360,30 @@ def project_missing_required_intro_clips(folder: Path) -> bool:
         media_dir = folder / MEDIA_DIR_NAME
         # Check actual media-folder contents, not absolute clip paths in state.json:
         # finalization may have renamed the project directory with a _DONE suffix.
+        clip_durations = intro.get("clip_durations")
+        plan_obj = intro.get("plan") if isinstance(intro.get("plan"), dict) else {}
+        if isinstance(clip_durations, list) and clip_durations:
+            intro_count = len(clip_durations)
+        elif isinstance(plan_obj.get("clip_durations"), list) and plan_obj.get("clip_durations"):
+            intro_count = len(plan_obj["clip_durations"])
+        elif isinstance(plan_obj.get("clip_count"), int) and plan_obj["clip_count"] > 0:
+            intro_count = plan_obj["clip_count"]
+        elif isinstance(intro.get("clip_count"), int) and intro["clip_count"] > 0:
+            intro_count = intro["clip_count"]
+        else:
+            intro_count = INTRO_SHOT_COUNT
         missing_intro_clip = any(
             not is_valid_video(media_dir / f"intro_clip_{idx:02d}.mp4")
-            for idx in range(1, INTRO_SHOT_COUNT + 1)
+            for idx in range(1, intro_count + 1)
         )
         intro_output = Path(str(intro.get("output", "") or ""))
         missing_intro_output = bool(intro.get("done")) and (
-            not intro_output.name or not is_valid_video(media_dir / intro_output.name)
+                not intro_output.name or not is_valid_video(media_dir / intro_output.name)
         )
         final = data.get("final", {}) if isinstance(data, dict) else {}
         final_path_value = str(final.get("video", "") or "")
-        missing_final_output = bool(final.get("done")) and bool(final_path_value) and not Path(final_path_value).is_file()
+        missing_final_output = bool(final.get("done")) and bool(final_path_value) and not Path(
+            final_path_value).is_file()
         return missing_intro_clip or missing_intro_output or missing_final_output
     except Exception:
         return False
@@ -14868,6 +18502,32 @@ def finalize_project_folder(folder: Path, final_path: Path) -> bool:
     """Delete source/work assets only after final video, story text, subtitles and thumbnails are verified."""
     if not folder.exists():
         return is_valid_video(final_path)
+    # Decode the delivered MP4 before deleting any project sources. A >=4s freeze
+    # anywhere in the final timeline is a failed QA gate, including an open-ended tail freeze.
+    try:
+        freeze_check = subprocess.run(
+            [FFMPEG_BIN, "-hide_banner", "-nostats", "-i", str(final_path),
+             "-vf", "crop=iw:ih*0.76:0:0,freezedetect=n=0.003:d=4.0", "-an", "-f", "null", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=max(300, int((get_duration(final_path) or 60.0) * 3)),
+        )
+        freeze_log = freeze_check.stderr or ""
+        freeze_durations = [
+            float(value) for value in re.findall(r"freeze_duration:\s*([0-9.]+)", freeze_log)
+        ]
+        if freeze_check.returncode != 0:
+            raise RuntimeError((freeze_log[-1200:] or "ffmpeg freezedetect returned non-zero"))
+        if any(value >= 4.0 for value in freeze_durations) or "freeze_start:" in freeze_log:
+            raise RuntimeError(
+                "freezedetect обнаружил статичный участок >=4.0s или незакрытый freeze на хвосте ролика: "
+                + ", ".join(f"{value:.3f}s" for value in freeze_durations[-8:])
+            )
+        log.info("[Project Cleanup] freezedetect QA PASS | file=%s | scanned=full video", final_path.name)
+    except Exception as exc:
+        log.error("[Project Cleanup] FREEZE QA FAILED; исходная папка сохранена: %s", exc)
+        return False
+
     if not final_delivery_outputs_ready(folder, final_path):
         log.error(
             "[Project Cleanup] Отказываюсь удалять исходную папку: финал, текст истории, встроенные субтитры или превью не прошли проверку. Папка сохранена: %s",
@@ -14892,7 +18552,9 @@ def finalize_project_folder(folder: Path, final_path: Path) -> bool:
         return False
 
     if any(p == source or source in p.parents for p in protected):
-        log.error("[Project Cleanup] Защита от потери данных: один из результатов расположен внутри исходной папки. Не удаляю %s", folder)
+        log.error(
+            "[Project Cleanup] Защита от потери данных: один из результатов расположен внутри исходной папки. Не удаляю %s",
+            folder)
         return False
 
     import gc
@@ -14933,19 +18595,21 @@ def _retry_remove_readonly(func, name, exc_info) -> None:
 
 
 async def process_project(
-    folder: Path,
-    channel_name: str,
-    project_lang: str,
-    selected_intro: bool,
-    manager: FlowAccountManager,
-    playwright,
-    selected_visual_style: str = "realistic",
+        folder: Path,
+        channel_name: str,
+        project_lang: str,
+        selected_intro: bool,
+        manager: FlowAccountManager,
+        playwright,
+        selected_visual_style: str = "realistic",
 ) -> bool:
     manager.last_project_stop_reason = None
-    log.info("[TTS Voice] Project=%s | channel=%s | voice=%s", folder.name, channel_name, get_channel_tts_voice(channel_name))
+    log.info("[TTS Voice] Project=%s | channel=%s | voice=%s", folder.name, channel_name,
+             get_channel_tts_voice(channel_name))
     manual_reopen_requested = project_manual_reopen_requested(folder)
     if is_completed_project_folder(folder):
-        log.info("⏭️ [Project Done] %s уже завершён (_DONE или sidecar marker); пропускаю повторную обработку.", folder.name)
+        log.info("⏭️ [Project Done] %s уже завершён (_DONE или sidecar marker); пропускаю повторную обработку.",
+                 folder.name)
         return True
     if manual_reopen_requested:
         log.warning(
@@ -14953,7 +18617,7 @@ async def process_project(
             folder.name,
         )
 
-    global ACTIVE_VISUAL_STYLE_ID
+    global ACTIVE_VISUAL_STYLE_ID, _DEPTH_MODEL, _DEPTH_TRANSFORM, _DEPTH_DEVICE
     state = ProjectState(folder)
     manager.current_project_state = state
     state.data.setdefault("final", {}).setdefault("subtitles_burned", False)
@@ -14961,7 +18625,8 @@ async def process_project(
     state.data.setdefault("source_preview_delivery", "")
     state.data.setdefault("story_text_delivery", "")
     requested_style = normalize_visual_style(selected_visual_style)
-    stored_style = normalize_visual_style(state.data.get("visual_style_id")) if state.data.get("visual_style_id") else None
+    stored_style = normalize_visual_style(state.data.get("visual_style_id")) if state.data.get(
+        "visual_style_id") else None
     has_existing_visual_work = bool(
         state.data.get("main_clips")
         or state.data.get("intro", {}).get("clips")
@@ -15004,7 +18669,8 @@ async def process_project(
         if state.data.pop(obsolete_key, None) is not None:
             removed_session_metadata = True
     if removed_session_metadata:
-        log.info("[Flow Session] Удалены старые флаги блокировки edit_square; History-сессии включены без блокировки профиля.")
+        log.info(
+            "[Flow Session] Удалены старые флаги блокировки edit_square; History-сессии включены без блокировки профиля.")
         state.save()
     # If intro clips were deliberately deleted (e.g. clips containing unwanted
     # dialogue/music), invalidate only downstream renders and rebuild the missing
@@ -15027,7 +18693,8 @@ async def process_project(
         if final_candidate.is_file() and final_delivery_outputs_ready(folder, final_candidate):
             if finalize_project_folder(folder, final_candidate):
                 return True
-            log.warning("[Project Cleanup] Готовые результаты уже есть, но исходная папка не удалена. Повторю очистку после дальнейшей проверки.")
+            log.warning(
+                "[Project Cleanup] Готовые результаты уже есть, но исходная папка не удалена. Повторю очистку после дальнейшей проверки.")
             return False
     archive_and_reset_for_language_change(state, project_lang)
     state.data["intro"]["enabled"] = bool(selected_intro)
@@ -15057,7 +18724,8 @@ async def process_project(
         try:
             raw_candidate = candidate.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
             marker_position = raw_candidate.find(TITLE_VARIANTS_START_MARKER)
-            first_nonempty = next((line.strip() for line in raw_candidate.splitlines() if line.strip()), "<пустой файл>")
+            first_nonempty = next((line.strip() for line in raw_candidate.splitlines() if line.strip()),
+                                  "<пустой файл>")
             marker_info = (
                 f"marker_position={marker_position}; first_line={first_nonempty[:100]!r}"
                 if marker_position >= 0 else f"first_line={first_nonempty[:100]!r}"
@@ -15106,7 +18774,9 @@ async def process_project(
             }
             state.set_stage("language_mismatch", "NEEDS_LANGUAGE_SELECTION")
             state.save()
-            log.error("[Narration Language] %s Проект не запускаю, чтобы не смешивать языки озвучки и визуального текста.", mismatch_message)
+            log.error(
+                "[Narration Language] %s Проект не запускаю, чтобы не смешивать языки озвучки и визуального текста.",
+                mismatch_message)
             return False
         state.data.pop("language_mismatch", None)
     story_source_sha256 = hashlib.sha256(text_content.encode("utf-8")).hexdigest()
@@ -15116,7 +18786,8 @@ async def process_project(
             "[Project Source] Script body changed for %s. Archiving existing state/media/work and rebuilding this story to avoid mixing assets.",
             folder.name,
         )
-        archive_root = ensure_directory(folder / "_flow_archive" / f"script_revision_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+        archive_root = ensure_directory(
+            folder / "_flow_archive" / f"script_revision_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
         previous_final = str(state.data.get("final", {}).get("video", "") or "")
         if previous_final:
             previous_final_path = Path(previous_final)
@@ -15124,12 +18795,15 @@ async def process_project(
                 try:
                     # Archive beside the old output on the same drive where possible, avoiding
                     # a cross-drive copy of a large MP4 into the source-folder archive.
-                    old_output_archive = ensure_directory(previous_final_path.parent / "_stale_story_archive" / f"{folder.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+                    old_output_archive = ensure_directory(
+                        previous_final_path.parent / "_stale_story_archive" / f"{folder.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
                     archived_old_output = old_output_archive / previous_final_path.name
                     shutil.move(str(previous_final_path), str(archived_old_output))
-                    log.warning("[Project Source] Перенесён устаревший MP4 от предыдущей истории: %s", archived_old_output)
+                    log.warning("[Project Source] Перенесён устаревший MP4 от предыдущей истории: %s",
+                                archived_old_output)
                 except Exception as exc:
-                    log.warning("[Project Source] Не удалось архивировать старый итоговый MP4 %s: %s", previous_final_path, exc)
+                    log.warning("[Project Source] Не удалось архивировать старый итоговый MP4 %s: %s",
+                                previous_final_path, exc)
         for source_dir, label in ((state.media_dir, "media"), (state.state_dir, "state"), (state.work_dir, "work")):
             destination_dir = ensure_directory(archive_root / label)
             for item in list(source_dir.iterdir()):
@@ -15178,6 +18852,14 @@ async def process_project(
     if project_lang == "es":
         narration_text = translate_script_for_narration(text_content, project_lang, state.work_dir)
 
+    # Main-thread-owned lifecycle handles; the worker receives only frozen task data.
+    parallax_executor = None
+    parallax_lifecycle_active = False
+    parallax_cancel_event = threading.Event()
+    parallax_render_futures: dict[int, Any] = {}
+    parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
+    parallax_render_temp_paths: set[Path] = set()
+
     try:
         # 1. Audio
         state.set_stage("audio")
@@ -15189,8 +18871,8 @@ async def process_project(
             # which caused needless TTS regeneration even when the matching .wav existed.
             audio_candidates = []
             for candidate in sorted(
-                list(folder.glob("*.wav")) + list(folder.glob("*.mp3")),
-                key=lambda item: item.name.casefold(),
+                    list(folder.glob("*.wav")) + list(folder.glob("*.mp3")),
+                    key=lambda item: item.name.casefold(),
             ):
                 try:
                     if candidate.is_file() and is_valid_audio(candidate):
@@ -15233,7 +18915,8 @@ async def process_project(
 
             if existing_audio:
                 if not master_voice_audio(existing_audio, audio_path):
-                    raise RuntimeError(f"Не удалось выполнить мастеринг существующей озвучки до Whisper: {existing_audio}")
+                    raise RuntimeError(
+                        f"Не удалось выполнить мастеринг существующей озвучки до Whisper: {existing_audio}")
                 log.info(
                     "🎧 [Audio] Используем готовую озвучку из папки проекта: %s (lang=%s; размер=%.1f MB)",
                     existing_audio.name, project_lang, existing_audio.stat().st_size / (1024 * 1024),
@@ -15241,9 +18924,9 @@ async def process_project(
             else:
                 log.info("🎙️ [Audio] Готовый WAV/MP3 для этого проекта не найден — генерируем TTS...")
                 if not generate_audio_gemini_sync(
-                    narration_text,
-                    state.work_dir,
-                    audio_path,
+                        narration_text,
+                        state.work_dir,
+                        audio_path,
                 ):
                     raise RuntimeError("Gemini TTS failed")
 
@@ -15265,6 +18948,7 @@ async def process_project(
                 subtitle_path,
                 segments_path,
                 project_lang,
+                source_text=narration_text,
             )
             state.data["whisper"]["done"] = bool(
                 subtitle_path.exists() and segments_path.exists() and segments
@@ -15295,14 +18979,17 @@ async def process_project(
             analysis["context"] = analyze_context(text_content)
             state.save()
 
-        bible_entries = analysis.get("character_bible", {}).get("characters", []) if isinstance(analysis.get("character_bible"), dict) else []
+        bible_entries = analysis.get("character_bible", {}).get("characters", []) if isinstance(
+            analysis.get("character_bible"), dict) else []
         bible_is_current = (
-            isinstance(analysis.get("character_bible"), dict)
-            and int(analysis.get("character_bible", {}).get("version", 0) or 0) >= 5
-            and analysis.get("character_bible_source_sha256") == story_source_sha256
-            and isinstance(bible_entries, list)
-            and bool(bible_entries)
-            and all(isinstance(item, dict) and bool(item.get("aliases")) and bool(item.get("narrative_role")) for item in bible_entries)
+                isinstance(analysis.get("character_bible"), dict)
+                and int(analysis.get("character_bible", {}).get("version", 0) or 0) >= 5
+                and analysis.get("character_bible_source_sha256") == story_source_sha256
+                and isinstance(bible_entries, list)
+                and bool(bible_entries)
+                and all(
+            isinstance(item, dict) and bool(item.get("aliases")) and bool(item.get("narrative_role")) for item in
+            bible_entries)
         )
         if not bible_is_current:
             bible = analyze_character_bible(text_content)
@@ -15320,8 +19007,10 @@ async def process_project(
                         "age_or_stage": "follow story; keep unchanged",
                         "face_or_head": "use the same face every time", "skin_tone_or_coat": "keep one consistent tone",
                         "hair_or_mane": "keep the same colour and hairstyle", "eyes": "keep the same eye colour",
-                        "build_or_body": "keep the same body type", "wardrobe_or_equipment": "era-appropriate default outfit; adapt only when story time, weather, location, or activity warrants it",
-                        "distinctive_features": "do not invent new permanent marks", "continuity_lock": str(description)[:700],
+                        "build_or_body": "keep the same body type",
+                        "wardrobe_or_equipment": "era-appropriate default outfit; adapt only when story time, weather, location, or activity warrants it",
+                        "distinctive_features": "do not invent new permanent marks",
+                        "continuity_lock": str(description)[:700],
                     })
                 bible = {"version": 5, "characters": entries}
             analysis["character_bible"] = bible
@@ -15355,7 +19044,8 @@ async def process_project(
         state.save()
         try:
             (state.work_dir / "character_bible.json").write_text(
-                json.dumps(analysis.get("character_bible", {"version": 1, "characters": []}), ensure_ascii=False, indent=2),
+                json.dumps(analysis.get("character_bible", {"version": 1, "characters": []}), ensure_ascii=False,
+                           indent=2),
                 encoding="utf-8",
             )
         except Exception as exc:
@@ -15386,8 +19076,8 @@ async def process_project(
             intro_duration = 0.0
 
         intro_timing_changed = (
-            previous_intro_duration > 0.05
-            and abs(previous_intro_duration - intro_duration) > 0.10
+                previous_intro_duration > 0.05
+                and abs(previous_intro_duration - intro_duration) > 0.10
         )
 
         state.data.setdefault("timing", {})
@@ -15405,7 +19095,8 @@ async def process_project(
                     try:
                         stale.unlink(missing_ok=True)
                     except OSError as exc:
-                        log.warning("[Timing] Не удалось удалить устаревший монтаж %s: %s; продолжаю пересборку.", stale, exc)
+                        log.warning("[Timing] Не удалось удалить устаревший монтаж %s: %s; продолжаю пересборку.",
+                                    stale, exc)
             state.data["montage"]["done"] = False
             state.data["final"]["done"] = False
             state.data["final"]["subtitles_burned"] = False
@@ -15416,7 +19107,8 @@ async def process_project(
                     try:
                         stale_final.unlink(missing_ok=True)
                     except OSError as exc:
-                        log.warning("[Timing] Не удалось удалить устаревший финал %s: %s; продолжаю пересборку.", stale_final, exc)
+                        log.warning("[Timing] Не удалось удалить устаревший финал %s: %s; продолжаю пересборку.",
+                                    stale_final, exc)
             state.data["final"]["video"] = ""
             log.warning(
                 "🔄 [Timing] Intro изменился %.2fs -> %.2fs; пересобираем визуальный timeline.",
@@ -15446,15 +19138,16 @@ async def process_project(
 
         legacy_timeline = bool(saved_intervals) and not saved_timeline_signature
         timeline_shifted = (
-            legacy_timeline
-            or (
-                saved_timeline_start is not None
-                and abs(saved_timeline_start - intro_duration) > 0.10
-            )
+                legacy_timeline
+                or (
+                        saved_timeline_start is not None
+                        and abs(saved_timeline_start - intro_duration) > 0.10
+                )
         )
 
         semantic_stale = "semantic-v2" not in saved_timeline_signature
-        if saved_intervals and all(x is not None for x in saved_intervals) and not timeline_shifted and not semantic_stale:
+        if saved_intervals and all(
+                x is not None for x in saved_intervals) and not timeline_shifted and not semantic_stale:
             intervals = [x for x in saved_intervals if x is not None]
             log.info(
                 "⏭️ [Resume] Используем сохранённый таймлайн: %s сцен, старт %.2fs",
@@ -15463,22 +19156,49 @@ async def process_project(
             )
         elif USE_DYNAMIC_SLIDE_INTERVALS:
             semantic_scenes = plan_semantic_scene_intervals(
-                segments, audio_duration, intro_duration, min_dur=8.0, target_dur=15.0, max_dur=22.0
+                segments, audio_duration, intro_duration, min_dur=5.8, target_dur=8.5, max_dur=SLIDE_MAX_DUR
             )
             # Existing projects keep their previous scene count so semantic timing
             # never increases the number of Flow image requests.
             prior_count = sum(1 for item in saved_intervals if item is not None)
             if prior_count and len(semantic_scenes) != prior_count:
-                semantic_scenes = fit_semantic_scene_count(semantic_scenes, segments, prior_count, intro_duration, audio_duration)
+                semantic_scenes = fit_semantic_scene_count(semantic_scenes, segments, prior_count, intro_duration,
+                                                           audio_duration)
             if prior_count and len(semantic_scenes) != prior_count:
-                log.warning("[Semantic Planning] Не удалось безопасно подогнать границы к прежнему числу сцен (%s); сохраняю прежний таймлайн, чтобы не увеличивать квоты Flow.", prior_count)
                 old_records_for_count = state.data.get("main_clips", [])
-                semantic_scenes = [
-                    {"start": float(item[0]), "end": float(item[1]),
-                     "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(old_records_for_count) else False,
-                     "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(old_records_for_count) else 0.0}
-                    for i, item in enumerate(saved_intervals) if item is not None
-                ]
+                legacy_has_overlong_slides = any(
+                    float(item[1]) - float(item[0]) > min(10.5, SLIDE_MAX_DUR + 1.0)
+                    for item in saved_intervals if item is not None
+                )
+                semantic_has_safe_clock = bool(semantic_scenes) and all(
+                    0.0 < float(item["end"]) - float(item["start"]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
+                    for item in semantic_scenes
+                )
+                if legacy_has_overlong_slides and semantic_has_safe_clock:
+                    log.warning(
+                        "[Semantic Planning] Старый таймлайн содержит статичные окна >10.5s; "
+                        "сохраняю новую разбивку (%s вместо %s сцен), чтобы устранить зависания.",
+                        len(semantic_scenes), prior_count,
+                    )
+                else:
+                    log.warning(
+                        "[Semantic Planning] Не удалось подогнать сцены к прежнему числу (%s); "
+                        "сохраняю прежний таймлайн только если все его окна не длиннее 10.5s.",
+                        prior_count,
+                    )
+                    legacy_intervals_safe = all(
+                        float(item[1]) - float(item[0]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
+                        for item in saved_intervals if item is not None
+                    )
+                    if legacy_intervals_safe:
+                        semantic_scenes = [
+                            {"start": float(item[0]), "end": float(item[1]),
+                             "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(
+                                 old_records_for_count) else False,
+                             "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(
+                                 old_records_for_count) else 0.0}
+                            for i, item in enumerate(saved_intervals) if item is not None
+                        ]
             intervals = [(float(x["start"]), float(x["end"])) for x in semantic_scenes]
             if not intervals:
                 intervals = calculate_dynamic_slide_intervals(audio_duration, start_time=intro_duration)
@@ -15510,7 +19230,8 @@ async def process_project(
 
         main_clips = []
         segment_texts = []
-        semantic_by_index = semantic_scenes if "semantic_scenes" in locals() and len(semantic_scenes) == len(intervals) else [
+        semantic_by_index = semantic_scenes if "semantic_scenes" in locals() and len(semantic_scenes) == len(
+            intervals) else [
             {"scene_break": bool(existing_records.get(i, {}).get("scene_break", False)),
              "pause_before": float(existing_records.get(i, {}).get("pause_before", 0.0) or 0.0)}
             for i in range(len(intervals))
@@ -15529,12 +19250,16 @@ async def process_project(
                 "duration": max(0.05, end - start),
                 "text": text_slot,
                 "scene_break": bool(semantic_by_index[idx].get("scene_break", False)),
-                "media_type": "image",
+                "media_type": str(old.get("media_type", "image") or "image"),
+                "video_insert_assigned": bool(old.get("video_insert_assigned", False)),
+                "previous_media_type": str(old.get("media_type", "image") or "image"),
+                "previous_timeline_signature": str(old.get("timeline_signature", "") or ""),
                 "transition_out": "cut",
                 "transition_dur": 0.0,
                 "pause_before": float(semantic_by_index[idx].get("pause_before", 0.0) or 0.0),
                 "plan": old.get("plan", ""),
-                "prompt": old.get("prompt", "") if old.get("prompt") and is_valid_image(Path(str(old.get("image_path", "")))) else "",
+                "prompt": old.get("prompt", "") if old.get("prompt") and is_valid_image(
+                    Path(str(old.get("image_path", "")))) else "",
                 "image_path": old.get(
                     "image_path",
                     str(state.media_dir / f"scene_{idx + 1:04d}.jpg"),
@@ -15547,10 +19272,12 @@ async def process_project(
                 "account": old.get("account", ""),
                 "timeline_signature": timeline_signature,
                 "render_effect_version": old.get("render_effect_version", ""),
+                "parallax_motion_mode": old.get("parallax_motion_mode", ""),
                 # A semantic timeline refresh changes timing, not the existing Flow still.
                 # Reuse a valid cached image and only regenerate when the still is missing
                 # or a previous quality/safety checkpoint explicitly requested it.
-                "needs_regeneration": bool(old.get("needs_regeneration", False)) or not is_valid_image(Path(str(old.get("image_path", "")))),
+                "needs_regeneration": bool(old.get("needs_regeneration", False)) or not is_valid_image(
+                    Path(str(old.get("image_path", "")))),
             }
 
             if same_timeline and is_valid_video(Path(record["output_path"])) and not record["needs_regeneration"]:
@@ -15559,34 +19286,135 @@ async def process_project(
             main_clips.append(record)
 
         scene_break_count = 0
+        last_fadeblack_scene = -999
+        last_fadeblack_time = -1e9
         for scene_idx, scene_record in enumerate(main_clips):
             if scene_idx + 1 >= len(main_clips):
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
             next_scene = main_clips[scene_idx + 1]
-            if not bool(next_scene.get("scene_break", False)):
+            pause = float(next_scene.get("pause_before", 0.0) or 0.0)
+            next_start = float(next_scene.get("start", 0.0) or 0.0)
+            if str(next_scene.get("parallax_motion_mode", next_scene.get("motion_mode", ""))).lower() == "comic_panel_pop":
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
-            scene_break_count += 1
-            pause = float(next_scene.get("pause_before", 0.0) or 0.0)
-            if pause >= 0.8 or scene_break_count % 3 == 0:
+            fadeblack_allowed = scene_idx - last_fadeblack_scene >= 4 and next_start - last_fadeblack_time >= 50.0
+            if bool(next_scene.get("scene_break", False)):
+                scene_break_count += 1
+            if bool(next_scene.get("scene_break", False)) and pause >= 0.8 and fadeblack_allowed:
                 scene_record["transition_out"] = "fadeblack"
-                scene_record["transition_dur"] = round(random.uniform(0.45, 0.55), 3)
+                scene_record["transition_dur"] = round(random.uniform(0.45, 0.50), 3)
+                last_fadeblack_scene = scene_idx
+                last_fadeblack_time = next_start
             else:
-                scene_record["transition_out"] = "dissolve"
-                scene_record["transition_dur"] = round(random.uniform(0.35, 0.45), 3)
+                pattern = ("cut", "cut", "whip_left", "cut", "cut", "dissolve", "cut", "whip_right", "cut", "cut")
+                transition_type = pattern[scene_idx % len(pattern)]
+                previous_type = str(main_clips[scene_idx - 1].get("transition_out", "")) if scene_idx > 0 else ""
+                if transition_type == previous_type:
+                    transition_type = "whip_left" if transition_type == "cut" else "cut"
+                scene_record["transition_out"] = transition_type
+                if transition_type in {"whip_left", "whip_right"}:
+                    scene_record["transition_dur"] = round(0.36 + (scene_idx % 7) * 0.01, 3)
+                elif transition_type == "zoom_punch":
+                    scene_record["transition_dur"] = round(0.28 + (scene_idx % 7) * 0.01, 3)
+                elif transition_type == "dissolve":
+                    scene_record["transition_dur"] = round(0.38 + (scene_idx % 7) * 0.01, 3)
+                else:
+                    scene_record["transition_dur"] = 0.0
 
         state.data["main_clips"] = main_clips
+
+        chapter_plan = []  # V79: chapter title cards disabled
+        sfx_events = []
+        if False and ENABLE_MICRO_SFX and chapter_plan:
+            for chapter in chapter_plan:
+                try:
+                    card_start = float(chapter.get("start", 0.0) or 0.0)
+                    card_event = card_start + 0.06
+                    if 15.0 < card_event < audio_duration - 15.0:
+                        sfx_events.append(round(card_event, 3))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+        for scene_record in main_clips:
+            if str(scene_record.get("transition_out", "cut")).lower() in {"fadeblack", "whip_left", "whip_right", "zoom_punch"}:
+                try:
+                    boundary = float(scene_record.get("end", 0.0) or 0.0)
+                    transition_duration = float(scene_record.get("transition_dur", 0.0) or 0.0)
+                    event_time = boundary - max(0.0, transition_duration) * 0.5
+                    if 15.0 < event_time < audio_duration - 15.0:
+                        transition_name = str(scene_record.get("transition_out", "")).lower()
+                        include_sfx = transition_name == "fadeblack" or (
+                            int(hashlib.sha256(f"{scene_record.get('start', 0)}:{scene_record.get('end', 0)}".encode()).hexdigest()[:2], 16) % 3 == 0)
+                        if include_sfx:
+                            sfx_events.append(round(event_time, 3))
+                except (TypeError, ValueError):
+                    continue
+        unique_sfx_events = sorted(set(sfx_events))
+        sfx_events = [event for index, event in enumerate(unique_sfx_events)
+                      if index == 0 or event - unique_sfx_events[index - 1] >= 22.0]
+        stage4_signature_payload = {
+            "timeline": timeline_signature,
+            "chapters": chapter_plan,
+            "visual_style": project_style,
+            "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS),
+            "sfx_events": sfx_events,
+            "sfx_enabled": bool(ENABLE_MICRO_SFX),
+            "sfx_gain": float(MICRO_SFX_GAIN),
+            "sfx_frequency": int(MICRO_SFX_FREQUENCY),
+            "sfx_duration": float(MICRO_SFX_DURATION),
+            "music_enabled": bool(ENABLE_BACKGROUND_MUSIC),
+        }
+        stage4_signature = hashlib.sha256(
+            json.dumps(stage4_signature_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        previous_stage4_signature = str(state.data.get("stage4_signature", "") or "")
+        if (
+                state.data.get("stage4_version") != STAGE4_VERSION
+                or previous_stage4_signature != stage4_signature
+        ):
+            previous_audio_value = str(state.data.get("montage", {}).get("with_audio", "") or "").strip()
+            previous_with_audio = Path(
+                previous_audio_value) if previous_audio_value else state.work_dir / "video_with_audio.mp4"
+            if previous_with_audio.is_file():
+                try:
+                    previous_with_audio.unlink()
+                except OSError as stage4_exc:
+                    log.warning(
+                        "[Stage4] Не удалось удалить устаревший аудиомастер; выберу отдельный Stage 4 output: %s",
+                        stage4_exc)
+                    previous_with_audio = state.work_dir / f"video_with_audio_stage4_{stage4_signature[:8]}.mp4"
+            state.data.setdefault("montage", {})["with_audio"] = str(previous_with_audio)
+            state.data.setdefault("final", {})["done"] = False
+            state.data.setdefault("final", {})["subtitles_burned"] = False
+            log.info("[Stage4] Версия/план изменились: инвалидирую только аудиомастер и финальный титрованный MP4.")
+        state.data["chapters"] = chapter_plan
+        state.data["chapter_plan_signature"] = stage4_signature
+        state.data["micro_sfx_events"] = sfx_events
+        state.data["stage4_version"] = STAGE4_VERSION
+        state.data["stage4_signature"] = stage4_signature
+        if chapter_plan:
+            log.info(
+                "[Chapters] %s cards planned | %s",
+                len(chapter_plan),
+                " | ".join(f'{item["start"]:.1f}s: {item["text"]}' for item in chapter_plan),
+            )
+        else:
+            log.info("[Chapters] 0 cards planned for this runtime/style")
+        log.info(
+            "[SFX] %s eligible fadeblack accents | enabled=%s | gain=%.4f | background music=%s",
+            len(sfx_events), ENABLE_MICRO_SFX, MICRO_SFX_GAIN,
+            "ON" if ENABLE_BACKGROUND_MUSIC else "OFF",
+        )
         state.save()
 
         if (
-            intro_timing_changed
-            or timeline_shifted
-            or not state.data.get("scene_plan")
-            or len(state.data["scene_plan"]) != len(segment_texts)
-            or state.data.get("scene_plan_version") != SCENE_PLAN_VERSION
+                intro_timing_changed
+                or timeline_shifted
+                or not state.data.get("scene_plan")
+                or len(state.data["scene_plan"]) != len(segment_texts)
+                or state.data.get("scene_plan_version") != SCENE_PLAN_VERSION
         ):
             old_scene_plan = list(state.data.get("scene_plan", []))
             storyboard_contexts = []
@@ -15644,6 +19472,65 @@ async def process_project(
                     scene_record["prompt"] = ""
             state.save()
 
+        video_insert_config = {
+            "enabled": bool(ENABLE_MAIN_VIDEO_INSERTS),
+            "share": float(MAIN_VIDEO_INSERT_SHARE),
+            "min_clips": int(MAIN_VIDEO_INSERT_MIN_CLIPS),
+            "max_clips": int(MAIN_VIDEO_INSERT_MAX_CLIPS),
+            "min_dur": float(MAIN_VIDEO_INSERT_MIN_DUR),
+            "max_dur": float(MAIN_VIDEO_INSERT_MAX_DUR),
+            "target_dur": float(MAIN_VIDEO_INSERT_TARGET_DUR),
+            "climax_pair": bool(MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR),
+        }
+        video_insert_plan_signature = hashlib.sha256(
+            json.dumps(video_insert_config, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        video_insert_signature_changed = (
+            state.data.get("video_inserts_version") != MAIN_VIDEO_INSERTS_VERSION
+            or state.data.get("video_inserts_plan_signature") != video_insert_plan_signature
+            or state.data.get("video_inserts_timeline_signature") != timeline_signature
+        )
+        if (not state.data.get("video_inserts_assigned")
+                or video_insert_signature_changed):
+            for plan_idx, plan_record in enumerate(state.data["main_clips"]):
+                if not plan_record.get("plan") and plan_idx < len(state.data.get("scene_plan", [])):
+                    plan_record["plan"] = state.data["scene_plan"][plan_idx]
+            if not ENABLE_MAIN_VIDEO_INSERTS or float(MAIN_VIDEO_INSERT_SHARE) <= 0.0:
+                for disabled_record in state.data["main_clips"]:
+                    disabled_record["media_type"] = "image"
+            state.data["main_clips"] = assign_main_video_insert_slots(
+                state.data["main_clips"], segments, intro_duration, audio_duration,
+                force_replan=video_insert_signature_changed,
+            )
+            # A scene may switch between a prior Veo insert and a still render after
+            # narrative re-selection. Never reuse the previous medium's MP4 as-is.
+            for media_record in state.data["main_clips"]:
+                previous_type = str(media_record.pop("previous_media_type", "image") or "image")
+                previous_timeline = str(media_record.pop("previous_timeline_signature", "") or "")
+                current_type = str(media_record.get("media_type", "image") or "image")
+                timeline_changed = bool(previous_timeline and previous_timeline != timeline_signature)
+                if previous_type != current_type or timeline_changed:
+                    stale_output = Path(str(media_record.get("output_path", "") or ""))
+                    if stale_output.is_file():
+                        stale_output.unlink(missing_ok=True)
+                    media_record["done"] = False
+                    media_record["video_insert_mastered"] = False
+            state.data["scene_plan"] = [str(x.get("plan", "")) for x in state.data["main_clips"]]
+            state.data["video_inserts_assigned"] = True
+            state.data["video_inserts_version"] = MAIN_VIDEO_INSERTS_VERSION
+            state.data["video_inserts_plan_signature"] = video_insert_plan_signature
+            state.data["video_inserts_timeline_signature"] = timeline_signature
+            state.save()
+        for scene_record in state.data.get("main_clips", []):
+            scene_record.pop("previous_media_type", None)
+            scene_record.pop("previous_timeline_signature", None)
+        # Veo clips should enter and leave on clean cuts; retain semantic fade-to-black breaks.
+        for transition_index, transition_record in enumerate(state.data.get("main_clips", [])[:-1]):
+            following_record = state.data["main_clips"][transition_index + 1]
+            if (transition_record.get("media_type") == "video" or following_record.get("media_type") == "video"):
+                if str(transition_record.get("transition_out", "cut")).lower() != "fadeblack":
+                    transition_record["transition_out"] = "cut"
+                    transition_record["transition_dur"] = 0.0
         # 6. Flow Images -> Video Clips. Use adaptive 2.5D on every still image:
         # soft depth when visual cues suggest people/animals, full depth on landscapes.
         # Intro/Flow/Veo video files are never passed through this renderer.
@@ -15652,7 +19539,8 @@ async def process_project(
         ctx = analysis.get("context", {})
         character_bible_for_refs = analysis.get("character_bible", {})
         known_character_reference_images: list[Path] = []
-        reference_entries = character_bible_for_refs.get("characters", []) if isinstance(character_bible_for_refs, dict) else []
+        reference_entries = character_bible_for_refs.get("characters", []) if isinstance(character_bible_for_refs,
+                                                                                         dict) else []
         for character_entry in reference_entries:
             if not isinstance(character_entry, dict):
                 continue
@@ -15668,6 +19556,11 @@ async def process_project(
                 len(known_character_reference_images),
             )
         parallax_available = initialize_parallax_backend()
+        if parallax_available:
+            parallax_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="MiDaS-Parallax"
+            )
+            parallax_lifecycle_active = True
         active_render_version = (
             PARALLAX_RENDER_VERSION if parallax_available
             else PARALLAX_FALLBACK_RENDER_VERSION
@@ -15715,7 +19608,8 @@ async def process_project(
         planned_zoom_dirs: list[str] = []
         zoom_history: list[str] = []
         for zoom_idx, zoom_record in enumerate(state.data["main_clips"]):
-            zoom_plan = state.data.get("scene_plan", [])[zoom_idx] if zoom_idx < len(state.data.get("scene_plan", [])) else ""
+            zoom_plan = state.data.get("scene_plan", [])[zoom_idx] if zoom_idx < len(
+                state.data.get("scene_plan", [])) else ""
             zoom_image = Path(str(zoom_record.get("image_path", "")))
             seed_source = f"{zoom_image.name}|{zoom_record.get('prompt', '')}|{zoom_plan or ''}|{zoom_idx}"
             seed = int(hashlib.md5(seed_source.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
@@ -15725,8 +19619,180 @@ async def process_project(
             planned_zoom_dirs.append(zoom_dir_candidate)
             zoom_history.append(zoom_dir_candidate)
 
+        # Build a path ownership map before rendering. Older state files can point
+        # two different scene records at the same MP4; keep the first owner and
+        # give every later scene its own index-based destination before any overwrite.
+        scene_output_path_owners: dict[str, list[int]] = {}
+        for owner_idx, owner_record in enumerate(state.data["main_clips"]):
+            owner_value = str(owner_record.get("output_path") or (
+                state.media_dir / f"scene_{owner_idx + 1:04d}.mp4"
+            ))
+            owner_key = os.path.normcase(os.path.abspath(os.fspath(Path(owner_value))))
+            scene_output_path_owners.setdefault(owner_key, []).append(owner_idx)
+        reserved_scene_output_paths = set(scene_output_path_owners)
+
+        prev_motion_modes: list[str] = []
+        prev_pan_dirs: list[str] = []
+        last_scene_image_path: Path | None = None
         for idx, record in enumerate(state.data["main_clips"]):
-            output_path = Path(record["output_path"])
+            previous_image_for_scene = last_scene_image_path
+            output_path = Path(str(record.get("output_path") or (
+                state.media_dir / f"scene_{idx + 1:04d}.mp4"
+            )))
+            if record.pop("parallax_render_pending", None):
+                record["done"] = False
+                state.save()
+            output_key = os.path.normcase(os.path.abspath(os.fspath(output_path)))
+            path_owners = scene_output_path_owners.get(output_key, [])
+            if len(path_owners) > 1 and idx != path_owners[0]:
+                original_key = output_key
+                preferred = state.media_dir / f"scene_{idx + 1:04d}.mp4"
+                candidates = [preferred] + [
+                    preferred.with_name(f"{preferred.stem}_resume_{suffix}.mp4")
+                    for suffix in range(1, len(state.data["main_clips"]) + 3)
+                ]
+                unique_path = None
+                for candidate in candidates:
+                    candidate_key = os.path.normcase(os.path.abspath(os.fspath(candidate)))
+                    candidate_owners = scene_output_path_owners.get(candidate_key, [])
+                    same_scene_only = candidate_owners and all(owner == idx for owner in candidate_owners)
+                    if candidate_key not in reserved_scene_output_paths or same_scene_only:
+                        if not candidate.exists() or same_scene_only:
+                            unique_path = candidate
+                            break
+                if unique_path is None:
+                    raise RuntimeError(
+                        f"[Resume] Не удалось назначить уникальный output_path для сцены {idx + 1}"
+                    )
+                output_path = unique_path
+                output_key = os.path.normcase(os.path.abspath(os.fspath(output_path)))
+                record["output_path"] = str(output_path)
+                record["done"] = False
+                # The original MP4 may belong to the earlier scene; never delete it.
+                scene_output_path_owners[original_key] = [
+                    owner for owner in path_owners if owner != idx
+                ]
+                scene_output_path_owners.setdefault(output_key, []).append(idx)
+                reserved_scene_output_paths.add(output_key)
+                scene_render_changed = True
+                log.warning(
+                    "[Resume] Сцена %s делила output_path с другой сценой. "
+                    "Назначен отдельный файл %s; слайд будет пересобран из собственного JPG.",
+                    idx + 1, output_path.name,
+                )
+
+            # Remove only this scene's orphan after resolving unique path ownership.
+            # Never unlink a temp file that may belong to an earlier queued scene.
+            orphan_bg_temp = output_path.with_suffix(".bg.tmp.mp4")
+            if orphan_bg_temp.exists():
+                orphan_bg_temp.unlink(missing_ok=True)
+
+            try:
+                expected_scene_duration = float(record.get("duration", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                expected_scene_duration = 0.0
+            actual_scene_duration = get_duration(output_path) if output_path.is_file() else None
+            scene_duration_matches = (
+                actual_scene_duration is not None
+                and expected_scene_duration > 0.0
+                and abs(float(actual_scene_duration) - expected_scene_duration) <= 0.35
+            )
+            if output_path.is_file() and not scene_duration_matches:
+                record["done"] = False
+                record["resume_duration_mismatch"] = {
+                    "expected": round(expected_scene_duration, 3),
+                    "actual": round(float(actual_scene_duration), 3) if actual_scene_duration is not None else None,
+                }
+                scene_render_changed = True
+                log.warning(
+                    "[Resume] Сцена %s не переиспользуется: duration expected=%.3fs actual=%s "
+                    "(допуск 0.350s). Пересобираю рендер из кэшированного JPG, если он валиден.",
+                    idx + 1, expected_scene_duration,
+                    f"{actual_scene_duration:.3f}s" if actual_scene_duration is not None else "N/A",
+                )
+                remaining_owners = scene_output_path_owners.get(output_key, [])
+                if len(remaining_owners) <= 1:
+                    output_path.unlink(missing_ok=True)
+            elif scene_duration_matches:
+                record.pop("resume_duration_mismatch", None)
+
+            if record.get("media_type") == "video":
+                if is_valid_video(output_path) and scene_duration_matches:
+                    record["done"] = True
+                    record["video_insert_mastered"] = True
+                    state.save()
+                    continue
+                raw_video = Path(str(record.get("video_insert_raw_path") or (
+                    state.media_dir / f"scene_{idx + 1:04d}_raw.mp4"
+                )))
+                target_duration = float(record.get("duration", float(record["end"]) - float(record["start"])))
+                if is_valid_video(raw_video):
+                    try:
+                        if master_main_video_insert(raw_video, output_path, target_duration):
+                            record["done"] = True
+                            record["video_insert_raw_path"] = str(raw_video)
+                            record["video_insert_mastered"] = True
+                            record.pop("resume_duration_mismatch", None)
+                            scene_render_changed = True
+                            state.save()
+                            log.info(
+                                "[Resume] Veo insert сцены %s восстановлен из локального raw-файла без повторного запроса Flow.",
+                                idx + 1,
+                            )
+                            continue
+                    except Exception as raw_master_exc:
+                        log.warning(
+                            "[Resume] Не удалось перемастерить локальный Veo raw-файл сцены %s: %s; "
+                            "перехожу к штатному Flow failover.",
+                            idx + 1, raw_master_exc,
+                        )
+                scene_plan_video = str(record.get("plan") or (
+                    state.data.get("scene_plan", [""])[idx] if idx < len(state.data.get("scene_plan", [])) else ""))
+                style_lead = visual_style_description("video")
+                video_prompt = (
+                        f"VISUAL MEDIUM FIRST: {style_lead}. "
+                        "Keep this exact visual style strictly from the first frame to the last. "
+                        "No talking head, no lip motion, no dialogue. "
+                        "Show natural, restrained cinematic motion (character posture, glance, subtle gesture, environment, weather, light, or physical action) matching ONLY this narration beat; "
+                        "no text, logo or watermark.\n\n"
+                        f"{visual_style_rules('video')}\n\n"
+                        "NARRATION BEAT:\n"
+                        + str(record.get("text", ""))
+                        + (f"\n\nSCENE DIRECTION:\n{scene_plan_video}" if scene_plan_video else "")
+                )
+                video_prompt = enforce_selected_visual_style(
+                    enforce_flow_intro_silent_visual_policy(
+                        enforce_flow_ambience_only_audio(
+                            apply_visible_text_language_rule(
+                                apply_youtube_content_safety_rules(video_prompt, "video"), project_lang
+                            )
+                        )
+                    ), "video"
+                )
+                try:
+                    video_cast_mode = _scene_cast_mode(scene_plan_video)
+                    video_references = references_for_scene(
+                        character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt
+                    ) if video_cast_mode else []
+                    await generate_flow_with_failover(
+                        manager, playwright, "video", video_prompt, raw_video,
+                        reference_images=video_references,
+                    )
+                    if not master_main_video_insert(raw_video, output_path, target_duration):
+                        raise FlowTechnicalError("Veo insert mastering failed")
+                    record["done"] = True
+                    record["video_insert_raw_path"] = str(raw_video)
+                    record["video_insert_mastered"] = True
+                    state.save()
+                    continue
+                except Exception as video_exc:
+                    log.warning("[Veo Inserts] Scene %s failed; falling back to still image: %s", idx + 1, video_exc)
+                    record["media_type"] = "image"
+                    record["done"] = False
+                    record["video_insert_fallback"] = str(video_exc)[:700]
+                    raw_video.unlink(missing_ok=True)
+                    output_path.unlink(missing_ok=True)
+                    state.save()
             image_path = Path(record["image_path"])
             scene_plan_for_effect = (
                 state.data.get("scene_plan", [])[idx]
@@ -15747,7 +19813,7 @@ async def process_project(
             living_reason = "pending visual-prompt/image classification"
             parallax_strength = 1.0
             quality_retry_count = int(record.get("quality_retry_count", 0) or 0)
-            existing_quality_issues = image_quality_issues(image_path) if is_valid_image(image_path) else []
+            existing_quality_issues = image_quality_issues(image_path, project_style) if is_valid_image(image_path) else []
 
             # Do not reuse a rendered MP4 when its source image is missing: there is
             # no way to verify that cached visual, so regenerate from a reviewable still.
@@ -15803,12 +19869,12 @@ async def process_project(
                     idx + 1, len(state.data["main_clips"]), "; ".join(existing_quality_issues),
                 )
                 state.save()
-            elif is_valid_video(output_path) and (
-                record.get("render_effect_version") == scene_target_render_version
-                # If the depth backend cannot load, don't needlessly re-render
-                # all legacy Ken Burns clips; retry parallax on a later run when
-                # the dependencies/model become available.
-                or (not parallax_available and not record.get("render_effect_version"))
+            elif is_valid_video(output_path) and scene_duration_matches and (
+                    record.get("render_effect_version") == scene_target_render_version
+                    # If the depth backend cannot load, don't needlessly re-render
+                    # all legacy Ken Burns clips; retry parallax on a later run when
+                    # the dependencies/model become available.
+                    or (not parallax_available and not record.get("render_effect_version"))
             ):
                 if existing_quality_issues:
                     log.warning(
@@ -15816,6 +19882,15 @@ async def process_project(
                         idx + 1, "; ".join(existing_quality_issues),
                     )
                 record["done"] = True
+                cached_scene_image = Path(str(record.get("image_path", "")))
+                if is_valid_image(cached_scene_image):
+                    last_scene_image_path = cached_scene_image
+                cached_motion_mode = str(record.get("parallax_motion_mode", "") or "")
+                if cached_motion_mode:
+                    prev_motion_modes.append(cached_motion_mode)
+                cached_pan_dir = str(record.get("parallax_pan_dir", "") or "").strip().lower()
+                if cached_pan_dir:
+                    prev_pan_dirs.append(cached_pan_dir)
                 state.save()
                 log.info(
                     "⏭️ [Resume] Scene %s/%s уже готова (render=%s).",
@@ -15848,7 +19923,8 @@ async def process_project(
 
             # Автоматический сброс старых видео-промптов в пользу фотореалистичных
             current_prompt = str(record.get("prompt", "")).lower()
-            if any(w in current_prompt for w in ["video shot", "camera movement", "continuous realistic motion", "controlled camera movement"]):
+            if any(w in current_prompt for w in
+                   ["video shot", "camera movement", "continuous realistic motion", "controlled camera movement"]):
                 record["prompt"] = ""
             else:
                 # Older checkpoints may contain identity-lock sections copied from neighboring narration.
@@ -15895,7 +19971,8 @@ async def process_project(
                 next_lower = next_saved_prompt.casefold()
                 stale_prompt = any(
                     marker in next_lower
-                    for marker in ("video shot", "camera movement", "continuous realistic motion", "controlled camera movement")
+                    for marker in
+                    ("video shot", "camera movement", "continuous realistic motion", "controlled camera movement")
                 )
                 next_image = Path(str(next_record.get("image_path", "")))
                 next_needs_image = bool(next_record.get("needs_regeneration")) or not is_valid_image(next_image)
@@ -15927,18 +20004,26 @@ async def process_project(
                 # Only the visible-shot prompt/shot plan determine who appears in this image.
                 # Do not use narration before/after or the already augmented full generation prompt:
                 # those may mention people who are not in an object-only close-up.
+                cast_mode = _scene_cast_mode(scene_plan_for_effect)
                 scene_reference_images = references_for_scene(
                     analysis.get("character_bible", {}),
+                    f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
-                    scene_plan_for_effect,
                 )
-                cast_mode = _scene_cast_mode(scene_plan_for_effect)
+                # The project's selected channel etalon is mandatory on every main-scene
+                # protagonist/BOTH frame, even when alias matching misses the unnamed narrator.
+                if cast_mode in {"PROTAGONIST", "BOTH"}:
+                    project_hero_path, _project_hero_entry = get_project_hero_etalon(analysis)
+                    if project_hero_path and is_valid_image(project_hero_path):
+                        hero_key = str(project_hero_path.resolve()).casefold()
+                        if not any(str(path.resolve()).casefold() == hero_key for path in scene_reference_images):
+                            scene_reference_images.insert(0, project_hero_path)
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
                     generation_prompt = (
-                        generation_prompt
-                        + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
-                          "Illustrate only the scene's meaningful objects, setting, POV details, or visual metaphor."
+                            generation_prompt
+                            + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
+                              "Illustrate only the scene's meaningful objects, setting, POV details, or visual metaphor."
                     )
                 else:
                     generation_prompt = add_reference_usage_instruction(
@@ -15950,7 +20035,8 @@ async def process_project(
                         idx + 1, cast_mode or "legacy", ", ".join(path.name for path in scene_reference_images),
                     )
                 elif cast_mode:
-                    log.info("[Character Reference] Сцена %s | CAST=%s | эталон героя не прикрепляется.", idx + 1, cast_mode)
+                    log.info("[Character Reference] Сцена %s | CAST=%s | эталон героя не прикрепляется.", idx + 1,
+                             cast_mode)
                 generation_failed = False
                 generation_failure_reason = ""
                 generated_issues: list[str] = []
@@ -15965,7 +20051,7 @@ async def process_project(
                         reference_images=scene_reference_images,
                     )
 
-                    generated_issues = image_quality_issues(image_path)
+                    generated_issues = image_quality_issues(image_path, project_style)
                     if generated_issues and quality_retry_count < IMAGE_QUALITY_RETRIES:
                         quality_retry_count += 1
                         record["quality_retry_count"] = quality_retry_count
@@ -15991,7 +20077,7 @@ async def process_project(
                             preferred_account=record.get("account") or None,
                             reference_images=scene_reference_images,
                         )
-                        generated_issues = image_quality_issues(image_path)
+                        generated_issues = image_quality_issues(image_path, project_style)
                 except FlowGenerationRejectedError as exc:
                     generation_failed = True
                     generation_failure_reason = f"Flow rejection: {exc}"
@@ -16040,8 +20126,9 @@ async def process_project(
                             raise FlowContentSafetyReviewError(
                                 f"Scene {idx + 1}: safe replacement image was not generated; stopping before publication"
                             )
-                        generated_issues = image_quality_issues(image_path)
-                        second_review = review_image_with_cache(record, image_path, context="Safe replacement scene; non-graphic documentary framing")
+                        generated_issues = image_quality_issues(image_path, project_style)
+                        second_review = review_image_with_cache(record, image_path,
+                                                                context="Safe replacement scene; non-graphic documentary framing")
                         second_decision = str(second_review.get("decision", "REVIEW")).upper().strip()
                         if second_decision == "REJECT":
                             second_hash = second_review.get("sha256", sha256_file(image_path))
@@ -16058,7 +20145,8 @@ async def process_project(
                                 idx + 1, second_decision, second_review.get("reason", "no reason"),
                             )
                         record["content_safety_retry_count"] = 0
-                        log.info("[Content Safety] Scene %s safe replacement kept (review=%s)", idx + 1, second_decision)
+                        log.info("[Content Safety] Scene %s safe replacement kept (review=%s)", idx + 1,
+                                 second_decision)
                     elif review_decision != "PASS":
                         log.warning(
                             "[Content Safety] Newly generated scene %s review=%s; continuing without a confirmed pass. Reason: %s",
@@ -16111,6 +20199,17 @@ async def process_project(
             # Choose depth strength and camera motion from the actual visual prompt.
             # No face detector is used for routing: it produced false positives.
             # Each scene gets a stable centered zoom direction without another Gemini call.
+            scene_duration = float(record.get(
+                "duration", float(record.get("end", 0.0)) - float(record.get("start", 0.0))
+            ) or 8.0)
+            beat_time_offset = _scene_whisper_beat_offset(
+                segments, float(record.get("start", 0.0)), float(record.get("end", 0.0))
+            )
+            previous_image_path = (
+                Path(previous_image_for_scene)
+                if previous_image_for_scene is not None and is_valid_image(Path(previous_image_for_scene))
+                else None
+            )
             motion_choice = choose_parallax_motion_profile(
                 record,
                 scene_plan=scene_plan_for_effect,
@@ -16118,101 +20217,113 @@ async def process_project(
                 image_path=image_path,
                 scene_index=idx,
                 forced_zoom_dir=planned_zoom_dirs[idx] if idx < len(planned_zoom_dirs) else None,
+                scene_duration=scene_duration,
+                prev_modes=prev_motion_modes,
+                has_prev_image=previous_image_path is not None,
+                beat_time_offset=beat_time_offset,
+                prev_pan_dirs=prev_pan_dirs,
             )
+            motion_mode = str(motion_choice.get("motion_mode", "cinematic_breath"))
+            record["parallax_motion_mode"] = motion_mode
+            if motion_mode == "comic_panel_pop" and idx > 0:
+                main_clips[idx - 1]["transition_out"] = "cut"
+                main_clips[idx - 1]["transition_dur"] = 0.0
+            prev_motion_modes.append(motion_mode)
+            if is_valid_image(image_path):
+                last_scene_image_path = image_path
             living_subject = bool(motion_choice["living_subject"])
             living_reason = str(motion_choice["reason"])
             parallax_strength = float(motion_choice["depth_strength"])
             zoom_dir = str(motion_choice["zoom_dir"])
             pan_dir = str(motion_choice["pan_dir"])
+            record["parallax_pan_dir"] = pan_dir
+            prev_pan_dirs.append(pan_dir)
             zoom_amount = float(motion_choice["zoom_amount"])
             pan_multiplier = float(motion_choice["pan_multiplier"])
             turn_strength = float(motion_choice["turn_strength"])
             turn_direction = float(motion_choice["turn_direction"])
             motion_profile = str(motion_choice["profile"])
+            beat_for_log = (
+                float(beat_time_offset)
+                if beat_time_offset is not None
+                else float(motion_choice.get("beat_ratio") or 0.0) * scene_duration
+            )
             use_parallax_for_scene = bool(parallax_available)
             if parallax_available:
-                log.info(
-                    "🎚️ [Parallax] Scene %s: %s | profile=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
-                    idx + 1, living_reason, motion_profile, zoom_dir, zoom_amount * 100,
-                    pan_dir, parallax_strength, turn_strength, turn_direction,
-                )
+                if motion_mode == "two_phase_beat":
+                    log.info(
+                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | beat=%.2fs | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
+                        idx + 1, living_reason, motion_profile, motion_mode, beat_for_log,
+                        zoom_dir, zoom_amount * 100, pan_dir, parallax_strength,
+                        turn_strength, turn_direction,
+                    )
+                else:
+                    log.info(
+                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
+                        idx + 1, living_reason, motion_profile, motion_mode, zoom_dir,
+                        zoom_amount * 100, pan_dir, parallax_strength,
+                        turn_strength, turn_direction,
+                    )
             rendered_ok = False
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
             if use_parallax_for_scene:
+                if parallax_executor is None:
+                    raise RuntimeError("MiDaS worker is unavailable although parallax backend is active")
                 depth_path = state.work_dir / "depth_maps" / f"scene_{idx + 1:04d}_depth.png"
-                # Motion is centered push-in/pull-out only; 2.5D depth layers remain active.
-                transition = 0.0
-                try:
-                    rendered_ok = render_parallax_slide(
-                        image_path,
-                        depth_path,
-                        output_path,
-                        float(record["duration"]),
-                        fps=FPS,
-                        fade_out_dur=transition,
-                        zoom_dir=zoom_dir,
-                        pan_dir=pan_dir,
-                        depth_strength=parallax_strength,
-                        zoom_amount=zoom_amount,
-                        pan_multiplier=pan_multiplier,
-                        motion_profile=motion_profile,
-                        turn_strength=turn_strength,
-                        turn_direction=turn_direction,
-                    )
-                    if rendered_ok:
-                        render_mode = PARALLAX_RENDER_VERSION
-                except Exception as exc:
-                    log.warning(
-                        "⚠️ [Parallax] Scene %s не удалось собрать в 2.5D: %s. "
-                        "Использую Ken Burns для этой сцены.",
-                        idx + 1, exc,
-                    )
-                    rendered_ok = False
+                task = ParallaxRenderTask(
+                    scene_index=idx + 1,
+                    image_path=Path(image_path),
+                    clip_path=Path(output_path),
+                    depth_map_path=Path(depth_path),
+                    duration=float(record["duration"]),
+                    fps=int(FPS),
+                    zoom_dir=str(zoom_dir),
+                    pan_dir=str(pan_dir),
+                    depth_strength=float(parallax_strength),
+                    zoom_amount=float(zoom_amount),
+                    pan_multiplier=float(pan_multiplier),
+                    motion_profile=str(motion_profile),
+                    turn_strength=float(turn_strength),
+                    turn_direction=float(turn_direction),
+                    motion_mode=motion_mode,
+                    prev_image_path=previous_image_path,
+                    beat_time_offset=beat_time_offset,
+                    motion_seed=int(motion_choice.get("motion_seed", 0)),
+                )
+                future = parallax_executor.submit(
+                    _render_scene_parallax_task, task, parallax_cancel_event
+                )
+                parallax_render_tasks[idx] = task
+                parallax_render_futures[idx] = future
+                parallax_render_temp_paths.add(task.clip_path.with_suffix(".bg.tmp.mp4"))
+                record["done"] = False
+                record["parallax_render_pending"] = True
+                state.save()
+                queued_count = sum(1 for item in parallax_render_futures.values() if not item.done())
+                log.info(
+                    "[Parallax Queue] Сцена %s поставлена в фоновый рендер (в очереди: %s). Flow продолжает последовательную генерацию.",
+                    idx + 1, queued_count,
+                )
+                # The single worker owns MiDaS/NVENC; the event loop returns to Flow.
+                continue
 
+            # If MiDaS is unavailable, retain the established synchronous Ken Burns path.
+            work_vpy = state.work_dir / f"scene_{idx + 1:04d}.vpy"
+            zoom_dir = str(motion_choice["zoom_dir"])
+            pan_dir = "center"
+            speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
+            frames = max(1, int(round(float(record["duration"]) * FPS)))
+            generate_vpy_script(image_path, work_vpy, frames, zoom_dir, pan_dir, speed_factor)
+            rendered_ok = render_slide(
+                work_vpy, output_path, float(record["duration"]), fps=FPS, fade_out_dur=0.0,
+            )
             if not rendered_ok:
-                if parallax_available:
-                    log.info(
-                        "🎞️ [Ken Burns] Scene %s: 2.5D не сработал, использую резервный плавный зум. Причина классификации: %s",
-                        idx + 1, living_reason,
-                    )
-                work_vpy = state.work_dir / f"scene_{idx + 1:04d}.vpy"
-                # Match the main 2.5D path: zoom only, with no whole-frame side/diagonal pan.
-                zoom_dir = str(motion_choice["zoom_dir"])
-                pan_dir = "center"
-                speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
-                frames = max(1, int(round(float(record["duration"]) * FPS)))
-                # Concatenation is a hard cut (no overlap), so fading each
-                # slide to black creates a visible dark flash at every boundary.
-                transition = 0.0
-
-                generate_vpy_script(
-                    image_path,
-                    work_vpy,
-                    frames,
-                    zoom_dir,
-                    pan_dir,
-                    speed_factor,
+                log.warning(
+                    "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
+                    idx + 1,
                 )
-
-                rendered_ok = render_slide(
-                    work_vpy,
-                    output_path,
-                    float(record["duration"]),
-                    fps=FPS,
-                    fade_out_dur=transition,
-                )
-
-                if not rendered_ok:
-                    log.warning(
-                        "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
-                        idx + 1,
-                    )
-                    rendered_ok = image_to_clip(
-                        image_path,
-                        output_path,
-                        float(record["duration"]),
-                    )
-                render_mode = PARALLAX_FALLBACK_RENDER_VERSION
+                rendered_ok = image_to_clip(image_path, output_path, float(record["duration"]))
+            render_mode = PARALLAX_FALLBACK_RENDER_VERSION
 
             if not rendered_ok:
                 raise RuntimeError(
@@ -16224,6 +20335,66 @@ async def process_project(
             record["render_effect_version"] = render_mode
             scene_render_changed = True
             state.save()
+
+        # Barrier: every queued slide must be published before all_parts/concat is built.
+        if parallax_executor is not None:
+            failed_parallax_jobs: list[tuple[int, ParallaxRenderTask, Exception]] = []
+            for scene_idx in sorted(parallax_render_futures):
+                task = parallax_render_tasks[scene_idx]
+                future = parallax_render_futures[scene_idx]
+                try:
+                    elapsed = float(future.result())
+                except Exception as worker_exc:
+                    failed_parallax_jobs.append((scene_idx, task, worker_exc))
+                    log.error(
+                        "[Parallax Queue] Сцена %s: фоновый рендер завершился ошибкой: %s",
+                        scene_idx + 1, worker_exc,
+                    )
+                else:
+                    scene_record = state.data["main_clips"][scene_idx]
+                    scene_record.pop("parallax_render_pending", None)
+                    scene_record["done"] = True
+                    scene_record["needs_regeneration"] = False
+                    scene_record["render_effect_version"] = PARALLAX_RENDER_VERSION
+                    scene_render_changed = True
+                    state.save()
+                    log.info("[Parallax Queue] ✅ Сцена %s готова за %.1fs", scene_idx + 1, elapsed)
+
+            # The worker is fully idle before any synchronous retry is attempted.
+            parallax_executor.shutdown(wait=True, cancel_futures=True)
+            parallax_executor = None
+
+            for scene_idx, task, first_error in failed_parallax_jobs:
+                log.warning(
+                    "[Parallax Queue] Сцена %s: выполняю один синхронный ретрай после ошибки воркера: %s",
+                    scene_idx + 1, first_error,
+                )
+                try:
+                    retry_elapsed = _render_scene_parallax_task(task)
+                except Exception as retry_error:
+                    raise RuntimeError(
+                        f"Scene {scene_idx + 1}: MiDaS background render failed and the one synchronous retry also failed. "
+                        f"Background: {first_error}; retry: {retry_error}"
+                    ) from retry_error
+                scene_record = state.data["main_clips"][scene_idx]
+                scene_record.pop("parallax_render_pending", None)
+                scene_record["done"] = True
+                scene_record["needs_regeneration"] = False
+                scene_record["render_effect_version"] = PARALLAX_RENDER_VERSION
+                scene_render_changed = True
+                state.save()
+                log.info(
+                    "[Parallax Queue] ✅ Сцена %s готова после синхронного ретрая за %.1fs",
+                    scene_idx + 1, retry_elapsed,
+                )
+
+            # Intro fallback has already completed. Drop the shared model only after
+            # the scene worker has stopped, then release CUDA allocations before concat.
+            _DEPTH_MODEL = None
+            _DEPTH_TRANSFORM = None
+            _DEPTH_DEVICE = None
+            force_cuda_cleanup("после фонового рендера MiDaS 2.5D")
+            parallax_lifecycle_active = False
 
         # Scene mp4 files changed (for example, old Ken Burns renders were upgraded
         # to 2.5D). Invalidate all dependent montage/final files so the new motion
@@ -16238,7 +20409,8 @@ async def process_project(
                     try:
                         stale.unlink(missing_ok=True)
                     except OSError as exc:
-                        log.warning("[Parallax] Не удалось удалить устаревший монтаж %s: %s; продолжаю пересборку.", stale, exc)
+                        log.warning("[Parallax] Не удалось удалить устаревший монтаж %s: %s; продолжаю пересборку.",
+                                    stale, exc)
             state.data["montage"]["done"] = False
             stale_final_value = str(state.data["final"].get("video", "") or "").strip()
             if stale_final_value:
@@ -16247,7 +20419,8 @@ async def process_project(
                     try:
                         stale_final.unlink(missing_ok=True)
                     except OSError as exc:
-                        log.warning("[Parallax] Не удалось удалить устаревший финал %s: %s; продолжаю пересборку.", stale_final, exc)
+                        log.warning("[Parallax] Не удалось удалить устаревший финал %s: %s; продолжаю пересборку.",
+                                    stale_final, exc)
             state.data["final"]["done"] = False
             state.data["final"]["subtitles_burned"] = False
             state.data["final"]["video"] = ""
@@ -16273,7 +20446,8 @@ async def process_project(
             state.data["final"]["done"] = False
             state.data["final"]["subtitles_burned"] = False
             state.save()
-            log.info("🔄 [Переходы] Версия переходов изменилась: перестраиваю только общий монтаж, движение готовых слайдов не меняю.")
+            log.info(
+                "🔄 [Переходы] Версия переходов изменилась: перестраиваю только общий монтаж, движение готовых слайдов не меняю.")
 
         state.set_stage("montage")
         all_parts: list[tuple[Path, float | None]] = []
@@ -16298,36 +20472,70 @@ async def process_project(
             })
 
         no_audio = Path(state.data["montage"]["no_audio"])
-        if not is_valid_video(no_audio):
+        montage_data = state.data.setdefault("montage", {})
+        audio_clock = get_duration(Path(str(state.data.get("audio", {}).get("path", ""))))
+        expected_montage_duration = float(audio_clock) if audio_clock is not None else float(audio_duration)
+        video_clock = get_duration(no_audio) if is_valid_video(no_audio) else None
+        cached_delta = abs(float(video_clock) - expected_montage_duration) if video_clock is not None else float("inf")
+        cache_is_trusted = bool(montage_data.get("done")) and video_clock is not None and cached_delta < 0.25
+
+        # A file on disk is not a completion checkpoint. If the checkpoint is false
+        # or its clock is wrong, discard both montage masters and rebuild from all_parts.
+        if not cache_is_trusted:
+            stale_with_audio = Path(str(montage_data.get("with_audio", "") or ""))
+            if stale_with_audio.is_file():
+                stale_with_audio.unlink(missing_ok=True)
+            montage_data["done"] = False
+            state.data.setdefault("final", {})["done"] = False
+            state.data.setdefault("final", {})["subtitles_burned"] = False
+            state.data.setdefault("final", {})["video"] = ""
+            state.save()
+        if no_audio.exists() and not cache_is_trusted:
+            log.warning(
+                "[A/V Timing] Rejecting cached video_no_audio.mp4 on Resume | montage.done=%s "
+                "video=%s audio=%.3fs delta=%.3fs; rebuilding from original all_parts",
+                bool(montage_data.get("done")),
+                f"{video_clock:.3f}s" if video_clock is not None else "invalid",
+                expected_montage_duration, cached_delta,
+            )
+            no_audio.unlink(missing_ok=True)
+
+        if not cache_is_trusted:
             transition_start_index = (
                 1 if state.data["intro"]["done"] and Path(state.data["intro"]["output"]).exists()
                 else 0
             )
             if not concatenate_videos(
-                all_parts,
-                no_audio,
-                state.work_dir,
-                preserve_audio=False,
-                crossfade_duration=0.0,
-                transition_start_index=transition_start_index,
-                transitions=transition_specs,
+                    all_parts, no_audio, state.work_dir, preserve_audio=False,
+                    crossfade_duration=0.0, transition_start_index=transition_start_index,
+                    transitions=transition_specs, expected_total=expected_montage_duration,
             ):
-                raise RuntimeError("Не удалось собрать видеомонтаж")
+                raise RuntimeError("Не удалось собрать видеомонтаж из исходных all_parts")
 
-            # Never shorten the visual montage to force it to audio_duration.
-            # The audio mixer below pads audio to the full visual runtime.
-            state.data["montage"]["done"] = True
-            state.save()
-
-        # Verify the completed silent montage against the exact mastered narration clock.
-        audio_clock = get_duration(Path(str(state.data.get("audio", {}).get("path", ""))))
-        video_clock = get_duration(no_audio)
-        if audio_clock is not None and video_clock is not None:
-            delta = abs(video_clock - audio_clock)
-            log.info("[A/V Timing] video_no_audio=%.3fs | audio.wav=%.3fs | delta=%.3fs (target < 0.250s)", video_clock, audio_clock, delta)
+            # Persist completion only after the actual rendered master passes the strict narration-clock gate.
+            video_clock = get_duration(no_audio)
+            if video_clock is None:
+                raise RuntimeError("A/V Timing: не удалось определить длительность пересобранного video_no_audio.mp4")
+            delta = abs(float(video_clock) - expected_montage_duration)
+            log.info(
+                "[A/V Timing] rebuilt video_no_audio=%.3fs | audio.wav=%.3fs | delta=%.3fs (target < 0.250s)",
+                video_clock, expected_montage_duration, delta,
+            )
             if delta >= 0.25:
-                log.error("[A/V Timing] Длительности видео и озвучки расходятся на %.3fs; останавливаю сборку, чтобы не выпустить ролик с дрейфом синхронизации.", delta)
-                raise RuntimeError(f"A/V duration mismatch: video_no_audio={video_clock:.3f}s, audio.wav={audio_clock:.3f}s, delta={delta:.3f}s (limit 0.250s)")
+                no_audio.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"A/V duration mismatch after full all_parts rebuild: "
+                    f"video={video_clock:.3f}s audio={expected_montage_duration:.3f}s delta={delta:.3f}s. "
+                    "Исходные сцены и интро сохранены; проект остановлен для диагностики."
+                )
+            montage_data["done"] = True
+            state.save()
+        else:
+            log.info(
+                "[Resume] Reusing verified video_no_audio.mp4 | video=%.3fs audio=%.3fs delta=%.3fs",
+                video_clock, expected_montage_duration, cached_delta,
+            )
+
         # 8. Audio Mix
         state.set_stage("audio_mix")
         with_audio = Path(state.data["montage"]["with_audio"])
@@ -16342,7 +20550,10 @@ async def process_project(
                 )
             else:
                 log.info("🎵 [Audio] Фоновая музыка отключена")
-            if not add_audio_to_video(no_audio, audio_path, music, with_audio):
+            if not add_audio_to_video(
+                    no_audio, audio_path, music, with_audio,
+                    micro_sfx_times=sfx_events,
+            ):
                 raise RuntimeError("Audio mix failed")
 
         log.info("[Pipeline] Audio mix stage completed; moving to title/preflight stage.")
@@ -16367,13 +20578,14 @@ async def process_project(
             final_state["title_source_sha256"] = story_source_sha256
             final_state["title_variants_source_sha256"] = story_source_sha256
             state.save()
-            log.info("[Titles] Regenerated title and variants from the current script; source hash=%s", story_source_sha256[:12])
+            log.info("[Titles] Regenerated title and variants from the current script; source hash=%s",
+                     story_source_sha256[:12])
         else:
             title = cached_title
             if (
-                not variants_path.exists()
-                or title_variants_hash != story_source_sha256
-                or title_variants_need_russian_translation(variants_path, project_lang)
+                    not variants_path.exists()
+                    or title_variants_hash != story_source_sha256
+                    or title_variants_need_russian_translation(variants_path, project_lang)
             ):
                 translate_and_paraphrase_title(title, state.work_dir, project_lang)
                 final_state["title_variants_source_sha256"] = story_source_sha256
@@ -16404,9 +20616,9 @@ async def process_project(
 
         # Replace any old title appendix with variants tied to this script hash.
         if (
-            not variants_path.exists()
-            or state.data["final"].get("title_variants_source_sha256") != story_source_sha256
-            or title_variants_need_russian_translation(variants_path, project_lang)
+                not variants_path.exists()
+                or state.data["final"].get("title_variants_source_sha256") != story_source_sha256
+                or title_variants_need_russian_translation(variants_path, project_lang)
         ):
             translate_and_paraphrase_title(title, state.work_dir, project_lang)
             state.data["final"]["title_variants_source_sha256"] = story_source_sha256
@@ -16446,6 +20658,21 @@ async def process_project(
         state.data["story_text_delivery"] = str(story_text_target.resolve())
         state.save()
         log.info("✅ [Story Delivery] Текст истории сохранён рядом с финальным видео: %s", story_text_target)
+        try:
+            description_text = call_text_api(
+                f"Write a compact YouTube description in {narration_language_name(project_lang)}. "
+                "Give 2-3 lively spoiler-free teaser sentences based only on the title and opening premise, "
+                "then a concise transparent creator note stating that the script, editing, and visual adaptation "
+                "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
+                "Return only the description text. "
+                f"TITLE: {title[:240]}\nOPENING: {story_body_for_delivery[:1200]}"
+            )
+            if description_text:
+                description_path = final_render_dir / "YouTube_Description.txt"
+                description_path.write_text(description_text.strip() + "\n", encoding="utf-8")
+                log.info("[Story Delivery] YouTube description saved: %s", description_path)
+        except Exception as description_exc:
+            log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
 
         # Character references and character_bible are internal production assets, not deliverables.
         # Remove stale copies from previous pipeline versions, without touching source-project assets.
@@ -16471,17 +20698,21 @@ async def process_project(
             archive_candidate = stale_title_archive / f"{final_path.stem}_{int(time.time())}{final_path.suffix}"
             try:
                 shutil.move(str(final_path), str(archive_candidate))
-                log.warning("[Titles] Архивировал потенциально старый MP4 с совпавшим именем: %s", archive_candidate.name)
+                log.warning("[Titles] Архивировал потенциально старый MP4 с совпавшим именем: %s",
+                            archive_candidate.name)
             except Exception as exc:
                 log.warning("[Titles] Не удалось архивировать старый MP4 с совпавшим именем: %s", exc)
 
-        subtitles_burned = bool(state.data["final"].get("subtitles_burned", False) and state.data["final"].get("done", False))
+        subtitles_burned = bool(
+            state.data["final"].get("subtitles_burned", False) and state.data["final"].get("done", False))
         if not is_valid_video(final_path) or not subtitles_burned:
             rendered = add_subtitles_to_video(
                 with_audio,
                 subtitle_path,
                 final_render_dir,
                 final_name,
+                chapter_cards=chapter_plan,
+                visual_style_id=project_style,
             )
             if rendered is None or not is_valid_video(final_path):
                 state.data["final"]["done"] = False
@@ -16505,11 +20736,14 @@ async def process_project(
                 )
             container_issues = audit_mp4_container(final_path)
             if container_issues:
-                log.warning("[MP4 Audit] Найдены UUID-боксы/служебные теги: %s; выполняю один remux.", ", ".join(container_issues))
+                log.warning("[MP4 Audit] Найдены UUID-боксы/служебные теги: %s; выполняю один remux.",
+                            ", ".join(container_issues))
                 remux_temp = final_path.with_name(final_path.stem + ".clean_remux.tmp.mp4")
-                remux_cmd = [FFMPEG_BIN, "-y", "-i", str(final_path), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *FFMPEG_CLEAN_META_AV, "-movflags", "+faststart", str(remux_temp)]
+                remux_cmd = [FFMPEG_BIN, "-y", "-i", str(final_path), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                             *FFMPEG_CLEAN_META_AV, "-movflags", "+faststart", str(remux_temp)]
                 try:
-                    subprocess.run(remux_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+                    subprocess.run(remux_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   timeout=1800)
                     if not is_valid_video(remux_temp):
                         raise RuntimeError("remux output failed validation")
                     remux_temp.replace(final_path)
@@ -16524,7 +20758,8 @@ async def process_project(
 
         state.data["final"]["video"] = str(final_path)
         state.data["final"]["subtitles"] = str(subtitle_path)
-        state.data["final"]["done"] = is_valid_video(final_path) and bool(state.data["final"].get("subtitles_burned", False))
+        state.data["final"]["done"] = is_valid_video(final_path) and bool(
+            state.data["final"].get("subtitles_burned", False))
         state.save()
 
         # Review the assembled output as well as individual generated scenes and intro clips.
@@ -16568,11 +20803,13 @@ async def process_project(
         existing_thumbnails = state.data.get("thumbnails", [])
         expected_thumbnail_names = {"Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg"}
         thumbnail_manifest_needs_refresh = (
-            not isinstance(existing_thumbnails, list)
-            or len(existing_thumbnails) != 2
-            or {Path(str(item.get("path", ""))).name for item in existing_thumbnails if isinstance(item, dict)} != expected_thumbnail_names
+                not isinstance(existing_thumbnails, list)
+                or len(existing_thumbnails) != 2
+                or {Path(str(item.get("path", ""))).name for item in existing_thumbnails if
+                    isinstance(item, dict)} != expected_thumbnail_names
         )
-        if state.data.get("thumbnail_delivery_version") != THUMBNAIL_DELIVERY_VERSION or thumbnail_manifest_needs_refresh:
+        if state.data.get(
+                "thumbnail_delivery_version") != THUMBNAIL_DELIVERY_VERSION or thumbnail_manifest_needs_refresh:
             # Old thumbnails were generated without the current hero etalon mapping.
             # Remove only the two known generated thumbnail files so they are recreated
             # with the selected hero image; never touch the original preview copy.
@@ -16664,7 +20901,9 @@ async def process_project(
         for thumb in state.data.get("thumbnails", []):
             path = Path(thumb["path"])
             if is_valid_image(path) and ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-                thumb_review = review_image_with_cache(thumb, path, context=str(state.data.get("final", {}).get("title", "YouTube documentary thumbnail")), cache_field="content_safety_review")
+                thumb_review = review_image_with_cache(thumb, path, context=str(
+                    state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
+                                                       cache_field="content_safety_review")
                 thumb_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                 if thumb_decision == "PASS":
                     thumb["done"] = True
@@ -16683,7 +20922,8 @@ async def process_project(
                     }
                     state.save()
                     continue
-                log.warning("[Content Safety] Thumbnail %s explicitly rejected: %s. Regenerating neutrally.", path.name, thumb_review.get("reason", "no reason"))
+                log.warning("[Content Safety] Thumbnail %s explicitly rejected: %s. Regenerating neutrally.", path.name,
+                            thumb_review.get("reason", "no reason"))
                 path.unlink(missing_ok=True)
                 thumb["done"] = False
                 thumb["prompt"] = apply_visible_text_language_rule(
@@ -16716,7 +20956,9 @@ async def process_project(
                 raise FlowTechnicalError(f"Thumbnail did not generate as a valid image: {path.name}")
 
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-                thumb_review = review_image_with_cache(thumb, path, context=str(state.data.get("final", {}).get("title", "YouTube documentary thumbnail")), cache_field="content_safety_review")
+                thumb_review = review_image_with_cache(thumb, path, context=str(
+                    state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
+                                                       cache_field="content_safety_review")
                 thumb_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                 if thumb_decision == "REJECT":
                     path.unlink(missing_ok=True)
@@ -16743,7 +20985,9 @@ async def process_project(
                     )
                     if not is_valid_image(path):
                         raise FlowTechnicalError(f"Neutral replacement thumbnail was not generated: {path.name}")
-                    thumb_review = review_image_with_cache(thumb, path, context="Neutral, non-graphic documentary thumbnail", cache_field="content_safety_review")
+                    thumb_review = review_image_with_cache(thumb, path,
+                                                           context="Neutral, non-graphic documentary thumbnail",
+                                                           cache_field="content_safety_review")
                     replacement_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                     if replacement_decision == "REJECT":
                         path.unlink(missing_ok=True)
@@ -16796,9 +21040,13 @@ async def process_project(
             if preview_key in seen_preview_paths:
                 continue
             seen_preview_paths.add(preview_key)
-            thumb_record = next((item for item in state.data.get("thumbnails", []) if isinstance(item, dict) and str(item.get("path", "")) and Path(str(item.get("path", ""))).resolve() == preview_path.resolve()), None)
-            is_original_preview = bool(original_preview_value and preview_path.resolve() == Path(original_preview_value).resolve())
-            already_finished = ((is_original_preview and state.data.get("source_preview_finished") is True) or (thumb_record is not None and thumb_record.get("finished") is True))
+            thumb_record = next((item for item in state.data.get("thumbnails", []) if
+                                 isinstance(item, dict) and str(item.get("path", "")) and Path(
+                                     str(item.get("path", ""))).resolve() == preview_path.resolve()), None)
+            is_original_preview = bool(
+                original_preview_value and preview_path.resolve() == Path(original_preview_value).resolve())
+            already_finished = ((is_original_preview and state.data.get("source_preview_finished") is True) or (
+                        thumb_record is not None and thumb_record.get("finished") is True))
             if already_finished and preview_image_has_delivery_size(preview_path):
                 continue
             if not normalize_preview_image_1280x720(preview_path, apply_finishing=not is_original_preview):
@@ -16814,15 +21062,16 @@ async def process_project(
         # Delivery invariant: exactly two generated thumbnails, plus the copied original preview if one existed.
         expected_thumbnail_paths = [Path(str(item.get("path", ""))) for item in state.data.get("thumbnails", [])]
         if (
-            len(expected_thumbnail_paths) != 2
-            or not all(is_valid_image(item) and preview_image_has_delivery_size(item) for item in expected_thumbnail_paths)
+                len(expected_thumbnail_paths) != 2
+                or not all(
+            is_valid_image(item) and preview_image_has_delivery_size(item) for item in expected_thumbnail_paths)
         ):
             raise FlowTechnicalError("Не готовы оба обязательных превью; исходная папка останется для возобновления.")
         if state.data.get("source_preview_delivery"):
             original_delivery_path = Path(str(state.data["source_preview_delivery"]))
             if (
-                not is_valid_image(original_delivery_path)
-                or not preview_image_has_delivery_size(original_delivery_path)
+                    not is_valid_image(original_delivery_path)
+                    or not preview_image_has_delivery_size(original_delivery_path)
             ):
                 raise FlowTechnicalError("Оригинальное превью не подготовлено в формате 1280x720; исходники сохранены.")
         legacy_patterns = (
@@ -16839,7 +21088,8 @@ async def process_project(
                     if resolved_legacy in legacy_seen:
                         continue
                     legacy_seen.add(resolved_legacy)
-                    if legacy_thumb.name in {"Preview_Original.jpg", "Thumbnail_Clickable_Story.jpg", "Preview_Similar_To_Original.jpg"}:
+                    if legacy_thumb.name in {"Preview_Original.jpg", "Thumbnail_Clickable_Story.jpg",
+                                             "Preview_Similar_To_Original.jpg"}:
                         continue
                     legacy_thumb.unlink(missing_ok=True)
                     log.info("[Preview] Удалено устаревшее лишнее превью: %s", legacy_thumb.name)
@@ -16909,6 +21159,29 @@ async def process_project(
         log.error("❌ Проект %s остановлен: %s", folder.name, e)
         log.exception(e)
         return False
+    finally:
+        if parallax_lifecycle_active:
+            # Ctrl+C / exception: stop accepting queued work, signal the active
+            # frame loop, wait for the single worker to exit, and remove temp files.
+            parallax_cancel_event.set()
+            for pending_future in parallax_render_futures.values():
+                pending_future.cancel()
+            if parallax_executor is not None:
+                try:
+                    parallax_executor.shutdown(wait=True, cancel_futures=True)
+                except Exception as shutdown_exc:
+                    log.warning("[Parallax Queue] Ошибка закрытия фонового воркера: %s", shutdown_exc)
+                parallax_executor = None
+            for temp_path in parallax_render_temp_paths:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    log.warning("[Parallax Queue] Не удалось удалить временный файл %s: %s", temp_path, cleanup_exc)
+            _DEPTH_MODEL = None
+            _DEPTH_TRANSFORM = None
+            _DEPTH_DEVICE = None
+            force_cuda_cleanup("после прерванного фонового рендера MiDaS 2.5D")
+            parallax_lifecycle_active = False
 
 
 # ============================================================================
@@ -16921,13 +21194,13 @@ def print_account_status(manager: FlowAccountManager) -> None:
     print("FLOW ACCOUNT STATUS")
     print("=" * 84)
     for name, state in manager.states.items():
-        pause=""
+        pause = ""
         if state.status == "QUOTA_LIMIT":
-            pause=f" qcheck={max(0, int(state.quota_next_probe_at-time.time()))}s"
+            pause = f" qcheck={max(0, int(state.quota_next_probe_at - time.time()))}s"
         elif state.status == "SUSPICIOUS_ACTIVITY":
-            pause=" until-next-run"
+            pause = " until-next-run"
         elif state.paused_until > time.time():
-            pause=f" pause={int(state.paused_until-time.time())}s"
+            pause = f" pause={int(state.paused_until - time.time())}s"
         usage = manager.round_usage.get(name, {})
         print(
             f"{name:16} status={state.status:12} "
@@ -16940,9 +21213,11 @@ def print_account_status(manager: FlowAccountManager) -> None:
     video_candidates = manager.available_profiles("video")
     image_only = [p["name"] for p in image_candidates if not manager.can_do(p, "video")]
     print("-" * 84)
-    print(f"ДОСТУПНО СЕЙЧАС: images={len(image_candidates)}/{len(manager.profiles)} | videos={len(video_candidates)}/{sum(1 for p in manager.profiles if manager.can_do(p, 'video'))}")
+    print(
+        f"ДОСТУПНО СЕЙЧАС: images={len(image_candidates)}/{len(manager.profiles)} | videos={len(video_candidates)}/{sum(1 for p in manager.profiles if manager.can_do(p, 'video'))}")
     print("Image-only profiles in current queue: " + (", ".join(image_only) if image_only else "none"))
-    print("Профили READY с оставшейся квотой не обязаны запускаться в этом проекте: активный профиль удерживается до 20 изображений или 10 видео.")
+    print(
+        "Профили READY с оставшейся квотой не обязаны запускаться в этом проекте: активный профиль удерживается до 20 изображений или 10 видео.")
     print("=" * 84)
 
 
@@ -17007,7 +21282,8 @@ def save_gui_settings(settings: dict[str, Any]) -> None:
 def infer_initial_language_for_channel(channel_dir: Path) -> str | None:
     try:
         projects = sorted(
-            [item for item in channel_dir.iterdir() if item.is_dir() and not is_reserved_channel_asset_folder(item) and not is_completed_project_folder(item)],
+            [item for item in channel_dir.iterdir() if
+             item.is_dir() and not is_reserved_channel_asset_folder(item) and not is_completed_project_folder(item)],
             key=lambda item: item.stat().st_mtime,
         )
         for project in projects:
@@ -17017,7 +21293,8 @@ def infer_initial_language_for_channel(channel_dir: Path) -> str | None:
             body = extract_script_body(text_files[0].read_text(encoding="utf-8", errors="ignore"))
             inferred = detect_script_language(body)
             if inferred:
-                log.info("[Narration Language] First-run menu default inferred as %s from %s.", inferred.upper(), text_files[0].name)
+                log.info("[Narration Language] First-run menu default inferred as %s from %s.", inferred.upper(),
+                         text_files[0].name)
                 return inferred
     except Exception as exc:
         log.debug("[Narration Language] Could not infer source language for menu defaults: %s", exc)
@@ -17143,7 +21420,8 @@ def run_gui() -> None:
         etalon_dir = INPUT_ROOT / channel / CHANNEL_HERO_REFERENCE_DIR_NAME
         if etalon_dir.is_dir():
             try:
-                if any(p.is_file() and p.suffix.casefold() in SUPPORTED_REFERENCE_IMAGE_SUFFIXES and is_valid_image(p) for p in etalon_dir.iterdir()):
+                if any(p.is_file() and p.suffix.casefold() in SUPPORTED_REFERENCE_IMAGE_SUFFIXES and is_valid_image(p)
+                       for p in etalon_dir.iterdir()):
                     return "comic_explainer"
             except Exception:
                 pass
@@ -17413,32 +21691,38 @@ def cleanup_internal_character_delivery_artifacts(output_channel_dir: Path) -> N
                 stale_bible.unlink()
                 log.info("[Delivery Cleanup] Удалён внутренний файл из старой финальной папки: %s", stale_bible)
             except OSError as exc:
-                log.warning("[Delivery Cleanup] Не удалось удалить старый character_bible.json (%s): %s", stale_bible, exc)
+                log.warning("[Delivery Cleanup] Не удалось удалить старый character_bible.json (%s): %s", stale_bible,
+                            exc)
         stale_refs = delivery_dir / CHARACTER_REFERENCE_DIR_NAME
         if stale_refs.is_dir():
             try:
                 shutil.rmtree(stale_refs)
-                log.info("[Delivery Cleanup] Удалена внутренняя папка эталонов из старой финальной папки: %s", stale_refs)
+                log.info("[Delivery Cleanup] Удалена внутренняя папка эталонов из старой финальной папки: %s",
+                         stale_refs)
             except OSError as exc:
-                log.warning("[Delivery Cleanup] Не удалось удалить старую папку character_references (%s): %s", stale_refs, exc)
+                log.warning("[Delivery Cleanup] Не удалось удалить старую папку character_references (%s): %s",
+                            stale_refs, exc)
 
 
 async def run_pipeline(
-    channel_name: str,
-    project_lang: str,
-    intro_enabled: bool,
-    preferred_profile: str | None = None,
-    visual_style_id: str = "realistic",
-    text_provider: str = "gemini",
+        channel_name: str,
+        project_lang: str,
+        intro_enabled: bool,
+        preferred_profile: str | None = None,
+        visual_style_id: str = "realistic",
+        text_provider: str = "gemini",
 ) -> None:
     global ACTIVE_TTS_CHANNEL_NAME
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
-    log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)", get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
+    log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
+             get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
     if selected_text_provider == "groq" and not GROQ_API_KEYS:
-        raise RuntimeError(f"Groq выбран, но API-ключи не загружены. Проверь {GROQ_KEYS_FILE} или groq_keys.txt рядом со скриптом.")
-    log.info("[Text Provider] Активен %s | model=%s", selected_text_provider.upper(), GROQ_TEXT_MODEL if selected_text_provider == "groq" else "Gemini model router")
-    channel_dir=INPUT_ROOT/channel_name
+        raise RuntimeError(
+            f"Groq выбран, но API-ключи не загружены. Проверь {GROQ_KEYS_FILE} или groq_keys.txt рядом со скриптом.")
+    log.info("[Text Provider] Активен %s | model=%s", selected_text_provider.upper(),
+             GROQ_TEXT_MODEL if selected_text_provider == "groq" else "Gemini model router")
+    channel_dir = INPUT_ROOT / channel_name
     if not channel_dir.exists():
         raise RuntimeError(f"Канал не найден: {channel_dir}")
 
@@ -17479,7 +21763,7 @@ async def run_pipeline(
                 preferred_profile, successor, " -> ".join(configured_names),
             )
 
-    manager=FlowAccountManager(profiles, startup_profile=preferred_profile)
+    manager = FlowAccountManager(profiles, startup_profile=preferred_profile)
     print_account_status(manager)
     log.info(
         "[Flow Rotation] Профиль удерживается до исчерпания квоты текущего типа: "
@@ -17503,8 +21787,8 @@ async def run_pipeline(
         reverse=True,
     )
     if active_project_path and not any(
-        _normalized_project_path(p) == _normalized_project_path(active_project_path)
-        for p in project_folders
+            _normalized_project_path(p) == _normalized_project_path(active_project_path)
+            for p in project_folders
     ):
         # The marker may point to a project that completed/renamed to *_DONE.
         try:
@@ -17512,11 +21796,14 @@ async def run_pipeline(
         except Exception:
             pass
         active_project_path = ""
-    log.info("[Resume Priority] Очередь: сначала активный прерванный проект, затем проекты с существующими медиа/чекпоинтами, затем новые.")
+    log.info(
+        "[Resume Priority] Очередь: сначала активный прерванный проект, затем проекты с существующими медиа/чекпоинтами, затем новые.")
     for queued_folder in project_folders:
         progress_score, progress_reason = project_resume_progress(queued_folder)
-        active_tag = " [ACTIVE RESUME]" if active_project_path and _normalized_project_path(queued_folder) == _normalized_project_path(active_project_path) else ""
-        log.info("[Resume Priority] %s%s | score=%s | %s", queued_folder.name, active_tag, progress_score, progress_reason)
+        active_tag = " [ACTIVE RESUME]" if active_project_path and _normalized_project_path(
+            queued_folder) == _normalized_project_path(active_project_path) else ""
+        log.info("[Resume Priority] %s%s | score=%s | %s", queued_folder.name, active_tag, progress_score,
+                 progress_reason)
     if not project_folders:
         log.info("Нет незавершённых проектов в %s", channel_dir)
         return
@@ -17527,9 +21814,9 @@ async def run_pipeline(
                 # Persist before any work. If Ctrl+C/terminal close happens, next launch
                 # puts this same project first instead of restarting at a fresh folder.
                 save_active_project(folder)
-                print("\n"+"="*72)
-                print("PROJECT:",folder.name)
-                print("="*72)
+                print("\n" + "=" * 72)
+                print("PROJECT:", folder.name)
+                print("=" * 72)
 
                 while True:
                     ok = await process_project(
@@ -17573,8 +21860,8 @@ async def run_pipeline(
                 await manager.active_controller.disconnect(close_chrome=True)
             except Exception:
                 pass
-            manager.active_controller=None
-            manager.active_profile_name=None
+            manager.active_controller = None
+            manager.active_profile_name = None
 
 
 if __name__ == "__main__":
