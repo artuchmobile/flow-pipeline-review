@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-03-V87.2-CHARACTER-INTRO-FIDELITY"
+PIPELINE_VERSION = "2026-12-04-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V82"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -57,7 +57,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v7-age-species-literal-detail-rhythm-split"
+SCENE_PLAN_VERSION = "contextual-action-priority-v6-safe-children-pregnancy-adaptive-model-split-retry"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -343,7 +343,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v2-first-shot-spoiler-firewall-continuity-lock"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v1-whisper-silence-aligned"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -365,7 +365,7 @@ ENABLE_SUBTITLE_KARAOKE = False
 # are not anti-detection measures and do not make repetitive material eligible for YPP.
 # Restored visual-variation / Ken Burns parameters from the original montage.
 SLIDE_MIN_DUR = 6.0
-SLIDE_MAX_DUR = 9.5
+SLIDE_MAX_DUR = 13.5
 AUDIO_PITCH_JITTER = (0.988, 1.012)
 AUDIO_TEMPO_JITTER = (0.995, 1.005)
 CROP_PERCENT_RANGE = (0.015, 0.045)
@@ -386,9 +386,9 @@ TRANSITION_DURATION_RANGE = (0.25, 0.40)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-45-dissolve-40-dynamic-15-fadeblack-xfade-comp-v3"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-whip-zoom-dissolve-fadeblack-v2"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
-SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v87-max-9s5"
+SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v79-short-scenes"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
 # 2.5D depth parallax is applied to still-image scenes rendered into video clips,
@@ -3622,51 +3622,7 @@ def proofread_whisper_segments(
             return src_word[:1].upper() + src_word[1:]
         return src_word
 
-    opcodes = matcher.get_opcodes()
-
-    def _starts_new_sentence(target: dict[str, Any]) -> bool:
-        """Use punctuation immediately before the token, including the prior Whisper segment."""
-        segment_index = int(target["segment"])
-        prefix = seg_joined_texts.get(segment_index, "")[:int(target["start"])].rstrip()
-        if prefix:
-            return bool(re.search(r"[.!?…][\"'”’»)]*$", prefix))
-        previous_texts = [
-            str(seg_joined_texts.get(index, "") or "").rstrip()
-            for index in range(segment_index - 1, -1, -1)
-            if str(seg_joined_texts.get(index, "") or "").strip()
-        ]
-        if not previous_texts:
-            return True
-        return bool(re.search(r"[.!?…][\"'”’»)]*$", previous_texts[0]))
-
-    for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
-        if tag == "equal":
-            # Whisper occasionally capitalizes an ordinary noun mid-sentence.
-            # Restore lowercase only when source narration itself is lowercase and
-            # this token is not at a sentence boundary; real source proper nouns stay capitalized.
-            for offset in range(min(i2 - i1, j2 - j1)):
-                source_raw = str(source_tokens[i1 + offset][1])
-                target = whisper_tokens[j1 + offset]
-                if (
-                    source_raw
-                    and source_raw.islower()
-                    and target["norm"] == source_tokens[i1 + offset][0]
-                    and target["raw"] != source_raw
-                    and not _starts_new_sentence(target)
-                ):
-                    segment_index = int(target["segment"])
-                    if target["word_index"] is not None:
-                        word_edits.setdefault((segment_index, target["word_index"]), []).append(
-                            (target["w_start"], target["w_end"], source_raw)
-                        )
-                    else:
-                        text_edits.setdefault(segment_index, []).append(
-                            (target["start"], target["end"], source_raw)
-                        )
-                    changed_segments.add(segment_index)
-                    token_edits += 1
-            continue
-
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag != "replace" or not (1 <= i2 - i1 <= 2 and 1 <= j2 - j1 <= 2):
             continue
         targets = whisper_tokens[j1:j2]
@@ -3675,28 +3631,7 @@ def proofread_whisper_segments(
         old_joined = "".join(item["norm"] for item in targets)
         new_joined = "".join(item[0] for item in source_tokens[i1:i2])
         similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
-        short_particle_join = (
-            i2 - i1 == 2
-            and j2 - j1 == 1
-            and 1 <= len(str(source_tokens[i1][0])) <= 3
-            and opcode_index > 0
-            and opcode_index + 1 < len(opcodes)
-            and opcodes[opcode_index - 1][0] == "equal"
-            and opcodes[opcode_index + 1][0] == "equal"
-        )
-        if short_particle_join:
-            shared_bigrams = any(
-                new_joined[pos:pos + 2] in old_joined
-                for pos in range(max(0, len(new_joined) - 1))
-            )
-            edge_match = bool(old_joined and new_joined and (
-                old_joined[0] == new_joined[0] or old_joined[-1] == new_joined[-1]
-            ))
-            if similarity < 0.62 or not (edge_match or shared_bigrams):
-                continue
-        elif similarity < 0.82:
-            continue
-        if old_joined == new_joined and (i2 - i1) == (j2 - j1):
+        if similarity < 0.82 or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
             continue
         segment_index = targets[0]["segment"]
         current = seg_joined_texts[segment_index]
@@ -4134,7 +4069,7 @@ def analyze_character_bible(transcription: str) -> dict[str, Any]:
 You are a documentary casting director creating a CONTINUITY BIBLE for a fictional/historical story.
 Return ONLY valid JSON with this schema:
 {{
-  "version": 6,
+  "version": 5,
   "characters": [
     {{
       "id": "STABLE_UPPER_SNAKE_CASE_ID",
@@ -4143,7 +4078,7 @@ Return ONLY valid JSON with this schema:
       "name": "Name Exactly As In Story",
       "aliases": ["exact story spelling", "Latin/English transliteration if the story uses another script", "specific recurring role label used by prompts"],
       "kind": "human or animal (choose exactly one)",
-      "age_or_stage": "exact story age or a narrow explicit age range; include developmental body proportions (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face, never a young adult)",
+      "age_or_stage": "exact story age if stated; otherwise not specified",
       "face_or_head": "stable facial/head geometry and distinguishing traits",
       "skin_tone_or_coat": "stable skin tone for a human or coat colour for an animal",
       "hair_or_mane": "stable hair/braid/beard or mane/tail description",
@@ -4151,7 +4086,7 @@ Return ONLY valid JSON with this schema:
       "build_or_body": "stable build/body/markings; preserve pregnancy only if explicitly stated in the story and only as a respectful, non-medical adult appearance",
       "wardrobe_or_equipment": "default/base clothing and equipment plus scene-specific outfit changes when story, weather, time, or activity calls for them",
       "distinctive_features": "permanent marks, scars, freckles, socks/white blaze etc.",
-      "continuity_lock": "one concise identity description including exact age/range, build and proportions, exact species (for animals), coat and permanent markings; exclude wardrobe and scene-dependent details"
+      "continuity_lock": "one concise identity description that excludes wardrobe and other scene-dependent details"
     }}
   ]
 }}
@@ -4161,10 +4096,7 @@ Rules:
 - Identify the single central PROTAGONIST explicitly with narrative_role="protagonist". If the story is narrated in first person, identify the narrator/"I" as the protagonist even if the script never gives that person a proper name. In that case include a character entry named "The Narrator" or a concise role-based name, and add grounded aliases for the narrator's specific occupation/role used in visuals (e.g. "the young mechanic" only if the story supports it). Do not create a narrator if the story is actually about a different central person.
 - Use narrative_role="narrator" only when the first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
-- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal species, coat or markings.
-- AGE + BODY ARE HARD-LOCKED: when the story states an age, preserve it exactly. When age is not stated, choose one narrow plausible age range (normally no wider than 2-3 years) and concrete body proportions. Do not use vague labels such as only "young", "teen", "adult", or "elderly". For minors explicitly encode child/adolescent anatomy (for example "11-12-year-old boy, narrow childlike shoulders, youthful face, short adolescent proportions, never a young adult") and repeat the same age range and build in continuity_lock. Never age a child upward between scenes.
-- ANIMAL IDENTITY IS A HARD LOCK: name the exact story species/type whenever identifiable; never substitute mule/donkey for horse or another species. Preserve coat colour, size, mane/tail and unique markings (for example a large black horse with a white forehead star) in coat, distinctive_features and continuity_lock across adjacent scenes.
-- Keep age range and body type concrete enough to prevent a child from becoming a young adult or an animal from becoming another species.
+- Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
 - Lock identity traits: skin tone, face shape, eye colour, hair colour/style, age, build, and permanent marks. Treat wardrobe/equipment as a default reference, not as identity. Follow explicit outfit changes in the story; also allow sensible changes for clear time jumps, weather, location, occupation, or activity. Keep the outfit consistent across adjacent shots in the same continuous event and never change it arbitrarily. For animals, coat colour and markings are fixed; tack, blankets, or harness may vary when the story requires it.
 - Do not add characters that aren't in the story. If a detail is not applicable, use "not applicable"; if a fact is unclear, choose one stable visual choice rather than changing it scene by scene.
@@ -4179,7 +4111,7 @@ STORY:
         "Use double quotes for all keys and strings, escape quotes and line breaks inside strings, "
         "close every array/object, and include no markdown fences, comments, or trailing commas."
     )
-    data = {"version": 6, "characters": []}
+    data = {"version": 5, "characters": []}
     parse_error = "empty model response"
     for attempt in range(1, 4):
         response = call_text_api(prompt if attempt == 1 else strict_prompt)
@@ -4240,10 +4172,10 @@ STORY:
                 primary_count += 1
                 if primary_count > MAX_PRIMARY_CHARACTER_REFERENCES:
                     item["visual_reference_priority"] = "supporting"
-        return {"version": 6, "characters": cleaned[:11]}
+        return {"version": 5, "characters": cleaned[:11]}
     except Exception as exc:
         log.exception("[Character Bible] Ошибка нормализации извлечённых персонажей: %s", exc)
-        return {"version": 6, "characters": cleaned[:11] if "cleaned" in locals() else []}
+        return {"version": 5, "characters": cleaned[:11] if "cleaned" in locals() else []}
 
 
 # Built from the current project's character bible. This lets the scene lock match
@@ -5341,11 +5273,11 @@ INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
 INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
-MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-rhythm-safe"
+MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
-MAIN_VIDEO_INSERT_MAX_DUR = SLIDE_MAX_DUR
+MAIN_VIDEO_INSERT_MAX_DUR = 9.2
 MAIN_VIDEO_INSERT_TARGET_DUR = 8.0
 MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
 
@@ -5622,7 +5554,7 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
         clip = main_clips[i]
         start = float(clip["start"])
         end = float(clip["end"])
-        if end - start > MAIN_VIDEO_INSERT_MAX_DUR + 0.05:
+        if end - start > MAIN_VIDEO_INSERT_MAX_DUR:
             cut = _nearest_whisper_cut(
                 segments, start + MAIN_VIDEO_INSERT_TARGET_DUR,
                 start + MAIN_VIDEO_INSERT_MIN_DUR, min(end, start + MAIN_VIDEO_INSERT_MAX_DUR)
@@ -5631,6 +5563,11 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
                 continue
             remainder_end = end
             next_record = main_clips[i + 1] if i + 1 < len(main_clips) else None
+            if remainder_end - cut < 5.5:
+                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 22.0:
+                    continue
+                remainder_end = float(next_record["end"])
+                merged_next_indices.add(i + 1)
             remainder = dict(clip)
             remainder["start"] = round(cut, 3)
             remainder["end"] = round(remainder_end, 3)
@@ -5640,25 +5577,30 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             remainder["video_insert_assigned"] = True
             remainder["scene_break"] = False
             remainder["text"] = get_text_for_timeslot(segments, cut, remainder_end)
-            remainder["plan"] = ""
-            remainder["_needs_scene_plan_rebuild"] = True
-            clip["_needs_scene_plan_rebuild"] = True
+            remainder["plan"] = str(next_record.get("plan", "")) if (
+                i + 1 in merged_next_indices and next_record) else ""
             remainder["image_path"] = str(Path(clip["image_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.jpg"))
             remainder["output_path"] = str(Path(clip["output_path"]).with_name(f"scene_insert_remainder_{i + 1:04d}.mp4"))
-            remainder["transition_out"] = clip.get("transition_out", "cut")
-            remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
+            if i + 1 in merged_next_indices:
+                remainder["transition_out"] = next_record.get("transition_out", "cut")
+                remainder["transition_dur"] = float(next_record.get("transition_dur", 0.0) or 0.0)
+            else:
+                remainder["transition_out"] = clip.get("transition_out", "cut")
+                remainder["transition_dur"] = float(clip.get("transition_dur", 0.0) or 0.0)
             remainder["remainder_of_scene"] = i + 1
             remainder_by_index[i] = remainder
             clip["end"] = round(cut, 3)
             clip["duration"] = round(cut - start, 3)
             clip["text"] = get_text_for_timeslot(segments, start, cut)
-            clip["transition_out"] = "dissolve"
-            clip["transition_dur"] = round(random.uniform(0.25, 0.35), 3)
+            clip["transition_out"] = "cut"
+            clip["transition_dur"] = 0.0
         if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
             clip["media_type"] = "video"
 
     expanded = []
     for i, clip in enumerate(main_clips):
+        if i in merged_next_indices:
+            continue
         expanded.append(clip)
         if i in remainder_by_index:
             expanded.append(remainder_by_index[i])
@@ -5668,71 +5610,22 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
         clip["start"] = round(cursor, 3)
         clip["end"] = round(cursor + duration, 3)
         clip["duration"] = round(duration, 3)
-        clip["text"] = get_text_for_timeslot(segments, cursor, cursor + duration)
-        clip["planned_start"] = round(cursor, 3)
-        clip["planned_end"] = round(cursor + duration, 3)
         clip["index"] = index
         clip["media_type"] = "video" if clip.get("media_type") == "video" else "image"
         clip["video_insert_assigned"] = True
         cursor = clip["end"]
     if expanded:
         delta = round(float(audio_duration) - float(expanded[-1]["end"]), 3)
-        if abs(delta) <= 0.10:
-            adjusted_duration = max(0.05, float(expanded[-1]["duration"]) + delta)
-            if adjusted_duration <= SLIDE_MAX_DUR + 0.05:
-                expanded[-1]["end"] = round(float(audio_duration), 3)
-                expanded[-1]["duration"] = round(adjusted_duration, 3)
-                expanded[-1]["text"] = get_text_for_timeslot(
-                    segments, float(expanded[-1]["start"]), float(audio_duration)
-                )
-        elif delta > 0.10:
-            # Do not stretch the last slide to absorb a large residual. Preserve the narration clock.
-            cursor = float(expanded[-1]["end"])
-            remaining = delta
-            while remaining > 0.05:
-                duration = min(SLIDE_MAX_DUR, remaining)
-                if remaining - duration < 4.5 and duration > 5.5:
-                    duration = round(remaining * 0.5, 3)
-                end_time = min(float(audio_duration), cursor + duration)
-                extra_index = len(expanded)
-                source = dict(expanded[-1])
-                source.update({
-                    "start": round(cursor, 3), "end": round(end_time, 3),
-                    "duration": round(end_time - cursor, 3), "index": extra_index,
-                    "media_type": "image", "done": False, "prompt": "", "plan": "",
-                    "needs_regeneration": True, "_needs_scene_plan_rebuild": True,
-                    "scene_break": False, "video_insert_assigned": True,
-                    "text": get_text_for_timeslot(segments, cursor, end_time),
-                    "image_path": str(Path(str(source["image_path"])).with_name(
-                        f"scene_timeline_remainder_{extra_index + 1:04d}.jpg")),
-                    "output_path": str(Path(str(source["output_path"])).with_name(
-                        f"scene_timeline_remainder_{extra_index + 1:04d}.mp4")),
-                })
-                expanded.append(source)
-                cursor = end_time
-                remaining = max(0.0, float(audio_duration) - cursor)
-        else:
-            # The planned intervals exceeded the audio clock; trim only the final slot.
-            last = expanded[-1]
-            last_duration = float(last["duration"]) + delta
-            if last_duration < 0.05:
-                raise RuntimeError(
-                    f"[Veo Inserts] Planned main timeline exceeds audio clock by {-delta:.3f}s; cannot safely trim its last scene."
-                )
-            last["duration"] = round(last_duration, 3)
-            last["end"] = round(float(audio_duration), 3)
-            last["text"] = get_text_for_timeslot(segments, float(last["start"]), float(audio_duration))
+        expanded[-1]["end"] = round(float(audio_duration), 3)
+        expanded[-1]["duration"] = round(expanded[-1]["duration"] + delta, 3)
     final_indices = [i for i, clip in enumerate(expanded) if clip.get("media_type") == "video"]
     gaps = [b - a - 1 for a, b in zip(final_indices, final_indices[1:])]
     has_climax_pair = any(gap == 0 and 0.65 <= (a / max(1, len(expanded)-1)) <= 0.92
                           for a, b in zip(final_indices, final_indices[1:]) for gap in [b-a-1])
-    max_slide_duration = max((float(x.get("end", 0.0)) - float(x.get("start", 0.0)) for x in expanded), default=0.0)
-    if max_slide_duration > SLIDE_MAX_DUR + 0.10:
-        raise RuntimeError(f"[Veo Inserts] Slot exceeded rhythm ceiling: {max_slide_duration:.3f}s")
     log.info(
-        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s | max_slot=%.3fs",
+        "[Veo Inserts] Planned %s/%s video scenes (share=%.0f%%, climax_pair=%s) | indices=%s | gaps=%s",
         len(final_indices), len(expanded), float(MAIN_VIDEO_INSERT_SHARE) * 100.0,
-        has_climax_pair, final_indices, gaps, max_slide_duration,
+        has_climax_pair, final_indices, gaps,
     )
     return expanded
 
@@ -5991,37 +5884,13 @@ def generate_intro_storyboard_gemini(
                 "chronologically; never invent specific actions or events.\n" + str(opening_text or "")[:2200]
         )
 
-    shot1_window = windows[0] if windows else {}
-    shot1_excerpt = str(shot1_window.get("text", "") or "").strip()
-    later_names = []
-    for character_name in (characters or {}):
-        normalized_name = str(character_name).strip()
-        if not normalized_name:
-            continue
-        appears_later = any(
-            re.search(r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
-                      str(window.get("text", "") or ""), re.I)
-            for window in windows[1:]
-        )
-        appears_in_first = bool(re.search(
-            r"(?<![\\w])" + re.escape(normalized_name) + r"(?![\\w])",
-            shot1_excerpt, re.I,
-        ))
-        if appears_later and not appears_in_first:
-            later_names.append(normalized_name)
-    later_only_name_block = ", ".join(later_names) if later_names else "(none explicitly named)"
-
     prompt = f"""
 You are an elite visual director working in this selected style: {visual_style_description("video")}.
 Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
 Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
 
 OPENING 15-SECOND HOOK RULE:
-The first one or two clips (00:00–00:16) should earn attention through concrete imagery already established by their own words. Do not reveal future events.
-SHOT 1 SPOILER FIREWALL — STRICT AND HIGHER PRIORITY THAN THE GENERAL HOOK RULE:
-SHOT 1 is exactly the first Whisper window {_format_intro_timecode(float(shot1_window.get("start", 0.0) or 0.0))}-{_format_intro_timecode(float(shot1_window.get("end", FLOW_CLIP_SECONDS) or FLOW_CLIP_SECONDS))}, normally 00:00–00:08. Its visual content MUST be derived exclusively from these words: {shot1_excerpt or '[NO SPOKEN WORDS IN SHOT 1]'}.
-Absolutely do NOT show, hint at, foreshadow, silhouette, reflect, place in the background, or include any person, antagonist, animal, or plot-significant object whose first mention/introduction occurs only in SHOT 2–8. Names known to occur only later: {later_only_name_block}. This ban includes their clothing, signature props, weapons, vehicles, tracks, shadows, portraits and identifying marks. Never borrow from later windows or the general opening summary to enrich SHOT 1.
-For SHOT 1, use only a subject/place/object that is directly supported by its exact first-window words. If no person/animal/plot object has yet been introduced, use an evocative but literal environment/detail only. Later shots may introduce later entities only when their own narration windows reach them. Keep all visible mouths closed and still.
+The first one or two clips (00:00–00:16) must immediately earn attention by visibly presenting the key person, animal, object, conflict, or striking contrast already established in the opening narration. Do not spend these first 16 seconds on an anonymous empty landscape or repeated CAST=NONE establishing shots when the words have already introduced a concrete hero, animal, conflict, or meaningful object. Show only what the words in that shot have actually introduced; never invent a character or reveal a later event early. Apply the required CAST classification exactly, and keep every visible mouth closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -6051,7 +5920,6 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 
 RULES:
 {visual_style_rules("video")}
-{FLOW_VISUAL_FIDELITY_RULES}
 - Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
 - Never use modern or contemporary elements unless the story explicitly takes place today.
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
@@ -6167,13 +6035,6 @@ Example shape:
                 f"or relationship conveyed by these words, in {place_hint}, {era_hint}. "
                 "Do not add another event or unrelated cutaway. Use one restrained continuous action."
             )
-            if index == 0:
-                shot_core += (
-                    " SHOT 1 SPOILER FIREWALL: show only subjects directly supported by this first 00:00-00:08 "
-                    "narration window; never include a person, animal, antagonist, signature prop or plot object "
-                    "first introduced in any later shot."
-                )
-            shot_core += " " + FLOW_VISUAL_FIDELITY_RULES
         else:
             shot_core = (
                 f"Create a quiet continuity shot in {place_hint}, {era_hint}, consistent with the immediately "
@@ -6541,24 +6402,6 @@ def generate_scene_plan(
                 f"NEXT CONTEXT (continuity only): {after or '(none)'}"
             )
 
-        bible_entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
-        bible_lines = []
-        for entry in bible_entries if isinstance(bible_entries, list) else []:
-            if not isinstance(entry, dict):
-                continue
-            bible_lines.append(
-                "- {name} [{kind}]: age/stage={age}; build={build}; coat/skin={coat}; marks={marks}; "
-                "continuity_lock={lock}".format(
-                    name=entry.get("name", "unnamed"),
-                    kind=entry.get("kind", "human"),
-                    age=entry.get("age_or_stage", "not specified"),
-                    build=entry.get("build_or_body", "not specified"),
-                    coat=entry.get("skin_tone_or_coat", "not specified"),
-                    marks=entry.get("distinctive_features", "not specified"),
-                    lock=entry.get("continuity_lock", "not specified"),
-                )
-            )
-        character_bible_block = "\\n".join(bible_lines) or "(no recurring-character bible entries)"
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme.
@@ -6571,12 +6414,6 @@ Allowed markers:
 - CAST=SUPPORTING: a named/identifiable secondary character is visibly performing the current beat; keep the protagonist out of frame.
 - CAST=BOTH: the current beat genuinely shows the protagonist interacting with a relevant secondary character.
 - CAST=NONE: a specific object, place, animal, document, vehicle, or environment is the actual focal subject, and no human action/dialogue is happening in this beat.
-
-CANONICAL CHARACTER AGE / SPECIES BIBLE (binding for every clip):
-{character_bible_block}
-
-VISUAL FIDELITY LOCKS:
-{FLOW_VISUAL_FIDELITY_RULES}
 
 DIRECTORIAL PRIORITIES:
 1. Narration-to-image fidelity is the top priority. If the current narration describes a person speaking, answering, asking, meeting, entering, opening something, handing something over, looking at someone, reacting, or performing another visible action, show the relevant person(s) and that action. Do not replace a narrated dialogue/action with an empty room, generic scenery, or unrelated symbolic object.
@@ -6774,18 +6611,6 @@ CLIPS:
     return plans
 
 
-FLOW_VISUAL_FIDELITY_RULES = """
-VISUAL FIDELITY / ANTI-ARTIFACT LOCKS — obey literally for this exact narration window:
-- AGE + BODY LOCK: keep each recurring person within the exact age or narrow age range in the character bible, with unchanged build and proportions. For minors show unmistakably child/adolescent anatomy (e.g. 11-12-year-old boy, narrow childlike shoulders, youthful face and adolescent proportions); NEVER render a child as a young adult or silently increase age between shots.
-- ANIMAL SPECIES LOCK: depict the exact named species/type and its permanent coat/markings. A horse remains a horse (never a mule or donkey); preserve identifying details such as size, mane and a white forehead star in every adjacent shot.
-- HISTORICAL / RURAL ROAD LOCK: when the era is historical/non-modern or a road is rural/mountainous, use unpaved dirt, dust or gravel only; strictly NO modern asphalt, paved highway, painted road-lane markings or modern power lines.
-- NATURAL FACE SHADOW LOCK: a hat brim or backlight may shade a face, but render natural soft shadow with visible realistic facial contours and jawline; NEVER turn the face into a flat solid-black void (#000000), black mask or featureless oval in daylight.
-- LITERAL NEGATION LOCK: obey words such as empty, bare, stripped, fallen, missing, dry, broken, exhausted, absent and explicit "no/not". Show the stated absence or depleted state literally (an empty/bare pepper bundle is empty or withered, not a full juicy bunch); do not replace negated details with attractive invented abundance.
-- TIME-OF-DAY LOCK: follow the exact stated time and light. When the current text says night/darkness, render true dim night lighting and believable night shadows; do not add daylight, a bright daytime window or sunrise unless the current words explicitly say so.
-- Do not invent a species, marking, person, road surface, prop, weather condition or lighting source that contradicts the current words or established character bible.
-""".strip()
-
-
 def generate_video_prompt(
         clip_index: int,
         segment_text: str,
@@ -6826,7 +6651,6 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("video")}
-{FLOW_VISUAL_FIDELITY_RULES}
 - Keep colour, lighting, texture and motion consistent with the selected style.
 - Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -6860,7 +6684,7 @@ Return ONLY the final video prompt, 70-120 words.
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
-        f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Period-appropriate lighting, story-accurate subjects, "
+        f"{plan_entry}. Period-appropriate lighting, story-accurate subjects, "
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
     )
@@ -6918,7 +6742,6 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("image")}
-{FLOW_VISUAL_FIDELITY_RULES}
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -6946,7 +6769,7 @@ Return ONLY the final image prompt, 40-75 words.
     else:
         base_prompt = (
             f"{visual_style_description('image').capitalize()} of {segment_text[:350]}, "
-            f"{plan_entry}. {FLOW_VISUAL_FIDELITY_RULES} Rich readable colours, clear focal subject, "
+            f"{plan_entry}. Rich readable colours, clear focal subject, "
             f"edge-to-edge 16:9 composition, no frames or monochrome treatment."
         )
     # Prompt prefetch runs in a worker thread. Defer the mutable, global alias-index
@@ -9170,17 +8993,38 @@ class FlowController:
         # A QUIC recovery restart should return to the exact project URL that
         # produced the error, not open whichever project happens to be first.
         if restore_url and "flow.google.com" in str(restore_url).casefold():
+            # Clear Flow-owned cookies in the NEW Chrome context before requesting
+            # the old project URL. Clearing them after connect() returns is too late:
+            # connect() would already have navigated with the stale Flow session.
+            try:
+                cleared, preserved = await self._clear_flow_scoped_cookies()
+                log.info(
+                    "[Chrome QUIC Recovery] Перед возвратом к URL проекта очищены Flow-only cookies: "
+                    "removed=%s, preserved Google/other=%s.",
+                    cleared, preserved,
+                )
+            except Exception as cookie_exc:
+                # Do not strand an otherwise healthy Chrome process if one cookie
+                # cannot be removed; continue but make the incomplete cleanup visible.
+                log.warning(
+                    "[Chrome QUIC Recovery] Не удалось полностью очистить Flow-only cookies перед "
+                    "возвратом к проекту: %s. Продолжаю восстановление вкладки.",
+                    str(cookie_exc)[:220],
+                )
+
             flow_pages = [p for p in context.pages if "flow.google.com" in p.url.casefold() and not p.is_closed()]
             usable_pages = [p for p in context.pages if not p.is_closed()]
             self.page = flow_pages[-1] if flow_pages else (
                 usable_pages[0] if usable_pages else await context.new_page()
             )
-            if str(self.page.url or "") != restore_url:
-                await self.page.goto(
-                    restore_url,
-                    wait_until="commit",
-                    timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
-                )
+            # Navigate even when Chrome restored this exact URL: force a fresh
+            # request after Flow-only cookies were removed, instead of reusing the
+            # in-memory page state from the previous browser session.
+            await self.page.goto(
+                restore_url,
+                wait_until="commit",
+                timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+            )
             if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
                 raise FlowTechnicalError(
                     f"Chrome recovery: не удалось восстановить исходную вкладку Flow {restore_url!r}."
@@ -13372,12 +13216,8 @@ def fit_semantic_scene_count(
         candidates = []
         for i in range(len(result) - 1):
             combined = float(result[i + 1]["end"]) - float(result[i]["start"])
-            # Preserve the old scene count only when a merge cannot recreate long still holds.
-            if combined <= min(10.5, SLIDE_MAX_DUR + 1.0):
-                pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
-                candidates.append((pause, abs(combined - 8.5), i))
-        if not candidates:
-            break
+            pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
+            candidates.append((pause, abs(combined - 15.0), i))
         _, _, index = min(candidates)
         result[index]["end"] = result[index + 1]["end"]
         result[index]["_sentence_to"] = result[index + 1].get("_sentence_to")
@@ -13534,51 +13374,30 @@ def plan_semantic_scene_intervals(
             for pidx, piece in enumerate(pieces):
                 repaired.append({"from": piece[0]["id"], "to": piece[-1]["id"],
                                  "scene_break": bool(group.get("scene_break", False)) if pidx == 0 else False})
-        # Merge a short remainder only when the resulting still remains within the rhythm ceiling.
+        # Merge tiny groups with the preceding group to avoid flash-scene cuts.
         merged = []
         pending_short = None
         for group in repaired:
             chunk = [x for x in units if group["from"] <= x["id"] <= group["to"]]
             dur = float(chunk[-1]["end"]) - float(chunk[0]["start"])
             if dur < 6.5:
-                prev_start = (
-                    float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
-                    if merged else 0.0
-                )
-                combined_with_previous = float(chunk[-1]["end"]) - prev_start
-                if merged and combined_with_previous <= min(10.5, max_dur + 1.0):
+                prev_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"])) if merged else 0.0
+                if merged and (float(chunk[-1]["end"]) - prev_start) <= max_dur:
                     merged[-1]["to"] = group["to"]
                 elif pending_short is None:
                     pending_short = dict(group)
                 else:
-                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
-                    pending_end = float(chunk[-1]["end"])
-                    if pending_end - pending_start <= min(10.5, max_dur + 1.0):
-                        pending_short["to"] = group["to"]
-                    else:
-                        merged.append(pending_short)
-                        pending_short = dict(group)
+                    pending_short["to"] = group["to"]
             else:
                 if pending_short is not None:
-                    pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
-                    combined_pending = float(chunk[-1]["end"]) - pending_start
-                    if combined_pending <= min(10.5, max_dur + 1.0):
-                        group = dict(group)
-                        group["from"] = pending_short["from"]
-                        group["scene_break"] = pending_short.get("scene_break", False)
-                    else:
-                        merged.append(pending_short)
+                    group = dict(group)
+                    group["from"] = pending_short["from"]
+                    group["scene_break"] = pending_short.get("scene_break", False)
                     pending_short = None
                 merged.append(dict(group))
         if pending_short is not None:
-            pending_start = float(next(x["start"] for x in units if x["id"] == pending_short["from"]))
-            pending_end = float(next(x["end"] for x in units if x["id"] == pending_short["to"]))
             if merged:
-                previous_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"]))
-                if pending_end - previous_start <= min(10.5, max_dur + 1.0):
-                    merged[-1]["to"] = pending_short["to"]
-                else:
-                    merged.append(pending_short)
+                merged[-1]["to"] = pending_short["to"]
             else:
                 merged.append(pending_short)
         all_groups.extend(merged)
@@ -19156,7 +18975,7 @@ async def process_project(
             )
         elif USE_DYNAMIC_SLIDE_INTERVALS:
             semantic_scenes = plan_semantic_scene_intervals(
-                segments, audio_duration, intro_duration, min_dur=5.8, target_dur=8.5, max_dur=SLIDE_MAX_DUR
+                segments, audio_duration, intro_duration, min_dur=6.0, target_dur=10.0, max_dur=13.5
             )
             # Existing projects keep their previous scene count so semantic timing
             # never increases the number of Flow image requests.
@@ -19165,40 +18984,18 @@ async def process_project(
                 semantic_scenes = fit_semantic_scene_count(semantic_scenes, segments, prior_count, intro_duration,
                                                            audio_duration)
             if prior_count and len(semantic_scenes) != prior_count:
+                log.warning(
+                    "[Semantic Planning] Не удалось безопасно подогнать границы к прежнему числу сцен (%s); сохраняю прежний таймлайн, чтобы не увеличивать квоты Flow.",
+                    prior_count)
                 old_records_for_count = state.data.get("main_clips", [])
-                legacy_has_overlong_slides = any(
-                    float(item[1]) - float(item[0]) > min(10.5, SLIDE_MAX_DUR + 1.0)
-                    for item in saved_intervals if item is not None
-                )
-                semantic_has_safe_clock = bool(semantic_scenes) and all(
-                    0.0 < float(item["end"]) - float(item["start"]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
-                    for item in semantic_scenes
-                )
-                if legacy_has_overlong_slides and semantic_has_safe_clock:
-                    log.warning(
-                        "[Semantic Planning] Старый таймлайн содержит статичные окна >10.5s; "
-                        "сохраняю новую разбивку (%s вместо %s сцен), чтобы устранить зависания.",
-                        len(semantic_scenes), prior_count,
-                    )
-                else:
-                    log.warning(
-                        "[Semantic Planning] Не удалось подогнать сцены к прежнему числу (%s); "
-                        "сохраняю прежний таймлайн только если все его окна не длиннее 10.5s.",
-                        prior_count,
-                    )
-                    legacy_intervals_safe = all(
-                        float(item[1]) - float(item[0]) <= min(10.5, SLIDE_MAX_DUR + 1.0)
-                        for item in saved_intervals if item is not None
-                    )
-                    if legacy_intervals_safe:
-                        semantic_scenes = [
-                            {"start": float(item[0]), "end": float(item[1]),
-                             "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(
-                                 old_records_for_count) else False,
-                             "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(
-                                 old_records_for_count) else 0.0}
-                            for i, item in enumerate(saved_intervals) if item is not None
-                        ]
+                semantic_scenes = [
+                    {"start": float(item[0]), "end": float(item[1]),
+                     "scene_break": bool(old_records_for_count[i].get("scene_break", False)) if i < len(
+                         old_records_for_count) else False,
+                     "pause_before": float(old_records_for_count[i].get("pause_before", 0.0) or 0.0) if i < len(
+                         old_records_for_count) else 0.0}
+                    for i, item in enumerate(saved_intervals) if item is not None
+                ]
             intervals = [(float(x["start"]), float(x["end"])) for x in semantic_scenes]
             if not intervals:
                 intervals = calculate_dynamic_slide_intervals(audio_duration, start_time=intro_duration)
@@ -20010,14 +19807,6 @@ async def process_project(
                     f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
                 )
-                # The project's selected channel etalon is mandatory on every main-scene
-                # protagonist/BOTH frame, even when alias matching misses the unnamed narrator.
-                if cast_mode in {"PROTAGONIST", "BOTH"}:
-                    project_hero_path, _project_hero_entry = get_project_hero_etalon(analysis)
-                    if project_hero_path and is_valid_image(project_hero_path):
-                        hero_key = str(project_hero_path.resolve()).casefold()
-                        if not any(str(path.resolve()).casefold() == hero_key for path in scene_reference_images):
-                            scene_reference_images.insert(0, project_hero_path)
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
                     generation_prompt = (
