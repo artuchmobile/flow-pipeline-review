@@ -568,7 +568,7 @@ def visual_style_description(media_kind: str = "image", style_id: str | None = N
     style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
     if style == "colorful_painterly":
         core = (
-            "richly coloured hand-painted historical oil-painting illustration on canvas, visible confident brushstrokes, "
+            "richly coloured classical hand-painted oil-painting illustration on canvas, visible confident brushstrokes, "
             "subtle impasto texture, luminous saturated pigments, warm golds, copper reds, deep blues and natural greens, "
             "dramatic chiaroscuro with readable shadow detail, unmistakably hand-painted surfaces, believable anatomy and recognisable faces")
         if media_kind == "video":
@@ -6846,7 +6846,7 @@ RULES:
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
-- Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
+- Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; change it only when the CURRENT narration explicitly describes a wardrobe/equipment change. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - For every CAST=PROTAGONIST or CAST=BOTH frame, attach and obey the canonical protagonist etalon/reference image; do not omit it on early main scenes.
 - CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show strictly zero people: no human figures, bystanders, hands, human silhouettes or reflections. Animals, machines, vehicles, natural elements and objects remain allowed when relevant to the current narration. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
@@ -19059,7 +19059,7 @@ async def process_project(
                         "face_or_head": "use the same face every time", "skin_tone_or_coat": "keep one consistent tone",
                         "hair_or_mane": "keep the same colour and hairstyle", "eyes": "keep the same eye colour",
                         "build_or_body": "keep the same body type",
-                        "wardrobe_or_equipment": "era-appropriate default outfit; adapt only when story time, weather, location, or activity warrants it",
+                        "wardrobe_or_equipment": "canonical base outfit/equipment, including colours, layers and accessories; change only when the current story explicitly describes a change",
                         "distinctive_features": "do not invent new permanent marks",
                         "continuity_lock": str(description)[:700],
                     })
