@@ -8906,6 +8906,23 @@ def move_profile_window_to_target(port: int) -> None:
 # ============================================================================
 
 
+def flow_image_candidate_is_eligible(
+        elapsed_seconds: float,
+        src: str,
+        baseline_images: set[str] | None = None,
+        inside_user_prompt: bool = False,
+) -> bool:
+    """Only treat a genuinely new, non-prompt image as a wrong media result after the 4s grace period."""
+    known_images = baseline_images or set()
+    value = str(src or "").strip()
+    return (
+        float(elapsed_seconds or 0.0) >= 4.0
+        and bool(value)
+        and value not in known_images
+        and not inside_user_prompt
+    )
+
+
 def detect_flow_agent_quota_banner(raw_text: str, baseline_text: str = "") -> str | None:
     """Recognize Flow Agent and localized usage-limit banners before generic error recovery."""
     text = re.sub(r"\s+", " ", str(raw_text or "")).casefold().replace("’", "'").strip()
@@ -10918,7 +10935,10 @@ class FlowController:
                 if image.get("is_video_thumbnail"):
                     continue
                 src = str(image.get("src", "")).strip()
-                if not src or not image.get("loaded") or src in baseline_images:
+                if not image.get("loaded") or not flow_image_candidate_is_eligible(
+                        image_detection_age, src, baseline_images,
+                        inside_user_prompt=bool(image.get("inside_user_prompt")),
+                ):
                     continue
                 is_new_src = src not in baseline_images
                 sig = str(image.get("sig", "")).strip()
