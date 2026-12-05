@@ -3561,7 +3561,7 @@ def proofread_whisper_segments(
         segments: list[dict[str, Any]],
         source_text: str,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Conservatively align Whisper text and words to source narration without changing timing."""
+    """Align Whisper tokens to source text conservatively without changing timestamps."""
     corrected = []
     for item in segments:
         copied = dict(item)
@@ -3573,7 +3573,6 @@ def proofread_whisper_segments(
     token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
     whisper_tokens = []
     seg_joined_texts: dict[int, str] = {}
-
     for segment_index, segment in enumerate(corrected):
         words_list = segment.get("words") if isinstance(segment.get("words"), list) else []
         if words_list:
@@ -3610,6 +3609,7 @@ def proofread_whisper_segments(
         None, [item[0] for item in source_tokens],
         [item["norm"] for item in whisper_tokens], autojunk=False,
     )
+    opcodes = matcher.get_opcodes()
     text_edits: dict[int, list[tuple[int, int, str]]] = {}
     word_edits: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
     changed_segments: set[int] = set()
@@ -3622,24 +3622,70 @@ def proofread_whisper_segments(
             return src_word[:1].upper() + src_word[1:]
         return src_word
 
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    def _add_edit(token: dict[str, Any], replacement: str) -> None:
+        segment_index = int(token["segment"])
+        if token["word_index"] is not None:
+            word_edits.setdefault((segment_index, int(token["word_index"])), []).append(
+                (int(token["w_start"]), int(token["w_end"]), replacement)
+            )
+        else:
+            text_edits.setdefault(segment_index, []).append(
+                (int(token["start"]), int(token["end"]), replacement)
+            )
+        changed_segments.add(segment_index)
+
+    for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == "equal":
+            for source_index, whisper_index in zip(range(i1, i2), range(j1, j2)):
+                src_raw = source_tokens[source_index][1]
+                target = whisper_tokens[whisper_index]
+                if not src_raw or src_raw != src_raw.lower() or target["raw"] == src_raw:
+                    continue
+                segment_text = seg_joined_texts[target["segment"]]
+                prefix = segment_text[:target["start"]]
+                sentence_start = (
+                    not prefix.strip()
+                    or re.search(r"""[.!?…]["'»”’)]*\s*$""", prefix) is not None
+                )
+                if sentence_start:
+                    continue
+                _add_edit(target, src_raw)
+                token_edits += 1
+            continue
+
         if tag != "replace" or not (1 <= i2 - i1 <= 2 and 1 <= j2 - j1 <= 2):
             continue
         targets = whisper_tokens[j1:j2]
         if not targets or len({item["segment"] for item in targets}) != 1:
             continue
         old_joined = "".join(item["norm"] for item in targets)
-        new_joined = "".join(item[0] for item in source_tokens[i1:i2])
+        src_slice = source_tokens[i1:i2]
+        new_joined = "".join(item[0] for item in src_slice)
         similarity = difflib.SequenceMatcher(None, old_joined, new_joined, autojunk=False).ratio()
-        if similarity < 0.82 or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
+        short_preposition_merge = False
+        if i2 - i1 == 2 and j2 - j1 == 1 and len(src_slice[0][1]) in (1, 2, 3):
+            surrounded_by_equal = (
+                opcode_index > 0 and opcode_index + 1 < len(opcodes)
+                and opcodes[opcode_index - 1][0] == "equal"
+                and opcodes[opcode_index + 1][0] == "equal"
+            )
+            matching_blocks = difflib.SequenceMatcher(
+                None, old_joined, new_joined, autojunk=False
+            ).get_matching_blocks()
+            shared_substring = max((block.size for block in matching_blocks), default=0) >= 2
+            edge_match = bool(old_joined and new_joined and (
+                old_joined[0] == new_joined[0] or old_joined[-1] == new_joined[-1]
+            ))
+            short_preposition_merge = surrounded_by_equal and (shared_substring or edge_match)
+        threshold = 0.62 if short_preposition_merge else 0.82
+        if similarity < threshold or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
             continue
+
         segment_index = targets[0]["segment"]
         current = seg_joined_texts[segment_index]
         span = current[targets[0]["start"]:targets[-1]["end"]]
         if not re.fullmatch(r"[\w’'\s]+", span, flags=re.UNICODE):
             continue
-
-        src_slice = source_tokens[i1:i2]
         is_seg_start = targets[0]["start"] == 0 or not current[:targets[0]["start"]].strip()
         if targets[0]["word_index"] is not None:
             if len(targets) == 1:
@@ -3699,7 +3745,6 @@ def proofread_whisper_segments(
             corrected[segment_index]["text"] = current
 
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
-
 
 def transcribe_audio(
         audio_file: Path,
