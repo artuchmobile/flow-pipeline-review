@@ -57,7 +57,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v6-safe-children-pregnancy-adaptive-model-split-retry"
+SCENE_PLAN_VERSION = "contextual-action-priority-v7-age-species-literal-state-road-shadow-locks"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -4122,7 +4122,7 @@ Return ONLY valid JSON with this schema:
       "name": "Name Exactly As In Story",
       "aliases": ["exact story spelling", "Latin/English transliteration if the story uses another script", "specific recurring role label used by prompts"],
       "kind": "human or animal (choose exactly one)",
-      "age_or_stage": "exact story age if stated; otherwise not specified",
+      "age_or_stage": "concrete numeric age or narrow age range whenever inferable; exact story age when stated; never vague child/young person labels",
       "face_or_head": "stable facial/head geometry and distinguishing traits",
       "skin_tone_or_coat": "stable skin tone for a human or coat colour for an animal",
       "hair_or_mane": "stable hair/braid/beard or mane/tail description",
@@ -4130,7 +4130,7 @@ Return ONLY valid JSON with this schema:
       "build_or_body": "stable build/body/markings; preserve pregnancy only if explicitly stated in the story and only as a respectful, non-medical adult appearance",
       "wardrobe_or_equipment": "default/base clothing and equipment plus scene-specific outfit changes when story, weather, time, or activity calls for them",
       "distinctive_features": "permanent marks, scars, freckles, socks/white blaze etc.",
-      "continuity_lock": "one concise identity description that excludes wardrobe and other scene-dependent details"
+      "continuity_lock": "one concise identity description including exact age/range, age-appropriate body proportions/build, face, hair, eyes and permanent marks; excludes wardrobe"
     }}
   ]
 }}
@@ -4141,6 +4141,8 @@ Rules:
 - Use narrative_role="narrator" only when the first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
 - Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
+- AGE IS A HARD IDENTITY LOCK: write an explicit numeric age or narrow range and concrete age-appropriate build in age_or_stage, build_or_body and continuity_lock. For a child, state e.g. "11–12-year-old boy, narrow childlike shoulders, youthful face, never a young adult"; never age a child into an adult-looking body.
+- For every recurring animal, lock exact species and unique coat/markings in continuity_lock (e.g. a large black horse with a white forehead star remains that exact horse, never a mule or donkey).
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
 - Lock identity traits: skin tone, face shape, eye colour, hair colour/style, age, build, and permanent marks. Treat wardrobe/equipment as a default reference, not as identity. Follow explicit outfit changes in the story; also allow sensible changes for clear time jumps, weather, location, occupation, or activity. Keep the outfit consistent across adjacent shots in the same continuous event and never change it arbitrarily. For animals, coat colour and markings are fixed; tack, blankets, or harness may vary when the story requires it.
 - Do not add characters that aren't in the story. If a detail is not applicable, use "not applicable"; if a fact is unclear, choose one stable visual choice rather than changing it scene by scene.
@@ -5064,7 +5066,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
         if path and is_valid_image(path) and (
-                protagonist_for_scene.get("channel_reference_locked") or hero_is_visible
+                cast_mode == "BOTH" or protagonist_for_scene.get("channel_reference_locked") or hero_is_visible
         ):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
@@ -5960,11 +5962,16 @@ CAST CLASSIFICATION — required for every shot:
 - `SUPPORTING`: only a secondary character is visible; the channel protagonist must not appear.
 - `BOTH`: the protagonist and a specific secondary character are both visibly needed.
 First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Prefer `NONE` for setting, object, money, car, document, or environmental shots.
-The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt.
+The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes.
 
 RULES:
 {visual_style_rules("video")}
 - Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
+- LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
+- TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
+- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
+- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Never use modern or contemporary elements unless the story explicitly takes place today.
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
 - Motion is continuous, restrained, and physically coherent while the selected painted/illustrated/photographic medium remains unchanged throughout all frames.
@@ -6448,7 +6455,7 @@ def generate_scene_plan(
 
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
-For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme.
+For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and historical/rural road materials. Never render a shaded face as a solid black mask.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
 [CLIP 1] CAST=PROTAGONIST | one concise, concrete visual description
@@ -6696,6 +6703,11 @@ TEXT AFTER:
 RULES:
 {visual_style_rules("video")}
 - Keep colour, lighting, texture and motion consistent with the selected style.
+- LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
+- TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
+- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
+- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - Only show subjects relevant to the current segment.
@@ -6787,8 +6799,14 @@ TEXT AFTER:
 RULES:
 {visual_style_rules("image")}
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
+- LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
+- TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
+- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
+- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
+- For every CAST=PROTAGONIST or CAST=BOTH frame, attach and obey the canonical protagonist etalon/reference image; do not omit it on early main scenes.
 - CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show NO visible people at all (not even the protagonist in the background); illustrate with objects, environment, POV hands or a story-specific visual metaphor. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
 - MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
 - First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
@@ -13260,8 +13278,9 @@ def fit_semantic_scene_count(
         candidates = []
         for i in range(len(result) - 1):
             combined = float(result[i + 1]["end"]) - float(result[i]["start"])
-            pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
-            candidates.append((pause, abs(combined - 15.0), i))
+            if combined <= SLIDE_MAX_DUR + 0.05:
+                pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
+                candidates.append((pause, abs(combined - 8.5), i))
         _, _, index = min(candidates)
         result[index]["end"] = result[index + 1]["end"]
         result[index]["_sentence_to"] = result[index + 1].get("_sentence_to")
@@ -13331,7 +13350,7 @@ def plan_semantic_scene_intervals(
         numbered = "\n".join(f'{x["id"]}: {x["text"]}' for x in units)
         prompt = (
                 "Group these numbered Whisper transcript sentences into visual scenes for a documentary. Prioritize the main physical action and visible result in this exact narration interval; do not depict a static pose just because an incidental object is mentioned. "
-                f"Each scene should last {min_dur:.0f}-{max_dur:.0f} seconds; target about {target_count} scenes "
+                f"Each scene MUST last {min_dur:.0f}-{max_dur:.1f} seconds and never exceed {SLIDE_MAX_DUR:.1f}s; target about {target_count} scenes "
                 "(acceptable count ±20%). Start a new scene when action, location, character, or time changes. "
                 "Set scene_break=true only for a genuine location, time, or story-act change; aim for roughly 25-35% of scenes, not every sentence boundary. "
                 "Return ONLY strict JSON array: [{\"from\":1,\"to\":3,\"scene_break\":false}, ...]. "
@@ -15743,16 +15762,35 @@ def concatenate_videos(
             slide_output = runs[0][0]
         elif len(runs) > 1:
             slide_output = temp_dir / f"{output_path.stem}_mixed_transitions.mp4"
-            if not _render_crossfade_group([x[0] for x in runs], [x[1] for x in runs],
-                                           slide_output, temp_dir, preserve_audio, run_transitions):
-                # Do not packet-copy the mixed-transition fallback: packet boundaries can
-                # drop a terminal frame or shorten a cut-run. Re-encode to the scheduled clock.
+            batch_limit = max(2, int(SLIDE_CROSSFADE_BATCH_SIZE))
+            current_path = runs[0][0]
+            current_duration = float(runs[0][1])
+            batch_index = 0
+            xfade_ok = True
+            next_run = 1
+            while next_run < len(runs):
+                batch_end = min(len(runs), next_run + batch_limit - 1)
+                batch_paths = [current_path] + [x[0] for x in runs[next_run:batch_end]]
+                batch_durations = [current_duration] + [float(x[1]) for x in runs[next_run:batch_end]]
+                batch_transitions = run_transitions[next_run - 1:batch_end - 1]
+                batch_output = slide_output if batch_end == len(runs) else temp_dir / f"{output_path.stem}_xfade_batch_{batch_index:03d}.mp4"
+                if not _render_crossfade_group(batch_paths, batch_durations, batch_output,
+                                               temp_dir, preserve_audio, batch_transitions):
+                    xfade_ok = False
+                    break
+                if current_path not in {runs[0][0], batch_output}:
+                    created.append(current_path)
+                if batch_output != slide_output:
+                    created.append(batch_output)
+                current_path = batch_output
+                current_duration = sum(batch_durations)
+                next_run = batch_end
+                batch_index += 1
+            if not xfade_ok:
                 slide_expected = sum(float(x[2]) for x in slides)
                 log.warning(
-                    "[Transitions] Mixed xfade fallback: deterministic hard-cut re-encode | scenes=%s target=%.3fs",
+                    "[Transitions] Mixed xfade batch fallback: deterministic hard-cut re-encode | scenes=%s target=%.3fs",
                     len(slides), slide_expected)
-                # Rebuild from every normalized source scene, not the intermediate
-                # stream-copied cut-runs that were prepared only as xfade inputs.
                 fallback_listing = temp_dir / f"{output_path.stem}_mixed_fallback_inputs.txt"
                 _write_ffconcat_listing([x[1] for x in slides], fallback_listing)
                 if not _reencode_ffconcat_to_duration(
