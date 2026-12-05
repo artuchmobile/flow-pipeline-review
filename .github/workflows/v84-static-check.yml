@@ -1,0 +1,34 @@
+name: V84 Python 3.12 static validation
+on:
+  push:
+    branches:
+      - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+    paths:
+      - flow_pipeline.py
+      - .github/workflows/v84-static-check.yml
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile flow_pipeline.py
+        run: python -m py_compile flow_pipeline.py
+      - name: Build Python symbol table
+        run: |
+          python - <<'PY'
+          import pathlib
+          import symtable
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          table = symtable.symtable(source, "flow_pipeline.py", "exec")
+          assert table.get_type() == "module"
+          scopes = [table]
+          while scopes:
+              scope = scopes.pop()
+              for name in scope.get_identifiers():
+                  scope.lookup(name)
+              scopes.extend(scope.get_children())
+          print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
+          PY
