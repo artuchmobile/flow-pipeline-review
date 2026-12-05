@@ -343,7 +343,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v1-whisper-silence-aligned"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v2-first-shot-no-spoilers-continuity-locks"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
