@@ -5944,7 +5944,7 @@ def generate_intro_storyboard_gemini(
     """Create linked opening shots matching the persisted floating-intro windows."""
     chars = "\n".join(
         f"- {name}: {desc}" for name, desc in (characters or {}).items()
-    ) or "Story-accurate figures in authentic attire matching the era."
+    ) or "Story-accurate figures in attire matching the supplied general_context."
 
     setting = json.dumps(context or {}, ensure_ascii=False)
     visual_language = narration_language_name(target_lang)
@@ -6000,7 +6000,7 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 
 RULES:
 {visual_style_rules("video")}
-- Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
+- Match the exact period, location, environment, wardrobe and atmosphere established by general_context and the opening narration; do not assume a historical setting.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light; do not contradict explicit day/night or lighting cues.
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
@@ -6079,8 +6079,9 @@ Example shape:
                     cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
                     if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
                         raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
-                    locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
-                                                                    max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
+                    locked_prompt = (append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
+                                                                        max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
+                                     if cast_mode != "NONE" else raw_prompt)
                     locked_prompt += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
                     window = windows[index - 1] if windows else {}
@@ -6141,9 +6142,10 @@ Example shape:
             "narration_excerpt": excerpt,
             "prompt": prompt_core,
         }
-        shot["prompt"] = append_relevant_character_locks(
-            shot["prompt"], characters or {}, shot["prompt"], max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
-        )
+        if cast_mode != "NONE":
+            shot["prompt"] = append_relevant_character_locks(
+                shot["prompt"], characters or {}, shot["prompt"], max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
+            )
         shot["prompt"] += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
         shot["prompt"] = append_selected_visual_style(shot["prompt"], "video")
         shot["prompt"] = enforce_flow_intro_silent_visual_policy(
@@ -6763,10 +6765,11 @@ Return ONLY the final video prompt, 70-120 words.
     res = call_text_api(prompt)
     if res:
         generated = re.sub(r"^(prompt|video prompt):\s*", "", res.strip(), flags=re.I)
-        generated = append_relevant_character_locks(
-            generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
-            max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
-        )
+        if _scene_cast_mode(plan_entry) != "NONE":
+            generated = append_relevant_character_locks(
+                generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
+                max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
+            )
         generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
         generated = append_selected_visual_style(generated, "video")
         return enforce_flow_ambience_only_audio(
@@ -6781,10 +6784,11 @@ Return ONLY the final video prompt, 70-120 words.
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
     )
-    fallback = append_relevant_character_locks(
-        fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
-        max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
-    )
+    if _scene_cast_mode(plan_entry) != "NONE":
+        fallback = append_relevant_character_locks(
+            fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
+            max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
+        )
     fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     fallback = append_selected_visual_style(fallback, "video")
     return enforce_flow_ambience_only_audio(
