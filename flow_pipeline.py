@@ -142,7 +142,7 @@ FLOW_PROFILES = [
     {"name": "pro_01_test", "user_data_dir": r"C:\FlowAccounts\pro_01_test", "port": 9341, "enabled": True,
      "supports_video": True},
     {"name": "pro_01_clean", "user_data_dir": r"C:\FlowAccounts\pro_01_clean", "port": 9342, "enabled": True,
-     "supports_video": True},
+     "supports_video": False},
     {"name": "pro_02_clean", "user_data_dir": r"C:\FlowAccounts\pro_02_clean", "port": 9344, "enabled": True,
      "supports_video": True},
     {"name": "pro_06", "user_data_dir": r"C:\FlowAccounts\pro_06", "port": 9345, "enabled": True,
