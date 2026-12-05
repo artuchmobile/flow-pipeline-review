@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-05-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V83-MOTION-TIMELINE"
+PIPELINE_VERSION = "2026-12-05-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V84-UNIVERSAL-FLOW-STYLE-SFX"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -57,7 +57,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v7-age-species-literal-state-road-shadow-locks"
+SCENE_PLAN_VERSION = "contextual-action-priority-v8-universal-context-cast-wardrobe-text"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -343,7 +343,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v2-first-shot-no-spoilers-continuity-locks"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v3-contextual-cast-style-spoiler-lock"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -386,7 +386,7 @@ TRANSITION_DURATION_RANGE = (0.25, 0.35)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-dynamic-fadeblack-xfade-comp-v3"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-dynamic-fadeblack-xfade-comp-sfx-v4"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
 SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v83-max9p5"
 USE_DYNAMIC_SLIDE_INTERVALS = True
@@ -441,7 +441,7 @@ ENABLE_BACKGROUND_MUSIC = False
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-01-stage4-dynamic-transitions-micro-sfx-v3"
+STAGE4_VERSION = "2026-12-05-stage4-contextual-transition-micro-sfx-v4"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -653,6 +653,45 @@ def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -
     return "- VISUAL STYLE: photorealistic full-colour historical documentary photography, natural lifelike colours, realistic textures and believable anatomy; no illustration, painting, CGI or cartoon style."
 
 
+
+def contextual_visual_integrity_rules(
+        general_context: dict[str, Any] | None = None,
+        cast_mode: str | None = None,
+        target_lang: str = "ru",
+        reference_attached: bool = False,
+) -> str:
+    """Build project-grounded visual rules; never impose a genre or era not present in context."""
+    language = narration_language_name(target_lang)
+    cast = str(cast_mode or "").strip().upper()
+    if cast == "NONE":
+        cast_rule = ("STRICTLY ZERO PEOPLE: no human figures, background bystanders, hands, human silhouettes "
+                     "or human reflections. Animals, vehicles, machines, natural elements and objects remain "
+                     "allowed whenever they are the actual subject of this scene.")
+    elif not cast:
+        cast_rule = ("For every shot marked CAST=NONE, show strictly zero people: no human figures, bystanders, "
+                     "hands, human silhouettes or reflections. Do not ban relevant animals, vehicles, machines, "
+                     "natural elements or objects.")
+    else:
+        cast_rule = "CAST=" + cast + " is binding: show only people explicitly assigned by this CAST value; do not add incidental/background people."
+    reference_rule = (
+        "The attached canonical character reference is authoritative for identity and base wardrobe/equipment. "
+        "Preserve clothing, colours, accessories and distinctive details unless the CURRENT narration explicitly "
+        "describes a clothing/equipment change."
+        if reference_attached else
+        "Preserve canonical base wardrobe/equipment from character_bible across adjacent shots; change it only "
+        "when the CURRENT narration explicitly describes a clothing/equipment change."
+    )
+    return "\n".join((
+        "- PROJECT CONTEXT LOCK: derive period, location, environment, architecture, vehicles, materials and technology only from this project's general_context and current narration. Match the stated setting exactly; do not introduce anachronistic or genre-inappropriate elements, and do not impose historical restrictions when the context is modern.",
+        "- CAST LOCK: " + cast_rule,
+        "- LIGHTING LOCK: follow the exact time of day and lighting established by general_context and CURRENT narration.",
+        "- NATURAL FACE SHADOW: in normal/daylight illumination, shaded faces retain realistic contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the described scene.",
+        "- TEXT/GRAPHIC CLEANLINESS: keep incidental surfaces, signs, flags, banners, screens, documents and objects free of random, pseudo, fragmented or foreign-language writing by default. If readable text is essential to the narrated story, render only the necessary short wording, fully legible and exactly in " + language + "; never invent decorative text.",
+        "- LITERAL STORY STATE: preserve negation, absence, emptiness, quantity, condition, exact animal species and identifying markings stated in the current narration and character_bible. Do not beautify, substitute or silently add/remove story elements.",
+        "- CHARACTER CONTINUITY: preserve age, proportions, face, hair/coat, permanent marks and canonical wardrobe. " + reference_rule,
+    )).strip()
+
+
 FLOW_FINAL_STYLE_LOCK_START = "ABSOLUTE FINAL VISUAL STYLE LOCK"
 FLOW_FINAL_STYLE_LOCK_END = "END ABSOLUTE FINAL VISUAL STYLE LOCK"
 
@@ -724,14 +763,14 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
             "Use simplified rounded characters, bold consistent dark outlines, clean linework, soft cel-shading with subtle gradients, "
             "expressive but stable faces, warm key light and cool shadow separation, vivid balanced colours, and readable illustrated "
             "environments. Keep proportions and identity coherent across frames. Not photorealistic, not an oil painting, not 3D/CGI, "
-            "not anime/manga. Keep the same clean 2D medium throughout."
+            "not anime/manga. STRICTLY flat 2D hand-drawn / cel-shaded comic illustration with crisp ink outlines; NEVER 3D CGI, NEVER Pixar/Disney 3D render, NEVER volumetric plastic 3D shading. Keep the same clean 2D medium throughout."
         )
     elif style == "cartoon_2d":
         medium = "restrained 2D European animation / graphic-novel scene" if is_video else "single 2D European animation / graphic-novel illustration"
         details = (
             "This MUST visibly look like clean 2D drawn art: consistent ink outlines, clear contours, flat cel-shading, "
             "layered illustrated backgrounds and stable stylised character design. NOT photorealistic, NOT live-action, "
-            "NOT an oil painting, NOT 3D/CGI, and NOT anime/manga. Keep the same drawn 2D medium in every frame."
+            "NOT an oil painting, NOT 3D/CGI, and NOT anime/manga. STRICTLY flat 2D hand-drawn / cel-shaded comic illustration with crisp ink outlines; NEVER 3D CGI, NEVER Pixar/Disney 3D render, NEVER volumetric plastic 3D shading. Keep the same drawn 2D medium in every frame."
         )
     else:
         medium = "photorealistic live-action documentary video" if is_video else "photorealistic documentary photograph"
@@ -4128,7 +4167,7 @@ Return ONLY valid JSON with this schema:
       "hair_or_mane": "stable hair/braid/beard or mane/tail description",
       "eyes": "stable eye colour/features when applicable",
       "build_or_body": "stable build/body/markings; preserve pregnancy only if explicitly stated in the story and only as a respectful, non-medical adult appearance",
-      "wardrobe_or_equipment": "default/base clothing and equipment plus scene-specific outfit changes when story, weather, time, or activity calls for them",
+      "wardrobe_or_equipment": "specific canonical base clothing/equipment, colours, layers, accessories and distinctive details; change only when the current story explicitly describes a change",
       "distinctive_features": "permanent marks, scars, freckles, socks/white blaze etc.",
       "continuity_lock": "one concise identity description including exact age/range, age-appropriate body proportions/build, face, hair, eyes and permanent marks; excludes wardrobe"
     }}
@@ -4144,7 +4183,7 @@ Rules:
 - AGE IS A HARD IDENTITY LOCK: write an explicit numeric age or narrow range and concrete age-appropriate build in age_or_stage, build_or_body and continuity_lock. For a child, state e.g. "11–12-year-old boy, narrow childlike shoulders, youthful face, never a young adult"; never age a child into an adult-looking body.
 - For every recurring animal, lock exact species and unique coat/markings in continuity_lock (e.g. a large black horse with a white forehead star remains that exact horse, never a mule or donkey).
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
-- Lock identity traits: skin tone, face shape, eye colour, hair colour/style, age, build, and permanent marks. Treat wardrobe/equipment as a default reference, not as identity. Follow explicit outfit changes in the story; also allow sensible changes for clear time jumps, weather, location, occupation, or activity. Keep the outfit consistent across adjacent shots in the same continuous event and never change it arbitrarily. For animals, coat colour and markings are fixed; tack, blankets, or harness may vary when the story requires it.
+- Lock identity and base wardrobe/equipment: preserve the exact clothing, layers, colours, accessories and equipment stated by the story. A wardrobe change is allowed only when the story explicitly describes it; do not invent changes merely because weather, location, occupation or activity might suggest them. Keep clothing identical across adjacent shots in the same continuous event. For animals, species, coat and markings are fixed; tack or equipment changes also require story support.
 - Do not add characters that aren't in the story. If a detail is not applicable, use "not applicable"; if a fact is unclear, choose one stable visual choice rather than changing it scene by scene.
 - Keep descriptions practical for stable visual prompts in the selected style ({visual_style_label()}), not literary or metaphorical.
 - Add 2-6 useful aliases per character: the exact name spelling from the script, Latin/English transliterations when needed, recurring short names, and distinctive role labels such as "the seamstress" or "the mine owner". Avoid generic aliases like only "woman", "man", "horse", or "child" that could match unrelated subjects.
@@ -4598,6 +4637,7 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
             ("skin_tone_or_coat", "skin tone/coat"), ("hair_or_mane", "hair/mane"),
             ("eyes", "eyes"), ("build_or_body", "build/body"),
             ("distinctive_features", "permanent distinctive features"),
+            ("wardrobe_or_equipment", "canonical base wardrobe/equipment"),
         )
         if str(entry.get(key, "")).strip() and str(entry.get(key, "")).strip().casefold() not in {"not specified",
                                                                                                   "not applicable"}
@@ -4616,7 +4656,7 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
         "no other people or animals, no collage, no split panels, no props covering the face. "
         f"CANONICAL IDENTITY — preserve exactly: {identity or str(entry.get('continuity_lock', 'Use one stable, plausible identity'))}. "
         f"Story period: {era}. Setting/visual context: {setting}. "
-        "Use simple, era-appropriate clothing only if applicable. No text, labels, captions, watermark, logo, decorative frame, or letterboxing. "
+        "Reproduce the exact canonical wardrobe/equipment, garment types, colours, layers and accessories from the character_bible; do not substitute generic clothing or omit distinctive items. No text, labels, captions, watermark, logo, decorative frame, or letterboxing. "
         "One image with one subject only; prioritize a clearly readable, repeatable face/head identity over dramatic styling. "
         f"\n\n{visual_style_rules('image')}"
     )
@@ -5033,27 +5073,8 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
     protagonist_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     protagonist_entry = protagonist_candidates[0][2] if protagonist_candidates else None
 
-    # PROTAGONIST scenes sometimes explicitly name a different primary character
-    # while the story's protagonist is not named. Prefer that visible, referenced
-    # primary character over an unsafe unnamed-hero fallback, unless a channel hero
-    # is locked for this account.
+    # Explicit CAST=PROTAGONIST/BOTH binds to the story-level protagonist reference, even when the name is absent from the current prompt.
     protagonist_for_scene = protagonist_entry
-    if (cast_mode == "PROTAGONIST" and protagonist_entry is not None
-            and not visible(protagonist_entry)
-            and not any(entry.get("channel_reference_locked") for entry in pool)):
-        visible_primary = [
-            (protagonist_rank(entry, index), -index, entry)
-            for index, entry in enumerate(pool)
-            if entry is not protagonist_entry
-            and str(entry.get("visual_reference_priority", "")).strip().casefold()
-                in primary_priorities
-            and visible(entry)
-            and str(entry.get("reference_image_path", "")).strip()
-            and is_valid_image(Path(str(entry.get("reference_image_path", "")).strip()))
-        ]
-        if visible_primary:
-            visible_primary.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            protagonist_for_scene = visible_primary[0][2]
 
     selected: list[Path] = []
     selected_ids: set[str] = set()
@@ -5065,13 +5086,11 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         hero_is_visible = visible(protagonist_for_scene)
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
-        if path and is_valid_image(path) and (
-                cast_mode == "BOTH" or protagonist_for_scene.get("channel_reference_locked") or hero_is_visible
-        ):
+        if path and is_valid_image(path):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
 
-    if cast_mode == "PROTAGONIST" and not selected and not detail_only and protagonist_for_scene is not None:
+    if cast_mode == "PROTAGONIST" and not selected and protagonist_for_scene is not None:
         # Planner intent is explicit. If the scene uses a generic visual subject
         # ("young boy"/"the boy") instead of the canonical name, use the protagonist
         # etalon unless another named character is the sole visible subject.
@@ -5950,7 +5969,7 @@ Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
 Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
 
 OPENING HOOK AND STRICT FIRST-FRAME SPOILER LOCK:
-SHOT 1 covers only its own exact 00:00–00:08 narration window. It may show ONLY people, animals, objects, places and actions explicitly present in those exact words. Strictly forbid every character, antagonist, animal, weapon, vehicle, clue or plot object first mentioned in SHOT 2–8, even as a distant silhouette, reflection, shadow, prop or background detail. If the opening words describe only a road, landscape or atmosphere, show only that compelling environment (and only a hero if the words in this window explicitly establish the hero). Do not use later story knowledge to make SHOT 1 more dramatic. SHOT 2–8 may reveal their own subjects only when their words begin. Keep every visible mouth closed and still.
+SHOT 1 covers only its own exact 00:00–00:08 narration window. Show only the subjects, people, animals, objects, places and actions actually established by those exact words. Do not reveal a character, animal, object, location detail or event whose first narration occurs in SHOT 2–8; do not add later-story information as a background hint or silhouette. Do not impose a preferred subject category: use whatever the current opening words genuinely describe. If SHOT 1 is classified CAST=NONE, apply the strict zero-people rule below while keeping narration-relevant animals, machines, vehicles, natural elements and objects available. Keep every visible mouth closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -5960,6 +5979,7 @@ Identify the concrete subject/action/place/object/relationship conveyed by that 
 If the excerpt is abstract, use a restrained visual metaphor that preserves its exact meaning; do not invent a separate event.
 If no words are spoken in a window, create only a quiet continuity shot consistent with the already established scene and do not introduce a new plot event.
 The eight clips must progress chronologically with the narration. Different compositions are welcome, but semantic accuracy is more important than visual variety.
+{contextual_visual_integrity_rules(context, None, target_lang, reference_attached=True)}
 
 ERA & SETTING:
 {setting}
@@ -5971,22 +5991,22 @@ EXACT TIME-CODED NARRATION (from Whisper word timestamps on the actual voice tra
 {timed_narration_block}
 
 CAST CLASSIFICATION — required for every shot:
-- `NONE`: only environment, objects, vehicle, documents, money, hands/POV detail, or visual metaphor; no protagonist visible.
+- `NONE`: strictly zero people, human figures, bystanders, hands, human silhouettes or human reflections; show only narration-relevant non-human subjects, animals, machines, vehicles, environment or objects.
 - `PROTAGONIST`: the story's central narrator/main character is physically visible and necessary in this shot.
 - `SUPPORTING`: only a secondary character is visible; the channel protagonist must not appear.
 - `BOTH`: the protagonist and a specific secondary character are both visibly needed.
-First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Prefer `NONE` for setting, object, money, car, document, or environmental shots.
-The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes.
+First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Select CAST strictly from the people actually needed by the exact narration window; when NONE, exclude all humans but do not exclude relevant animals, technology or natural subjects.
+The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image, preserving identity and base wardrobe unless the current narration explicitly changes the outfit.
 
 RULES:
 {visual_style_rules("video")}
 - Match the exact historical era, wardrobe, environment, and atmosphere from the setting and opening text.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
-- TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
-- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
-- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- TIME-OF-DAY LOCK: obey the current fragment stated time and light; do not contradict explicit day/night or lighting cues.
+- NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
+- ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
-- Never use modern or contemporary elements unless the story explicitly takes place today.
+- Match the period, location, environment, materials and technology in general_context exactly; use modern elements in modern settings and avoid anachronisms only when the supplied context establishes a non-modern setting.
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
 - Motion is continuous, restrained, and physically coherent while the selected painted/illustrated/photographic medium remains unchanged throughout all frames.
 - Respect each named character's canonical age. Children may appear only when the story calls for them and only in ordinary, safe, non-graphic scenes; never age them up or down. No text overlays, subtitles, logos, watermarks, decorative borders, or letterboxing.
@@ -6061,6 +6081,7 @@ Example shape:
                         raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
                     locked_prompt = append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
                                                                     max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
+                    locked_prompt += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
                     window = windows[index - 1] if windows else {}
                     normalized.append({
@@ -6123,6 +6144,7 @@ Example shape:
         shot["prompt"] = append_relevant_character_locks(
             shot["prompt"], characters or {}, shot["prompt"], max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
+        shot["prompt"] += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
         shot["prompt"] = append_selected_visual_style(shot["prompt"], "video")
         shot["prompt"] = enforce_flow_intro_silent_visual_policy(
             enforce_flow_ambience_only_audio(
@@ -6469,7 +6491,7 @@ def generate_scene_plan(
 
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
-For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and historical/rural road materials. Never render a shaded face as a solid black mask.
+For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
 [CLIP 1] CAST=PROTAGONIST | one concise, concrete visual description
@@ -6719,8 +6741,8 @@ RULES:
 - Keep colour, lighting, texture and motion consistent with the selected style.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
-- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
-- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
+- ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -6745,6 +6767,7 @@ Return ONLY the final video prompt, 70-120 words.
             generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
             max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
+        generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
         generated = append_selected_visual_style(generated, "video")
         return enforce_flow_ambience_only_audio(
             apply_visible_text_language_rule(
@@ -6762,6 +6785,7 @@ Return ONLY the final video prompt, 70-120 words.
         fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
         max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
     )
+    fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     fallback = append_selected_visual_style(fallback, "video")
     return enforce_flow_ambience_only_audio(
         apply_visible_text_language_rule(
@@ -6815,13 +6839,13 @@ RULES:
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
-- NATURAL FACE SHADOW: under a hat brim or backlight, render a natural soft shadow with realistic facial contours and jawline; never a flat solid-black void (#000000) or masked oval in daylight.
-- PERIOD/RURAL ROAD LOCK: for historical, non-modern, rural or mountain settings, use unpaved dirt/dust/gravel roads only; strictly no modern asphalt, paved highways, painted lane markings or modern power lines.
+- NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
+- ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
-- Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as a reference rather than an immutable uniform; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
+- Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; follow explicit changes and sensible changes demanded by story time, weather, location, or activity. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - For every CAST=PROTAGONIST or CAST=BOTH frame, attach and obey the canonical protagonist etalon/reference image; do not omit it on early main scenes.
-- CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show NO visible people at all (not even the protagonist in the background); illustrate with objects, environment, POV hands or a story-specific visual metaphor. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
+- CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show strictly zero people: no human figures, bystanders, hands, human silhouettes or reflections. Animals, machines, vehicles, natural elements and objects remain allowed when relevant to the current narration. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
 - MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
 - First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
 - If a character is allowed by the CAST marker, name that character explicitly and obey their canonical identity; do not add other characters casually.
@@ -6855,6 +6879,7 @@ Return ONLY the final image prompt, 40-75 words.
         base_prompt = append_relevant_character_locks(
             base_prompt, main_characters, plan_entry, max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
+    base_prompt += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
     return apply_visible_text_language_rule(
         apply_youtube_content_safety_rules(formatted, "image"), target_lang
@@ -8877,9 +8902,11 @@ def move_profile_window_to_target(port: int) -> None:
 # ============================================================================
 
 
-def detect_flow_agent_quota_banner(raw_text: str) -> str | None:
-    """Recognize Flow Agent quota banners in common UI languages."""
+def detect_flow_agent_quota_banner(raw_text: str, baseline_text: str = "") -> str | None:
+    """Recognize Flow Agent and localized usage-limit banners before generic error recovery."""
     text = re.sub(r"\s+", " ", str(raw_text or "")).casefold().replace("’", "'").strip()
+    normalized = _normalize_flow_policy_text(raw_text)
+    baseline_normalized = _normalize_flow_policy_text(baseline_text)
     if not text:
         return None
 
@@ -8912,6 +8939,22 @@ def detect_flow_agent_quota_banner(raw_text: str) -> str | None:
             return marker
     if "вернитесь завтра" in text and ("доступные тарифы" in text or "лимит" in text or "агент flow" in text):
         return "лимит Flow Agent; вернитесь завтра"
+
+    # Localized Agent cards can say only that the usage limit was reached; require the paired retry cue.
+    usage_limit_combinations = (
+        ("лимит на использование", "повторите попытку позже"),
+        ("достигли лимита", "повторите попытку позже"),
+        ("reached your usage limit", "try again later"),
+        ("reached the usage limit", "try again later"),
+        ("you have reached your limit", "try again later"),
+        ("you have reached the limit", "try again later"),
+        ("has alcanzado el limite de uso", "vuelve a intentarlo mas tarde"),
+        ("alcanzaste el limite de uso", "intentalo de nuevo mas tarde"),
+        ("osiagnieto limitu uzycia", "sprobuj ponownie pozniej"),
+    )
+    for first, second in usage_limit_combinations:
+        if first in normalized and second in normalized and not (first in baseline_normalized and second in baseline_normalized):
+            return first + " + " + second
 
     # Polish and other translated UI strings.
     translated_markers = (
@@ -9799,6 +9842,10 @@ class FlowController:
         current_raw = await self.body_text()
         current = re.sub(r"\s+", " ", (current_raw or "").lower())
         baseline = re.sub(r"\s+", " ", (baseline_body or "").lower())
+
+        quota_marker = detect_flow_agent_quota_banner(current_raw, baseline_body)
+        if quota_marker:
+            raise FlowQuotaError(f"Flow Agent usage quota detected before generic recovery: {quota_marker}")
 
         rate_limit_marker = detect_new_flow_rate_limit(current_raw, baseline_body)
         if rate_limit_marker:
@@ -10740,6 +10787,7 @@ class FlowController:
             timeout: int = FLOW_VIDEO_GENERATION_TIMEOUT,
             baseline_body: str = "",
             old_image_srcs: set[str] | None = None,
+            submission_started_at: float | None = None,
     ):
         """Find a new generated video using its actual <video src> first.
 
@@ -10849,15 +10897,20 @@ class FlowController:
             # images in the left All media gallery; Agent-side reference chips are excluded
             # by the scanner's geometry bounds, and known video thumbnails are filtered out.
             baseline_images = old_image_srcs or set()
-            try:
-                image_candidates = await self._scan_visible_image_candidates()
-            except Exception:
-                image_candidates = []
+            image_candidates = []
+            image_detection_age = (time.monotonic() - submission_started_at) if submission_started_at is not None else (time.time() - started)
+            # Flow immediately echoes the attached reference thumbnail in the user bubble.
+            # Do not classify any raster image as a generated result during the first 4 seconds.
+            if image_detection_age >= 4.0:
+                try:
+                    image_candidates = await self._scan_visible_image_candidates()
+                except Exception:
+                    image_candidates = []
             for image in image_candidates:
                 if image.get("is_video_thumbnail"):
                     continue
                 src = str(image.get("src", "")).strip()
-                if not src or not image.get("loaded"):
+                if not src or not image.get("loaded") or src in baseline_images:
                     continue
                 is_new_src = src not in baseline_images
                 sig = str(image.get("sig", "")).strip()
@@ -11035,6 +11088,8 @@ class FlowController:
                 const out = [];
                 for (let index = 0; index < all.length; index++) {
                     const el = all[index];
+                    // Uploaded reference previews in the user's prompt bubble are never generation results.
+                    if (el.closest('[data-message-author-role="user"], [data-testid*="user-message" i], [class*="user-message" i], [class*="prompt-bubble" i], [class*="user-prompt" i]')) continue;
                     const style = getComputedStyle(el);
                     if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
                     const rect = el.getBoundingClientRect();
@@ -11135,7 +11190,7 @@ class FlowController:
         return matches[0][1]
 
     async def snapshot_image_tiles(self) -> set[str]:
-        """Snapshot image URLs/signatures from Flow's left media gallery only."""
+        """Snapshot all visible image URLs plus gallery signatures, including attached prompt references."""
         result: set[str] = set()
         for item in await self._scan_visible_image_candidates():
             src = str(item.get("src", "")).strip()
@@ -11144,6 +11199,18 @@ class FlowController:
                 result.add(src)
             if sig:
                 result.add(sig)
+        try:
+            visible_sources = await self.page.evaluate("""() => Array.from(document.querySelectorAll('img'))
+                .filter(el => {
+                    const st = getComputedStyle(el), r = el.getBoundingClientRect();
+                    return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 &&
+                        r.width > 0 && r.height > 0;
+                })
+                .map(el => String(el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '').trim())
+                .filter(Boolean)""")
+            result.update(str(src).strip() for src in (visible_sources || []) if str(src).strip())
+        except Exception as exc:
+            log.debug("[Flow Image Baseline] Не удалось снять полный baseline DOM img: %s", exc)
         return result
 
     async def find_new_image_tile(
@@ -11580,6 +11647,7 @@ class FlowController:
                         timeout=max_generate_wait,
                         baseline_body=baseline_body,
                         old_image_srcs=old_image_srcs,
+                        submission_started_at=attempt_started,
                     )
                 candidate_tile = tile
                 # Generation and output readiness share the original timeout budget.
@@ -16183,6 +16251,44 @@ def _write_chapter_ass_file(path: Path, chapters: list[dict[str, Any]], visual_s
         return False
 
 
+
+def collect_transition_micro_sfx_events(
+        intro_duration: float,
+        intro_enabled: bool,
+        main_clips: list[dict[str, Any]],
+        audio_duration: float,
+) -> list[float]:
+    """Collect quiet accents from actual global-timeline fadeblack/dynamic transition seams."""
+    duration = max(0.0, float(audio_duration or 0.0))
+    candidates: list[float] = []
+    eligible = {"fadeblack", "whip_left", "whip_right", "smoothleft", "smoothright", "zoom_punch"}
+    if intro_enabled and main_clips:
+        intro_transition_duration = 0.52
+        event = float(intro_duration or 0.0) - intro_transition_duration * 0.5
+        if 15.0 < event < duration - 15.0:
+            candidates.append(round(event, 3))
+    for record in main_clips or []:
+        transition = str(record.get("transition_out", "cut") or "cut").casefold()
+        if transition not in eligible:
+            continue
+        try:
+            boundary = float(record.get("end", 0.0) or 0.0)
+            transition_d = max(0.0, float(record.get("transition_dur", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if transition_d <= 0.0:
+            continue
+        event = boundary - transition_d * 0.5
+        if 15.0 < event < duration - 15.0:
+            candidates.append(round(event, 3))
+    unique = sorted(set(candidates))
+    result: list[float] = []
+    for event in unique:
+        if not result or event - result[-1] >= 18.0:
+            result.append(event)
+    return result
+
+
 def apply_micro_sfx_to_video(
         input_path: Path,
         output_path: Path,
@@ -19231,33 +19337,12 @@ async def process_project(
         state.data["main_clips"] = main_clips
 
         chapter_plan = []  # V79: chapter title cards disabled
-        sfx_events = []
-        if False and ENABLE_MICRO_SFX and chapter_plan:
-            for chapter in chapter_plan:
-                try:
-                    card_start = float(chapter.get("start", 0.0) or 0.0)
-                    card_event = card_start + 0.06
-                    if 15.0 < card_event < audio_duration - 15.0:
-                        sfx_events.append(round(card_event, 3))
-                except (TypeError, ValueError, AttributeError):
-                    continue
-        for scene_record in main_clips:
-            if str(scene_record.get("transition_out", "cut")).lower() in {"fadeblack", "whip_left", "whip_right", "zoom_punch", "smoothleft", "smoothright"}:
-                try:
-                    boundary = float(scene_record.get("end", 0.0) or 0.0)
-                    transition_duration = float(scene_record.get("transition_dur", 0.0) or 0.0)
-                    event_time = boundary - max(0.0, transition_duration) * 0.5
-                    if 15.0 < event_time < audio_duration - 15.0:
-                        transition_name = str(scene_record.get("transition_out", "")).lower()
-                        include_sfx = transition_name == "fadeblack" or (
-                            int(hashlib.sha256(f"{scene_record.get('start', 0)}:{scene_record.get('end', 0)}".encode()).hexdigest()[:2], 16) % 3 == 0)
-                        if include_sfx:
-                            sfx_events.append(round(event_time, 3))
-                except (TypeError, ValueError):
-                    continue
-        unique_sfx_events = sorted(set(sfx_events))
-        sfx_events = [event for index, event in enumerate(unique_sfx_events)
-                      if index == 0 or event - unique_sfx_events[index - 1] >= 22.0]
+        sfx_events = collect_transition_micro_sfx_events(
+            intro_duration=float(intro_duration or 0.0),
+            intro_enabled=bool(state.data.get("intro", {}).get("done")),
+            main_clips=main_clips,
+            audio_duration=float(audio_duration),
+        ) if ENABLE_MICRO_SFX else []
         stage4_signature_payload = {
             "timeline": timeline_signature,
             "chapters": chapter_plan,
@@ -19307,7 +19392,7 @@ async def process_project(
         else:
             log.info("[Chapters] 0 cards planned for this runtime/style")
         log.info(
-            "[SFX] %s eligible fadeblack accents | enabled=%s | gain=%.4f | background music=%s",
+            "[SFX] %s eligible fadeblack/dynamic-transition accents | enabled=%s | gain=%.4f | background music=%s",
             len(sfx_events), ENABLE_MICRO_SFX, MICRO_SFX_GAIN,
             "ON" if ENABLE_BACKGROUND_MUSIC else "OFF",
         )
