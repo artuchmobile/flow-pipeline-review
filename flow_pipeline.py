@@ -5638,8 +5638,15 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             clip["end"] = round(cut, 3)
             clip["duration"] = round(cut - start, 3)
             clip["text"] = get_text_for_timeslot(segments, start, cut)
-            clip.setdefault("transition_out", "cut")
-            clip.setdefault("transition_dur", 0.0)
+            split_digest = hashlib.sha256(f"veo-split:{i}:{start:.3f}:{cut:.3f}".encode("utf-8")).hexdigest()
+            split_bucket = int(split_digest[:8], 16) % 100
+            if split_bucket < 45:
+                clip["transition_out"], clip["transition_dur"] = "cut", 0.0
+            elif split_bucket < 85:
+                clip["transition_out"], clip["transition_dur"] = "dissolve", 0.30
+            else:
+                clip["transition_out"] = "whip_left" if int(split_digest[8:10], 16) % 2 == 0 else "whip_right"
+                clip["transition_dur"] = 0.22
         if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
             clip["media_type"] = "video"
 
