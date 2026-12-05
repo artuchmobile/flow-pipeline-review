@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"
+PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -395,7 +395,7 @@ USE_DYNAMIC_SLIDE_INTERVALS = True
 # including exact-shot intro fallbacks. Original Intro/Flow/Veo video clips remain
 # video inputs and are never passed through the still-image depth renderer.
 ENABLE_2_5D_PARALLAX = True
-PARALLAX_RENDER_VERSION = "midas-2.5d-v24-calm-pan-tts-5000-stabilized"
+PARALLAX_RENDER_VERSION = "midas-2.5d-v25-pan-depth-diversity-slide-cutin-v86"
 PARALLAX_FALLBACK_RENDER_VERSION = "kenburns-fallback-smooth-zoompan-v3"
 PARALLAX_RENDER_WIDTH = 1920
 PARALLAX_RENDER_HEIGHT = 1080
@@ -438,10 +438,24 @@ _PARALLAX_FALLBACK_LOGGED = False
 FLOW_INTRO_AUDIO_GAIN = 0.15
 FLOW_INTRO_AUDIO_PEAK_LIMIT = 0.15  # cap the ambience peak at 15% full scale
 ENABLE_BACKGROUND_MUSIC = False
+ENABLE_CONTEXT_AMBIENT = True
+AUDIO_ASSETS_DIR = Path(os.environ.get("FLOW_AUDIO_ASSETS_DIR", r"C:\TRANSLATE\_audio_assets"))
+CONTEXT_AMBIENT_GAIN_DB = -8.5
+TRANSITION_SFX_GAIN_DB = -13.5
+CONTEXT_AMBIENT_VERSION = "context-ambient-acrossfade-eq-sidechain-v1"
+TRANSITION_SFX_ASSET_VERSION = "local-transition-sfx-v1"
+
+ENABLE_SLIDE_CUTIN = True
+SLIDE_CUTIN_MIN_DUR = 6.5
+SLIDE_CUTIN_ZOOM_RANGE = (1.22, 1.34)
+SLIDE_CUTIN_VERSION = "2k-whisper-pause-cutin-v1"
+
+ENABLE_UNIFIED_LOOK_PASS = True
+UNIFIED_LOOK_PASS_VERSION = "lookpass-before-ass-style-aware-v1"
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-05-stage4-contextual-transition-micro-sfx-v4"
+STAGE4_VERSION = "2026-12-06-stage4-context-ambient-real-transition-sfx-v86"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -5496,6 +5510,16 @@ def _nearest_whisper_cut(segments, target, lo, hi):
         point = end + gap * 0.5 if gap > 0.0 else end
         if lo <= point <= hi: candidates.append(point)
     return min(candidates, key=lambda x: abs(x - target)) if candidates else min(hi, max(lo, target))
+
+
+def build_media_generation_order(main_clips: list[dict[str, Any]]) -> tuple[list[int], list[int]]:
+    """Return media generation phases without mutating timeline/index order."""
+    video_indices = []
+    image_indices = []
+    for index, record in enumerate(main_clips or []):
+        media_type = str(record.get("media_type", "image") or "image").strip().casefold()
+        (video_indices if media_type == "video" else image_indices).append(index)
+    return video_indices, image_indices
 
 
 def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_duration, force_replan: bool = False):
@@ -14341,6 +14365,96 @@ def _scene_whisper_beat_offset(
     return round(eligible[0][0] - float(scene_start), 3)
 
 
+def build_slide_cutin_plan(
+        image_width: int,
+        image_height: int,
+        scene_duration: float,
+        whisper_pause_offset: float | None,
+        scene_index: int,
+        project_key: str = "",
+        enabled: bool = True,
+        fps: int = FPS,
+) -> dict[str, Any]:
+    """Deterministically plan an optional half-frequency 2K cut-in with frame-exact timing."""
+    width, height = int(image_width or 0), int(image_height or 0)
+    duration = max(0.0, float(scene_duration or 0.0))
+    total_frames = max(1, int(round(duration * max(1, int(fps)))))
+    disabled = {
+        "enabled": False, "split_seconds": None, "phase1_seconds": duration,
+        "phase2_seconds": 0.0, "zoom_factor": 1.0, "focus_x": 0.5,
+        "focus_y": 0.5, "total_frames": total_frames,
+    }
+    if not enabled or duration < float(SLIDE_CUTIN_MIN_DUR) or width < 1920:
+        return disabled
+    seed_text = f"{project_key}|{scene_index}|{width}x{height}|{duration:.4f}|{SLIDE_CUTIN_VERSION}"
+    seed = int(hashlib.sha256(seed_text.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
+    rng = random.Random(seed)
+    if rng.random() >= 0.50:
+        return disabled
+    lower_frame = max(1, int(math.ceil(total_frames * 0.35)))
+    upper_frame = min(total_frames - 1, int(math.floor(total_frames * 0.65)))
+    if upper_frame < lower_frame:
+        return disabled
+    ratio = None
+    try:
+        candidate = float(whisper_pause_offset) / max(0.001, duration)
+        if 0.35 <= candidate <= 0.65:
+            ratio = candidate
+    except (TypeError, ValueError):
+        pass
+    if ratio is None:
+        ratio = rng.uniform(0.48, 0.52)
+    split_frame = min(upper_frame, max(lower_frame, int(round(total_frames * ratio))))
+    phase1 = split_frame / float(max(1, int(fps)))
+    phase2 = max(0.0, duration - phase1)
+    if phase2 <= 0.05:
+        return disabled
+    return {
+        "enabled": True,
+        "split_seconds": phase1,
+        "phase1_seconds": phase1,
+        "phase2_seconds": phase2,
+        "split_frame": split_frame,
+        "split_ratio": phase1 / duration,
+        "zoom_factor": round(rng.uniform(*SLIDE_CUTIN_ZOOM_RANGE), 3),
+        "focus_x": rng.choice((0.38, 0.62)),
+        "focus_y": rng.choice((0.43, 0.57)),
+        "total_frames": total_frames,
+        "seed": seed,
+    }
+
+
+def create_slide_cutin_crop(
+        source_path: Path,
+        output_path: Path,
+        zoom_factor: float,
+        focus_x: float,
+        focus_y: float,
+) -> bool:
+    """Create an off-center crop from the same 2K still; never call Flow or alter the source."""
+    try:
+        with Image.open(source_path) as source:
+            image = source.convert("RGB")
+            width, height = image.size
+            factor = min(1.34, max(1.22, float(zoom_factor)))
+            crop_w = max(2, int(round(width / factor)))
+            crop_h = max(2, int(round(height / factor)))
+            center_x = min(0.85, max(0.15, float(focus_x))) * width
+            center_y = min(0.85, max(0.15, float(focus_y))) * height
+            left = int(round(center_x - crop_w * 0.5))
+            top = int(round(center_y - crop_h * 0.5))
+            left = min(max(0, left), width - crop_w)
+            top = min(max(0, top), height - crop_h)
+            crop = image.crop((left, top, left + crop_w, top + crop_h))
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            crop.save(output_path, format="JPEG", quality=96, subsampling=0, optimize=True)
+        return output_path.is_file() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        log.warning("[Parallax Cut-in] Could not create local crop from %s: %s", source_path, exc)
+        output_path.unlink(missing_ok=True)
+        return False
+
+
 def choose_parallax_motion_profile(
         record: dict,
         scene_plan: Any,
@@ -14355,7 +14469,7 @@ def choose_parallax_motion_profile(
         beat_time_offset: float | None = None,
         prev_pan_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Choose deterministic 2.5D movement; living subjects retain centered calibrated depth."""
+    """Choose deterministic 2.5D movement from composition, subject presence and previous shots."""
     living, reason = scene_has_living_subject(record, scene_plan=scene_plan, characters=characters, image_path=None)
     raw_visual_prompt = " ".join([str(record.get("prompt", "")), str(record.get("visual_prompt", "")),
                                   str(record.get("scene_description", ""))])
@@ -14365,8 +14479,13 @@ def choose_parallax_motion_profile(
         r"(?i)\b(?:no person|without people|no humans|first-person|third-person|no talking[- ]head)\b", " ",
         raw_visual_prompt)
     prompt = raw_visual_prompt.lower()
+    # Use framing/composition descriptors only; camera treatment must not infer a niche.
     landscape_cues = re.compile(
-        r"\b(?:landscape|wide shot|panorama|desert|mountain|mountains|valley|plain|road|trail|forest|woods|coast|ocean|sea|river|lake|field|horizon|skyline|cityscape|village|architecture|building|buildings|ruins|temple|castle|fortress|street|courtyard|interior|hall|room|corridor|canyon|cliff|waterfall|bridge|object|objects|still life|пейзаж|горы|пустыня|долина|дорога|лес|река|озеро|море|океан|поле|горизонт|здание|архитектура|руины|замок|улица|двор|интерьер|зал|комната|коридор|предмет)\b",
+        r"\b(?:landscape|wide shot|wide composition|panorama|establishing shot|long shot|"
+        r"environment|scenery|background|interior|exterior|architecture|building|room|"
+        r"hall|corridor|object|objects|still life|пейзаж|общий план|широкая композиция|"
+        r"панорама|установочный план|окружение|фон|интерьер|экстерьер|архитектура|"
+        r"здание|комната|зал|коридор|предмет|предметы)\b",
         re.IGNORECASE,
     )
     environment_scene = bool(landscape_cues.search(prompt)) and not living
@@ -14374,20 +14493,30 @@ def choose_parallax_motion_profile(
     seed = int(hashlib.md5(seed_source.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
     rng = random.Random(seed)
     scene_seconds = max(0.0, float(scene_duration or 0.0))
-    if living:
-        strength = 0.34
+    portrait_scene = bool(re.search(
+        r"(?i)\b(?:close[- ]?up|tight portrait|headshot|facial close|face close|portrait|крупн(?:ый|ого) план|портрет|лицо крупно)\b",
+        raw_visual_prompt,
+    ))
+    wide_or_medium_scene = bool(re.search(
+        r"(?i)\b(?:wide shot|medium shot|full body|establishing shot|long shot|group shot|interior|panorama|общий план|средний план|в полный рост)\b",
+        raw_visual_prompt,
+    ))
+    if portrait_scene:
+        strength = rng.uniform(0.24, 0.32)
         zoom_amount = min(0.15, max(0.06, scene_seconds * rng.uniform(0.0115, 0.0145)))
-        pan_dir, pan_multiplier = "center", 0.0
-    elif environment_scene:
-        strength = 1.00
+    elif living:
+        strength = rng.uniform(0.34, 0.44)
+        zoom_amount = min(0.15, max(0.06, scene_seconds * rng.uniform(0.0115, 0.0145)))
+    elif environment_scene or wide_or_medium_scene:
+        strength = rng.uniform(0.34, 0.44)
         zoom_amount = min(0.18, max(0.07, scene_seconds * rng.uniform(0.0135, 0.0170)))
     else:
-        strength = 0.76
+        strength = rng.uniform(0.30, 0.40)
         zoom_amount = min(0.16, max(0.065, scene_seconds * rng.uniform(0.0125, 0.0155)))
 
     # Avoid repeating the same horizontal direction family on adjacent rendered
     # scenes. No vertical pan directions are selected; their movement stays subtle.
-    pan_options = ["left", "right", "diagonal_left", "diagonal_right", "center"]
+    pan_options = ["left", "right", "diagonal_left", "diagonal_right"]
     previous_pan = str((prev_pan_dirs or [])[-1]).strip().lower() if prev_pan_dirs else ""
     def _pan_family(value: str) -> str:
         if value in {"left", "diagonal_left"}:
@@ -14400,15 +14529,14 @@ def choose_parallax_motion_profile(
         value for value in pan_options
         if _pan_family(value) != previous_family
     ] if previous_pan else list(pan_options)
+    pan_dir = rng.choice(available_pan_options or pan_options)
     if living:
-        pan_dir, pan_multiplier = "center", 0.0
+        pan_multiplier = rng.uniform(0.14, 0.25)
+    elif scene_seconds <= 6.0:
+        pan_multiplier = rng.uniform(0.20, 0.32)
     else:
-        pan_dir = rng.choice(available_pan_options or pan_options)
-        if scene_seconds <= 6.0:
-            pan_multiplier = rng.uniform(0.20, 0.32)
-        else:
-            pan_multiplier = rng.uniform(0.35, 0.50)
-            pan_multiplier *= min(1.0, max(0.55, scene_seconds / 9.0))
+        pan_multiplier = rng.uniform(0.35, 0.50)
+        pan_multiplier *= min(1.0, max(0.55, scene_seconds / 9.0))
     zoom_dir = str(forced_zoom_dir) if forced_zoom_dir in {"in", "out"} else rng.choice(["in", "out"])
     prior = list(prev_zooms or [])
     if forced_zoom_dir not in {"in", "out"} and len(prior) >= 2 and prior[-1] == prior[-2] == zoom_dir:
@@ -14968,20 +15096,156 @@ class ParallaxRenderTask:
     prev_image_path: Path | None = None
     beat_time_offset: float | None = None
     motion_seed: int = 0
+    cut_in_enabled: bool = False
+    cut_in_split_seconds: float | None = None
+    cut_in_zoom_factor: float = 1.28
+    cut_in_focus_x: float = 0.62
+    cut_in_focus_y: float = 0.43
 
 
 def _render_scene_parallax_task(
         task: ParallaxRenderTask,
         cancel_event: threading.Event | None = None,
 ) -> float:
-    """Render one immutable task and atomically publish only a validated MP4."""
+    """Render a 2.5D scene and, when eligible, insert a frame-exact local 2K cut-in."""
     started = time.monotonic()
     temp_output = task.clip_path.with_suffix(".bg.tmp.mp4")
+    phase1_path = task.clip_path.with_name(task.clip_path.stem + ".cutin_a.tmp.mp4")
+    phase2_path = task.clip_path.with_name(task.clip_path.stem + ".cutin_b.tmp.mp4")
+    crop_path = task.clip_path.with_name(task.clip_path.stem + ".cutin_source.jpg")
+    crop_depth_path = task.depth_map_path.with_name(task.depth_map_path.stem + "_cutin.png")
+    listing = task.clip_path.with_name(task.clip_path.stem + ".cutin_concat.txt")
     ensure_directory(task.clip_path.parent)
-    temp_output.unlink(missing_ok=True)
+    for stale in (temp_output, phase1_path, phase2_path, crop_path, crop_depth_path, listing):
+        stale.unlink(missing_ok=True)
+
+    target_fps = max(1, int(task.fps))
+    target_frames = max(1, int(round(float(task.duration) * target_fps)))
+
+    def validate_clip(
+            path: Path,
+            expected: float,
+            expected_frames: int | None = None,
+    ) -> None:
+        actual = get_duration(path)
+        if not is_valid_video(path) or actual is None:
+            raise RuntimeError(f"parallax phase is invalid: expected={expected:.3f}s actual={actual}")
+        if expected_frames is not None:
+            actual_frames = int(round(float(actual) * target_fps))
+            if actual_frames != int(expected_frames):
+                raise RuntimeError(
+                    f"parallax cut-in frame count mismatch: expected={expected_frames} "
+                    f"actual={actual_frames} ({actual:.6f}s)"
+                )
+            return
+        tolerance = max(0.035, 1.0 / target_fps)
+        if abs(float(actual) - expected) > tolerance:
+            raise RuntimeError(
+                f"parallax phase duration mismatch: expected={expected:.3f}s actual={actual}"
+            )
+
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("background parallax render cancelled before start")
+
+        cut_split = task.cut_in_split_seconds
+        use_cut_in = bool(
+            task.cut_in_enabled and cut_split is not None
+            and 0.35 <= float(cut_split) / max(0.001, float(task.duration)) <= 0.65
+            and float(task.duration) >= float(SLIDE_CUTIN_MIN_DUR)
+        )
+        if use_cut_in:
+            try:
+                split_frame = int(round(float(cut_split) * target_fps))
+                split_frame = min(target_frames - 1, max(1, split_frame))
+                phase1_duration = split_frame / float(target_fps)
+                phase2_duration = float(task.duration) - phase1_duration
+                phase2_frames = target_frames - split_frame
+                if phase1_duration <= 0.1 or phase2_duration <= 0.1 or phase2_frames <= 0:
+                    raise ValueError("cut-in split leaves an empty phase")
+                validate_source = Image.open(task.image_path)
+                try:
+                    source_width, source_height = validate_source.size
+                finally:
+                    validate_source.close()
+                if source_width < 1920:
+                    raise ValueError("source is below the 2K cut-in threshold")
+
+                phase1_ok = render_parallax_slide(
+                    task.image_path, task.depth_map_path, phase1_path, phase1_duration,
+                    fps=task.fps, fade_out_dur=0.0, zoom_dir=task.zoom_dir,
+                    pan_dir=task.pan_dir, depth_strength=task.depth_strength,
+                    zoom_amount=min(0.18, max(0.05, task.zoom_amount * 0.68)),
+                    pan_multiplier=task.pan_multiplier, motion_profile=task.motion_profile,
+                    turn_strength=task.turn_strength, turn_direction=task.turn_direction,
+                    cancel_event=cancel_event, motion_mode=task.motion_mode,
+                    prev_image_path=task.prev_image_path,
+                    beat_time_offset=None, seed=task.motion_seed,
+                )
+                if not phase1_ok:
+                    raise RuntimeError("first 2.5D phase did not render")
+                validate_clip(phase1_path, phase1_duration, expected_frames=split_frame)
+
+                if not create_slide_cutin_crop(
+                    task.image_path, crop_path, task.cut_in_zoom_factor,
+                    task.cut_in_focus_x, task.cut_in_focus_y,
+                ):
+                    raise RuntimeError("could not create focal crop from 2K source")
+                with _DEPTH_RENDER_LOCK:
+                    crop_depth = estimate_depth_map(crop_path, crop_depth_path)
+                if not crop_depth or not Path(crop_depth).is_file():
+                    raise RuntimeError("could not estimate depth for focal crop")
+                reverse_pan = {
+                    "left": "right", "right": "left",
+                    "diagonal_left": "diagonal_right", "diagonal_right": "diagonal_left",
+                }.get(task.pan_dir, "right")
+                phase2_ok = render_parallax_slide(
+                    crop_path, Path(crop_depth), phase2_path, phase2_duration,
+                    fps=task.fps, fade_out_dur=0.0,
+                    zoom_dir="out" if task.zoom_dir == "in" else "in",
+                    pan_dir=reverse_pan,
+                    depth_strength=min(0.40, max(0.24, float(task.depth_strength) * 0.68)),
+                    zoom_amount=min(0.11, max(0.04, float(task.zoom_amount) * 0.45)),
+                    pan_multiplier=min(0.24, max(0.12, float(task.pan_multiplier) * 0.55)),
+                    motion_profile=task.motion_profile,
+                    turn_strength=task.turn_strength, turn_direction=-float(task.turn_direction),
+                    cancel_event=cancel_event, motion_mode="cinematic_breath",
+                    prev_image_path=None, beat_time_offset=None,
+                    seed=int(task.motion_seed) ^ 0x6C8E9CF5,
+                )
+                if not phase2_ok:
+                    raise RuntimeError("second cut-in 2.5D phase did not render")
+                validate_clip(phase2_path, phase2_duration, expected_frames=phase2_frames)
+
+                _write_ffconcat_listing([phase1_path, phase2_path], listing)
+                concat_command = [
+                    FFMPEG_BIN, "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
+                    "-map", "0:v:0", "-an", "-c:v", "copy", "-video_track_timescale", "15360",
+                    "-t", f"{float(task.duration):.6f}",
+                    *FFMPEG_CLEAN_META_VIDEO, str(temp_output),
+                ]
+                subprocess.run(
+                    concat_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=max(180, int(float(task.duration) * 3.0)),
+                )
+                validate_clip(temp_output, float(task.duration), expected_frames=target_frames)
+                os.replace(temp_output, task.clip_path)
+                log.info(
+                    "[Parallax] Scene %s cut-in=yes | split=%.3fs | phase1+phase2=%.6fs | crop=%.2fx @ %.2f/%.2f | delta=0.000s",
+                    task.scene_index, phase1_duration,
+                    phase1_duration + phase2_duration,
+                    task.cut_in_zoom_factor, task.cut_in_focus_x, task.cut_in_focus_y,
+                )
+                return time.monotonic() - started
+            except Exception as cutin_exc:
+                temp_output.unlink(missing_ok=True)
+                phase1_path.unlink(missing_ok=True)
+                phase2_path.unlink(missing_ok=True)
+                log.warning(
+                    "[Parallax] Scene %s cut-in safely disabled after local failure; rendering one full-duration slide: %s",
+                    task.scene_index, cutin_exc,
+                )
+
         rendered = render_parallax_slide(
             task.image_path, task.depth_map_path, temp_output, task.duration,
             fps=task.fps, fade_out_dur=0.0, zoom_dir=task.zoom_dir,
@@ -14992,18 +15256,18 @@ def _render_scene_parallax_task(
             motion_mode=task.motion_mode, prev_image_path=task.prev_image_path,
             beat_time_offset=task.beat_time_offset, seed=task.motion_seed,
         )
-        if not rendered or not is_valid_video(temp_output):
-            raise RuntimeError("MiDaS worker produced an invalid temporary MP4")
-        actual_duration = get_duration(temp_output)
-        tolerance = max(0.35, 1.0 / max(1, int(task.fps)))
-        if actual_duration is None or abs(float(actual_duration) - task.duration) > tolerance:
-            raise RuntimeError(
-                f"temporary MP4 duration mismatch: expected={task.duration:.3f}s actual={actual_duration}"
-            )
+        if not rendered:
+            raise RuntimeError("MiDaS worker did not render the scene")
+        validate_clip(temp_output, float(task.duration))
         os.replace(temp_output, task.clip_path)
         return time.monotonic() - started
     finally:
-        temp_output.unlink(missing_ok=True)
+        for stale in (temp_output, phase1_path, phase2_path, crop_path, crop_depth_path, listing):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 
 def audit_mp4_container(path: Path) -> list[str]:
@@ -16183,6 +16447,428 @@ def prepare_background_music(
     return output
 
 
+def discover_audio_asset_categories(assets_dir: Path | None = None) -> dict[str, list[Path]]:
+    """Return only non-empty ambient categories from the configured local asset library."""
+    root = Path(assets_dir or AUDIO_ASSETS_DIR) / "ambients"
+    if not root.is_dir():
+        return {}
+    categories: dict[str, list[Path]] = {}
+    try:
+        folders = sorted((item for item in root.iterdir() if item.is_dir()), key=lambda p: p.name.casefold())
+    except OSError as exc:
+        log.warning("[Ambient] Cannot scan %s: %s", root, exc)
+        return {}
+    for folder in folders:
+        try:
+            files = sorted(
+                (item for item in folder.glob("*.mp3") if item.is_file()),
+                key=lambda p: p.name.casefold(),
+            )
+        except OSError:
+            files = []
+        if files:
+            categories[folder.name] = files
+    return categories
+
+
+def choose_context_ambient_category(
+        categories: dict[str, list[Path]],
+        general_context: dict[str, Any] | None,
+        story_summary: str,
+        project_name: str = "",
+) -> str | None:
+    """Ask the text router for one story-appropriate category; use a stable safe fallback."""
+    available = sorted(categories, key=str.casefold)
+    if not available:
+        return None
+    fallback = "room_neutral" if "room_neutral" in categories else available[0]
+    context_json = json.dumps(general_context or {}, ensure_ascii=False)[:3500]
+    prompt = f"""
+Choose ONE audio ambience category for this entire video.
+Choose only from this available list: {", ".join(available)}.
+Use the scene setting, time of day, environment and overall narration mood; do not infer a niche or add sound sources that are not supported by the story.
+Return only the exact category name, with no explanation.
+PROJECT: {project_name}
+GENERAL CONTEXT: {context_json}
+STORY SUMMARY: {str(story_summary or "")[:1800]}
+""".strip()
+    try:
+        response = str(call_text_api(prompt) or "").strip().casefold()
+        matches = [
+            category for category in available
+            if re.search(rf"(?<![a-z0-9_]){re.escape(category.casefold())}(?![a-z0-9_])", response)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            log.warning(
+                "[Ambient] Router returned an ambiguous category set %s; using safe fallback %s",
+                matches, fallback,
+            )
+    except Exception as exc:
+        log.warning("[Ambient] Category selection router failed; using %s: %s", fallback, exc)
+    return fallback
+
+
+def build_context_ambient_filter(input_count: int, target_duration: float, source_duration: float) -> str:
+    """Build a finite seamless-loop filter graph; never uses -stream_loop."""
+    count = max(1, int(input_count))
+    target = max(0.1, float(target_duration))
+    source = max(0.1, float(source_duration))
+    if count > 1 and source <= 3.0:
+        raise ValueError("ambient source must exceed the 3-second acrossfade overlap")
+    parts: list[str] = []
+    first_label = "amb0"
+    parts.append(
+        f"[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"atrim=duration={source:.6f},asetpts=PTS-STARTPTS[{first_label}]"
+    )
+    prior = first_label
+    for input_index in range(1, count):
+        source_label = f"ambsrc{input_index}"
+        next_label = f"amb{input_index}"
+        parts.append(
+            f"[{input_index}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={source:.6f},asetpts=PTS-STARTPTS[{source_label}]"
+        )
+        parts.append(
+            f"[{prior}][{source_label}]acrossfade=d=3:c1=tri:c2=tri[{next_label}]"
+        )
+        prior = next_label
+    fade_out = min(2.0, target)
+    fade_in = min(1.5, target)
+    fade_start = max(0.0, target - fade_out)
+    parts.append(
+        f"[{prior}]atrim=duration={target:.6f},asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d={fade_in:.3f},"
+        f"afade=t=out:st={fade_start:.6f}:d={fade_out:.3f}[ambient_out]"
+    )
+    return ";".join(parts)
+
+
+def prepare_context_ambient_track(
+        state: ProjectState,
+        project_name: str,
+        general_context: dict[str, Any] | None,
+        story_summary: str,
+        target_duration: float,
+        assets_dir: Path | None = None,
+) -> Path | None:
+    """Select and cache one context ambient track in state.json for reliable Resume."""
+    base_dir = Path(assets_dir or AUDIO_ASSETS_DIR)
+    if not ENABLE_CONTEXT_AMBIENT:
+        log.info("[Ambient] Context ambience disabled by configuration")
+        return None
+    if ENABLE_BACKGROUND_MUSIC:
+        log.info("[Ambient] Skipped because background music is enabled")
+        state.data.setdefault("audio_mix", {})["context_ambient_skipped"] = "background_music_enabled"
+        state.save()
+        return None
+    categories = discover_audio_asset_categories(base_dir)
+    if not categories:
+        log.info("[Ambient] No non-empty local ambient categories in %s; skipping safely", base_dir / "ambients")
+        state.data.setdefault("audio_mix", {})["context_ambient_skipped"] = "asset_library_missing_or_empty"
+        state.save()
+        return None
+
+    catalog_rows = []
+    for category, files in categories.items():
+        for path in files:
+            try:
+                stat = path.stat()
+                catalog_rows.append(f"{category}/{path.name}:{stat.st_size}:{stat.st_mtime_ns}")
+            except OSError:
+                catalog_rows.append(f"{category}/{path.name}:missing")
+    catalog_signature = hashlib.sha256("\\n".join(catalog_rows).encode("utf-8")).hexdigest()
+    audio_state = state.data.setdefault("audio_mix", {})
+    saved_category = str(audio_state.get("context_ambient_category", "") or "")
+    saved_catalog = str(audio_state.get("context_ambient_catalog_signature", "") or "")
+    category = saved_category if saved_catalog == catalog_signature and saved_category in categories else None
+    if not category:
+        category = choose_context_ambient_category(categories, general_context, story_summary, project_name)
+    category = category or ("room_neutral" if "room_neutral" in categories else next(iter(categories)))
+    files = categories.get(category) or next(iter(categories.values()))
+    project_seed = hashlib.sha256(
+        f"{project_name}|{category}|{catalog_signature}".encode("utf-8", errors="ignore")
+    ).hexdigest()
+    selected_file = files[int(project_seed[:8], 16) % len(files)]
+    try:
+        selected_stat = selected_file.stat()
+    except OSError as exc:
+        log.warning("[Ambient] Selected asset disappeared before mastering; skipping safely: %s", exc)
+        return None
+    file_key = hashlib.sha256(
+        f"{selected_file.resolve()}|{selected_stat.st_size}|{selected_stat.st_mtime_ns}|{catalog_signature}|{CONTEXT_AMBIENT_VERSION}".encode(
+            "utf-8", errors="ignore"
+        )
+    ).hexdigest()[:10]
+    output_path = state.work_dir / f"context_ambient_{category}_{file_key}.m4a"
+
+    audio_state.update({
+        "context_ambient_enabled": True,
+        "context_ambient_category": category,
+        "context_ambient_file": str(selected_file),
+        "context_ambient_output": str(output_path),
+        "context_ambient_catalog_signature": catalog_signature,
+        "context_ambient_version": CONTEXT_AMBIENT_VERSION,
+        "context_ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
+    })
+    audio_state.pop("context_ambient_skipped", None)
+    state.save()
+
+    source_duration = get_duration(selected_file)
+    if source_duration is None or source_duration <= 0.1:
+        log.warning("[Ambient] Invalid source duration; skipping %s", selected_file)
+        return None
+    expected = max(0.1, float(target_duration))
+    existing_duration = get_duration(output_path) if output_path.is_file() else None
+    if is_valid_audio(output_path) and existing_duration is not None and abs(existing_duration - expected) < max(0.035, 1.0 / max(1, int(FPS))):
+        log.info(
+            "[Ambient] Resume reuse | category=%s | file=%s | output=%.3fs",
+            category, selected_file.name, existing_duration,
+        )
+        return output_path
+
+    if source_duration <= 3.0 and source_duration < expected:
+        log.warning("[Ambient] Source is too short for a click-free 3s crossfade; safely skipping: %s", selected_file)
+        return None
+    input_count = 1
+    if source_duration < expected:
+        input_count = max(2, int(math.ceil((expected - 3.0) / max(0.001, source_duration - 3.0))))
+    if input_count > 32:
+        log.warning(
+            "[Ambient] Loop would require %s repeated inputs at the mandatory 3s overlap; safely skipping very short source %s",
+            input_count, selected_file,
+        )
+        return None
+    filter_graph = build_context_ambient_filter(input_count, expected, source_duration)
+    temp_path = output_path.with_name(output_path.stem + ".tmp.m4a")
+    temp_path.unlink(missing_ok=True)
+    command = [FFMPEG_BIN, "-y"]
+    for _ in range(input_count):
+        command.extend(["-i", str(selected_file)])
+    command.extend([
+        "-filter_complex", filter_graph, "-map", "[ambient_out]",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-t", f"{expected:.6f}", *FFMPEG_CLEAN_META_AV, str(temp_path),
+    ])
+    try:
+        subprocess.run(
+            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=max(180, int(expected * 2.0)),
+        )
+        actual = get_duration(temp_path)
+        if not is_valid_audio(temp_path) or actual is None or abs(actual - expected) >= max(0.035, 1.0 / max(1, int(FPS))):
+            raise RuntimeError(f"ambient loop duration mismatch: expected={expected:.3f}, actual={actual}")
+        os.replace(temp_path, output_path)
+        log.info(
+            "[Ambient] Ready | category=%s | file=%s | gain=%.1fdB | duration=%.3fs | loops=%s",
+            category, selected_file.name, CONTEXT_AMBIENT_GAIN_DB, actual, input_count,
+        )
+        return output_path
+    except Exception as exc:
+        temp_path.unlink(missing_ok=True)
+        log.warning("[Ambient] Safe fallback: ambient track not used (%s)", exc)
+        return None
+
+
+def build_transition_sfx_event_records(
+        intro_duration: float,
+        intro_enabled: bool,
+        main_clips: list[dict[str, Any]],
+        audio_duration: float,
+) -> list[dict[str, Any]]:
+    """Keep the original seam eligibility/window rules while preserving transition type."""
+    duration = max(0.0, float(audio_duration or 0.0))
+    candidates: list[dict[str, Any]] = []
+    if intro_enabled and main_clips:
+        intro_transition_duration = 0.52
+        event = float(intro_duration or 0.0) - intro_transition_duration * 0.5
+        if 15.0 < event < duration - 15.0:
+            candidates.append({"time": round(event, 3), "transition": "fadeblack", "source": "intro_to_main"})
+    eligible = {"fadeblack", "whip_left", "whip_right", "smoothleft", "smoothright", "zoom_punch"}
+    for record in main_clips or []:
+        transition = str(record.get("transition_out", "cut") or "cut").casefold()
+        if transition not in eligible:
+            continue
+        try:
+            boundary = float(record.get("end", 0.0) or 0.0)
+            transition_d = max(0.0, float(record.get("transition_dur", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if transition_d <= 0:
+            continue
+        event = boundary - transition_d * 0.5
+        if 15.0 < event < duration - 15.0:
+            candidates.append({"time": round(event, 3), "transition": transition, "source": "main_clip"})
+    candidates.sort(key=lambda item: (float(item["time"]), str(item["transition"])))
+    result: list[dict[str, Any]] = []
+    for item in candidates:
+        if result and float(item["time"]) - float(result[-1]["time"]) < 18.0:
+            continue
+        result.append(item)
+    return result
+
+
+def _estimate_sfx_peak_offset(path: Path) -> float | None:
+    """Decode a short SFX to mono PCM and locate its loudest 30ms RMS window."""
+    command = [
+        FFMPEG_BIN, "-v", "error", "-i", str(path),
+        "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1",
+    ]
+    try:
+        result = subprocess.run(
+            command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+        )
+        samples = np.frombuffer(result.stdout, dtype=np.int16).astype(np.float32)
+        if samples.size < 240:
+            return None
+        window = min(samples.size, 240)
+        power = np.square(samples, dtype=np.float32)
+        cumulative = np.concatenate(([0.0], np.cumsum(power, dtype=np.float64)))
+        window_power = cumulative[window:] - cumulative[:-window]
+        peak_index = int(np.argmax(window_power))
+        return min(samples.size / 8000.0, (peak_index + window * 0.5) / 8000.0)
+    except Exception as exc:
+        log.debug("[SFX] Could not inspect peak timing for %s; use family fallback: %s", path.name, exc)
+        return None
+
+
+def select_transition_sfx_assets(
+        event_records: list[dict[str, Any]],
+        assets_dir: Path | None = None,
+        project_key: str = "",
+) -> list[dict[str, Any]]:
+    """Deterministically assign local CC0/PD transition SFX; return [] when unavailable."""
+    root = Path(assets_dir or AUDIO_ASSETS_DIR) / "sfx_transitions"
+    try:
+        all_files = sorted((p for p in root.glob("*.mp3") if p.is_file()), key=lambda p: p.name.casefold())
+    except OSError:
+        all_files = []
+    if not all_files:
+        return []
+    sub_hits = [p for p in all_files if p.stem.casefold().startswith("sub_hit_")]
+    whooshes = [p for p in all_files if p.stem.casefold().startswith("whoosh_low_")]
+    selected: list[dict[str, Any]] = []
+    for index, event in enumerate(event_records or []):
+        transition = str(event.get("transition", "cut") or "cut").casefold()
+        family = "sub_hit" if transition == "fadeblack" else "whoosh_low"
+        family_files = sub_hits if family == "sub_hit" else whooshes
+        pool = family_files or all_files
+        digest = hashlib.sha256(
+            f"{project_key}|{event.get('time', 0)}|{transition}|{index}".encode("utf-8", errors="ignore")
+        ).hexdigest()
+        asset = pool[int(digest[:8], 16) % len(pool)]
+        asset_duration = get_duration(asset)
+        if asset_duration is None or asset_duration <= 0.05:
+            continue
+        fallback_lead = min(0.35 if family == "whoosh_low" else 0.22, asset_duration * 0.38)
+        peak_offset = _estimate_sfx_peak_offset(asset)
+        lead = min(asset_duration, max(0.0, float(peak_offset))) if peak_offset is not None else fallback_lead
+        start_time = max(0.0, float(event.get("time", 0.0)) - lead)
+        selected.append({
+            "time": round(float(event.get("time", 0.0)), 3),
+            "start": round(start_time, 3),
+            "transition": transition,
+            "family": family,
+            "asset": str(asset),
+            "duration": round(float(asset_duration), 3),
+        })
+    return selected
+
+
+def transition_sfx_asset_signature(asset_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Include local file identity in Stage 4 Resume signatures."""
+    result: list[dict[str, Any]] = []
+    for event in asset_events or []:
+        asset = Path(str(event.get("asset", "")))
+        try:
+            stat = asset.stat()
+            identity = {"size_bytes": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+        except OSError:
+            identity = {"size_bytes": None, "mtime_ns": None}
+        result.append({
+            "time": event.get("time"),
+            "transition": event.get("transition"),
+            "asset": asset.name,
+            "start": event.get("start"),
+            **identity,
+        })
+    return result
+
+
+def _run_transition_sfx_asset_mix(
+        input_path: Path,
+        output_path: Path,
+        asset_events: list[dict[str, Any]],
+        expected_duration: float,
+) -> bool:
+    """Mix real local transition SFX at fixed global timestamps without altering the video stream."""
+    if not asset_events or not is_valid_video(input_path):
+        return False
+    duration = get_duration(input_path)
+    if duration is None:
+        return False
+    valid_events = []
+    for event in asset_events:
+        asset = Path(str(event.get("asset", "")))
+        start_time = max(0.0, float(event.get("start", event.get("time", 0.0)) or 0.0))
+        if not asset.is_file() or start_time >= duration:
+            continue
+        valid_events.append((event, asset, start_time))
+    if not valid_events:
+        return False
+
+    gain_db = float(TRANSITION_SFX_GAIN_DB)
+    command = [FFMPEG_BIN, "-y", "-i", str(input_path)]
+    for _, asset, _ in valid_events:
+        command.extend(["-i", str(asset)])
+    chains = []
+    mix_inputs = ["[0:a]"]
+    for input_index, (event, asset, start_time) in enumerate(valid_events, start=1):
+        label = f"sfx{input_index}"
+        delay_ms = int(round(start_time * 1000.0))
+        chains.append(
+            f"[{input_index}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={float(event.get('duration', 0.0) or 0.0):.3f},"
+            f"asetpts=PTS-STARTPTS,volume={gain_db:.2f}dB,"
+            f"adelay={delay_ms}:all=1[{label}]"
+        )
+        mix_inputs.append(f"[{label}]")
+    chains.append(
+        "".join(mix_inputs)
+        + f"amix=inputs={len(mix_inputs)}:duration=first:normalize=0:dropout_transition=0,"
+        "alimiter=limit=0.95:level=false[a]"
+    )
+    filter_graph = ";".join(chains)
+    temp = output_path.with_name(output_path.stem + ".assets.tmp.mp4")
+    temp.unlink(missing_ok=True)
+    command.extend([
+        "-filter_complex", filter_graph, "-map", "0:v:0", "-map", "[a]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-t", f"{duration:.6f}", *FFMPEG_CLEAN_META_AV, str(temp),
+    ])
+    try:
+        subprocess.run(
+            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=max(180, int(duration * 2.5)),
+        )
+        actual = get_duration(temp)
+        delta = abs(float(actual) - float(expected_duration)) if actual is not None else float("inf")
+        if not is_valid_video(temp) or actual is None or delta >= max(0.035, 1.0 / max(1, int(FPS))):
+            raise RuntimeError(f"asset SFX output duration mismatch ({actual} vs {expected_duration})")
+        os.replace(temp, output_path)
+        log.info(
+            "[SFX] Real transition assets mixed | count=%s | files=%s | gain=%.1fdB | A/V Timing=PASS delta=%.3fs",
+            len(valid_events), ", ".join(asset.name for _, asset, _ in valid_events), gain_db, delta,
+        )
+        return True
+    except Exception as exc:
+        temp.unlink(missing_ok=True)
+        log.warning("[SFX] Real asset mix failed safely: %s", exc)
+        return False
+
+
 def _chapter_title_for_language(index: int, language: str) -> str:
     """Return a short, neutral, non-spoiler documentary intertitle in narration language."""
     lang = str(language or "en").strip().lower().split("-")[0]
@@ -16448,12 +17134,24 @@ def apply_micro_sfx_to_video(
         output_path: Path,
         event_times: list[float],
         expected_duration: float,
+        asset_events: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Mix a very quiet low-frequency pulse into an already narrated video, without changing its clock."""
-    if not ENABLE_MICRO_SFX or not event_times or not is_valid_video(input_path):
+    """Prefer real local transition SFX; retain the calibrated synthetic pulse as a safe fallback."""
+    if not ENABLE_MICRO_SFX or not is_valid_video(input_path):
         return False
     duration = get_duration(input_path)
     if duration is None:
+        return False
+    if asset_events:
+        asset_temp = output_path.with_name(output_path.stem + ".asset_mix.tmp.mp4")
+        asset_temp.unlink(missing_ok=True)
+        if _run_transition_sfx_asset_mix(input_path, asset_temp, asset_events, expected_duration):
+            os.replace(asset_temp, output_path)
+            return True
+        asset_temp.unlink(missing_ok=True)
+        log.warning("[SFX] Local transition assets were present but could not be mixed; no synthetic substitute used.")
+        return False
+    if not event_times:
         return False
     pulse_duration = max(0.20, min(0.60, float(MICRO_SFX_DURATION)))
     gain = max(0.0, min(0.04, float(MICRO_SFX_GAIN)))
@@ -16526,163 +17224,194 @@ def apply_micro_sfx_to_video(
         return False
 
 
+def build_audio_mix_filter(
+        duration: float,
+        voice_gain: float = VOICE_VOLUME_GAIN,
+        has_source_audio: bool = False,
+        music_input_index: int | None = None,
+        ambient_input_index: int | None = None,
+        music_gain: float = 0.20,
+) -> str:
+    """Build the finite voice-led FFmpeg filter graph used by the final audio mix."""
+    duration_value = max(0.001, float(duration))
+    duration_text = f"{duration_value:.6f}"
+    chains: list[str] = []
+    mix_labels: list[str] = []
+    if ambient_input_index is not None:
+        chains.append(
+            f"[1:a]volume={float(voice_gain):.5f},atrim=duration={duration_text},"
+            "asetpts=PTS-STARTPTS,asplit=2[voice][voice_sidechain]"
+        )
+        chains.append(
+            f"[{int(ambient_input_index)}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={duration_text},asetpts=PTS-STARTPTS,"
+            "highpass=f=65,lowpass=f=7000,equalizer=f=2000:t=q:w=1.2:g=-3.5,"
+            f"volume={float(CONTEXT_AMBIENT_GAIN_DB):.2f}dB[ambient_preduck]"
+        )
+        chains.append(
+            "[ambient_preduck][voice_sidechain]"
+            "sidechaincompress=threshold=0.015:ratio=4:attack=70:release=500:makeup=1"
+            "[ambient_ducked]"
+        )
+    else:
+        chains.append(
+            f"[1:a]volume={float(voice_gain):.5f},atrim=duration={duration_text},"
+            "asetpts=PTS-STARTPTS[voice]"
+        )
+    mix_labels.append("[voice]")
+
+    if has_source_audio:
+        chains.append(
+            f"[0:a]highpass=f=100,lowpass=f=4200,volume={FLOW_INTRO_AUDIO_GAIN},"
+            f"acompressor=threshold=0.12:ratio=5:attack=10:release=220,"
+            f"alimiter=limit={FLOW_INTRO_AUDIO_PEAK_LIMIT}:level=false,"
+            f"atrim=duration={duration_text},asetpts=PTS-STARTPTS[intro_ambience]"
+        )
+        mix_labels.append("[intro_ambience]")
+
+    if music_input_index is not None:
+        chains.append(
+            f"[{int(music_input_index)}:a]aresample=44100,volume={float(music_gain):.3f},"
+            f"atrim=duration={duration_text},asetpts=PTS-STARTPTS[music]"
+        )
+        mix_labels.append("[music]")
+
+    if ambient_input_index is not None:
+        mix_labels.append("[ambient_ducked]")
+
+    if len(mix_labels) == 1:
+        chains.append("[voice]anull[a]")
+    else:
+        chains.append(
+            "".join(mix_labels)
+            + f"amix=inputs={len(mix_labels)}:duration=first:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95:level=false[a]"
+        )
+    return ";".join(chains)
+
+
 def add_audio_to_video(
         video_path: Path,
         voice_path: Path,
         music_path: Path | None,
         output_path: Path,
         micro_sfx_times: list[float] | None = None,
+        ambient_path: Path | None = None,
+        transition_sfx_events: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Mix narration with optional intro ambience/music, using finite audio streams.
-
-    Do not use apad here. In real projects the source video can contain an AAC track
-    with awkward EOF/timestamps; padded inputs combined with amix=duration=longest
-    caused FFmpeg to write every video frame, then wait indefinitely for audio EOF.
-    The narration is the first amix input and determines the mixed-audio duration.
-    """
+    """Mix narration, intro ambience, optional music and context ambience on the exact video clock."""
     video_duration = get_duration(video_path)
     if video_duration is None:
         log.error("[Audio Mix] Не удалось определить длительность видео: %s", video_path)
         return False
 
+    duration = f"{float(video_duration):.6f}"
     voice_gain = float(VOICE_VOLUME_GAIN)
-    duration = f"{video_duration:.3f}"
-    use_music = bool(music_path and music_path.exists() and ENABLE_BACKGROUND_MUSIC)
-    has_source_audio = has_audio_stream(video_path)
-    log.info(
-        "🔊 [Audio Mix] Intro/environment audio=%s at gain=%.3f (peak limit=%.2f) | narration gain=%.3f | background music=%s",
-        "ON" if has_source_audio else "OFF", FLOW_INTRO_AUDIO_GAIN, FLOW_INTRO_AUDIO_PEAK_LIMIT,
-        voice_gain, "ON" if use_music else "OFF",
+    use_music = bool(music_path and music_path.is_file() and ENABLE_BACKGROUND_MUSIC)
+    use_ambient = bool(
+        ambient_path and Path(ambient_path).is_file()
+        and ENABLE_CONTEXT_AMBIENT and not ENABLE_BACKGROUND_MUSIC
     )
+    has_source_audio = has_audio_stream(video_path)
     temp = output_path.with_suffix(".audio_temp.mp4")
+    input_args = [FFMPEG_BIN, "-y", "-i", str(video_path), "-i", str(voice_path)]
+    next_input = 2
+    music_input = None
+    ambient_input = None
+    if use_music:
+        music_input = next_input
+        input_args.extend(["-i", str(music_path)])
+        next_input += 1
+    if use_ambient:
+        ambient_input = next_input
+        input_args.extend(["-i", str(ambient_path)])
+        next_input += 1
 
-    # Every input is trimmed and has its timestamps rebased. No apad is used.
-    # amix duration=first makes the narration stream (listed first) the finite EOF.
-    voice_chain = f"[1:a]volume={voice_gain},atrim=duration={duration},asetpts=PTS-STARTPTS[voice]"
-    if has_source_audio and use_music:
-        music_gain = round(random.uniform(*MUSIC_VOLUME_RANGE), 3)
-        filter_complex = (
-            f"[0:a]highpass=f=100,lowpass=f=4200,volume={FLOW_INTRO_AUDIO_GAIN},acompressor=threshold=0.12:ratio=5:attack=10:release=220,alimiter=limit={FLOW_INTRO_AUDIO_PEAK_LIMIT}:level=false,atrim=duration={duration},asetpts=PTS-STARTPTS[amb];"
-            f"{voice_chain};"
-            f"[2:a]volume={music_gain},atrim=duration={duration},asetpts=PTS-STARTPTS[music];"
-            "[voice][amb][music]amix=inputs=3:duration=first:normalize=0:dropout_transition=0[a]"
-        )
-        cmd = [
-            "ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
-            "-i", str(music_path), "-filter_complex", filter_complex,
-            "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
-            "-ar", "44100", "-b:a", "192k", "-ac", "2", "-t", duration, "-shortest",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", *FFMPEG_CLEAN_META_AV, str(temp),
-        ]
-    elif has_source_audio:
-        filter_complex = (
-            f"[0:a]highpass=f=100,lowpass=f=4200,volume={FLOW_INTRO_AUDIO_GAIN},acompressor=threshold=0.12:ratio=5:attack=10:release=220,alimiter=limit={FLOW_INTRO_AUDIO_PEAK_LIMIT}:level=false,atrim=duration={duration},asetpts=PTS-STARTPTS[amb];"
-            f"{voice_chain};"
-            "[voice][amb]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[a]"
-        )
-        cmd = [
-            "ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
-            "-filter_complex", filter_complex,
-            "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
-            "-ar", "44100", "-b:a", "192k", "-ac", "2", "-t", duration, "-shortest",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", *FFMPEG_CLEAN_META_AV, str(temp),
-        ]
-    elif use_music:
-        music_gain = round(random.uniform(*MUSIC_VOLUME_RANGE), 3)
-        filter_complex = (
-            f"{voice_chain};"
-            f"[2:a]volume={music_gain},atrim=duration={duration},asetpts=PTS-STARTPTS[music];"
-            "[voice][music]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[a]"
-        )
-        cmd = [
-            "ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
-            "-i", str(music_path), "-filter_complex", filter_complex,
-            "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
-            "-ar", "44100", "-b:a", "192k", "-ac", "2", "-t", duration, "-shortest",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", *FFMPEG_CLEAN_META_AV, str(temp),
-        ]
-    else:
-        filter_complex = voice_chain
-        cmd = [
-            "ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
-            "-filter_complex", filter_complex,
-            "-map", "0:v:0", "-map", "[voice]", "-c:v", "copy", "-c:a", "aac",
-            "-ar", "44100", "-b:a", "192k", "-ac", "2", "-t", duration, "-shortest",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", *FFMPEG_CLEAN_META_AV, str(temp),
-        ]
-
+    music_gain = round(random.uniform(*MUSIC_VOLUME_RANGE), 3) if music_input is not None else 0.20
+    filter_complex = build_audio_mix_filter(
+        float(video_duration), voice_gain, has_source_audio,
+        music_input_index=music_input, ambient_input_index=ambient_input,
+        music_gain=music_gain,
+    )
+    command = input_args + [
+        "-filter_complex", filter_complex,
+        "-map", "0:v:0", "-map", "[a]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-ar", "44100", "-ac", "2", "-t", duration,
+        *FFMPEG_CLEAN_META_AV, str(temp),
+    ]
     ffmpeg_log = output_path.with_suffix(".audio_mix_ffmpeg.log")
     started_at = time.monotonic()
     timeout_seconds = 900
     log.info(
-        "[Audio Mix] Запускаю FFmpeg: video=%s, voice=%s, duration=%.1f s, timeout=%s s; finite amix/no apad",
-        video_path.name, voice_path.name, video_duration, timeout_seconds,
+        "[Audio Mix] video=%.3fs | voice_gain=%.3f | intro_ambience=%s | background_music=%s | context_ambient=%s | ducking=%s",
+        video_duration, voice_gain, bool(has_source_audio), use_music, use_ambient, use_ambient,
     )
+    if use_ambient:
+        log.info(
+            "[Ambient] EQ=65Hz-7kHz, 2kHz=-3.5dB, gain=%.1fdB; "
+            "sidechaincompress threshold=0.015 ratio=4 attack=70ms release=500ms",
+            CONTEXT_AMBIENT_GAIN_DB,
+        )
     try:
+        temp.unlink(missing_ok=True)
         with ffmpeg_log.open("w", encoding="utf-8", errors="replace") as err_file:
             subprocess.run(
-                cmd,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=err_file,
+                command, check=True, stdout=subprocess.DEVNULL, stderr=err_file,
                 timeout=timeout_seconds,
             )
         if not temp.exists() or temp.stat().st_size < 100_000:
-            log.error("[Audio Mix] FFmpeg завершился, но временный MP4 отсутствует/слишком мал: %s", temp)
+            log.error("[Audio Mix] FFmpeg output is missing or too small: %s", temp)
             return False
-        if not ENABLE_BACKGROUND_MUSIC and ENABLE_MICRO_SFX and micro_sfx_times:
-            sfx_temp = output_path.with_name(output_path.stem + ".micro_sfx_mix.tmp.mp4")
-            try:
-                sfx_temp.unlink(missing_ok=True)
-            except OSError as cleanup_exc:
-                log.warning("[SFX] Could not clear stale temporary output; skipping accents: %s", cleanup_exc)
-            if apply_micro_sfx_to_video(temp, sfx_temp, micro_sfx_times, video_duration):
-                sfx_temp.replace(temp)
+
+        if transition_sfx_events:
+            sfx_temp = output_path.with_name(output_path.stem + ".transition_assets.tmp.mp4")
+            sfx_temp.unlink(missing_ok=True)
+            if apply_micro_sfx_to_video(
+                temp, sfx_temp, micro_sfx_times or [], video_duration,
+                asset_events=transition_sfx_events,
+            ):
+                os.replace(sfx_temp, temp)
             else:
-                log.warning("[SFX] Transition accents were not applied; narration/video master remains unchanged.")
+                log.warning("[SFX] Real transition SFX were not applied; narration/video master remains unchanged.")
+        elif not ENABLE_BACKGROUND_MUSIC and ENABLE_MICRO_SFX and micro_sfx_times:
+            sfx_temp = output_path.with_name(output_path.stem + ".micro_sfx_mix.tmp.mp4")
+            sfx_temp.unlink(missing_ok=True)
+            if apply_micro_sfx_to_video(temp, sfx_temp, micro_sfx_times, video_duration):
+                os.replace(sfx_temp, temp)
+            else:
+                log.warning("[SFX] Synthetic fallback accents were not applied; master remains unchanged.")
         elif ENABLE_BACKGROUND_MUSIC:
-            log.info("[SFX] 0 micro-accents: background music is configured ON")
-        else:
-            log.info("[SFX] 0 micro-accents: disabled or no eligible fadeblack transitions")
-        temp.replace(output_path)
+            log.info("[SFX] No local transition assets available; preserving the existing music-on SFX policy.")
+
+        os.replace(temp, output_path)
         elapsed = time.monotonic() - started_at
-        log.info("[Audio Mix] FFmpeg завершён за %.1f s; проверяю результат %s", elapsed, output_path.name)
         valid = is_valid_video(output_path)
         final_duration = get_duration(output_path) if valid else None
         av_delta = abs(float(final_duration) - float(video_duration)) if final_duration is not None else float("inf")
         log.info(
-            "[SFX] Final audio/video master A/V Timing=%s | video_clock=%.3fs | muxed_clock=%s | delta=%.3fs",
+            "[A/V Timing] Audio master %s | video_clock=%.3fs | muxed_clock=%s | delta=%.3fs | elapsed=%.1fs",
             "PASS" if valid and av_delta < 0.25 else "FAIL",
             video_duration,
             f"{final_duration:.3f}s" if final_duration is not None else "unknown",
-            av_delta,
+            av_delta, elapsed,
         )
-        if not valid or final_duration is None or av_delta >= 0.25:
-            log.error(
-                "[Audio Mix] Итоговый файл не прошёл проверку/тайминг: valid=%s duration=%s delta=%.3fs path=%s",
-                valid, final_duration, av_delta, output_path,
-            )
+        if not valid or final_duration is None or av_delta >= max(0.035, 1.0 / max(1, int(FPS))):
+            log.error("[Audio Mix] Output failed timing/validation: valid=%s duration=%s delta=%.3fs",
+                      valid, final_duration, av_delta)
             return False
         return True
     except subprocess.TimeoutExpired:
-        temp_size = 0
-        try:
-            temp_size = temp.stat().st_size if temp.exists() else 0
-        except OSError:
-            pass
-        log.exception(
-            "[Audio Mix] FFmpeg не завершился за %s s; temp_size=%.2f GiB; подробный лог: %s. "
-            "Временный файл оставлен для диагностики.",
-            timeout_seconds, temp_size / (1024 ** 3), ffmpeg_log,
-        )
+        log.exception("[Audio Mix] FFmpeg timeout after %ss; diagnostic log: %s", timeout_seconds, ffmpeg_log)
         return False
     except Exception:
-        log.exception("[Audio Mix] Ошибка FFmpeg. Подробности в %s", ffmpeg_log)
+        log.exception("[Audio Mix] FFmpeg error. Diagnostic log: %s", ffmpeg_log)
         try:
             temp.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
         return False
+
 
 
 def ensure_final_full_hd(video_path: Path) -> bool:
@@ -16758,6 +17487,16 @@ def _stage_subtitle_file_for_ffmpeg(subtitle_file: Path) -> Path:
     raise RuntimeError(f"Не удалось создать временную копию ASS без апострофов: {last_error}")
 
 
+def build_unified_look_filter(visual_style_id: str | None = None) -> str:
+    """Return one subtle style-aware finishing filter, deliberately placed before ASS subtitles."""
+    if not ENABLE_UNIFIED_LOOK_PASS:
+        return ""
+    style = normalize_visual_style(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    if style in {"comic_explainer", "cartoon_2d"}:
+        return "eq=contrast=1.015:saturation=1.0"
+    return "eq=contrast=1.02:saturation=0.98,noise=alls=3:allf=t+u"
+
+
 def add_subtitles_to_video(
         video_path: Path,
         subtitle_file: Path,
@@ -16798,7 +17537,13 @@ def add_subtitles_to_video(
             "PrimaryColour=&H00FFFFFF,OutlineColour=&HCC101010,BackColour=&H50000000,"
             "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
         )
-        vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
+        subtitle_vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
+        look_filter = build_unified_look_filter(visual_style_id)
+        vf = f"{look_filter},{subtitle_vf}" if look_filter else subtitle_vf
+        log.info(
+            "[Unified Look Pass] enabled=%s | style=%s | before_ass=%s | filter=%s",
+            ENABLE_UNIFIED_LOOK_PASS, normalize_visual_style(visual_style_id), True, look_filter or "OFF",
+        )
         if False and chapter_cards:
             chapter_ass_path = output_dir / f".{video_name}.chapter_cards.ass"
             if _write_chapter_ass_file(chapter_ass_path, chapter_cards, visual_style_id):
@@ -19479,6 +20224,20 @@ async def process_project(
             main_clips=main_clips,
             audio_duration=float(audio_duration),
         ) if ENABLE_MICRO_SFX else []
+        sfx_event_records = build_transition_sfx_event_records(
+            intro_duration=float(intro_duration or 0.0),
+            intro_enabled=bool(state.data.get("intro", {}).get("done")),
+            main_clips=main_clips,
+            audio_duration=float(audio_duration),
+        ) if ENABLE_MICRO_SFX else []
+        sfx_asset_events = select_transition_sfx_assets(
+            sfx_event_records, AUDIO_ASSETS_DIR, project_key=folder.name,
+        ) if ENABLE_MICRO_SFX else []
+        ambient_path = prepare_context_ambient_track(
+            state, folder.name, analysis.get("context", {}), full_transcription or text_content, float(audio_duration),
+            assets_dir=AUDIO_ASSETS_DIR,
+        )
+        ambient_state = state.data.get("audio_mix", {}) if isinstance(state.data.get("audio_mix"), dict) else {}
         stage4_signature_payload = {
             "timeline": timeline_signature,
             "chapters": chapter_plan,
@@ -19489,7 +20248,14 @@ async def process_project(
             "sfx_gain": float(MICRO_SFX_GAIN),
             "sfx_frequency": int(MICRO_SFX_FREQUENCY),
             "sfx_duration": float(MICRO_SFX_DURATION),
+            "sfx_asset_version": TRANSITION_SFX_ASSET_VERSION,
+            "sfx_asset_events": transition_sfx_asset_signature(sfx_asset_events),
             "music_enabled": bool(ENABLE_BACKGROUND_MUSIC),
+            "ambient_enabled": bool(ENABLE_CONTEXT_AMBIENT and not ENABLE_BACKGROUND_MUSIC and ambient_path),
+            "ambient_version": CONTEXT_AMBIENT_VERSION,
+            "ambient_category": ambient_state.get("context_ambient_category", ""),
+            "ambient_file": Path(str(ambient_state.get("context_ambient_file", ""))).name,
+            "ambient_output": Path(str(ambient_path)).name if ambient_path else "",
         }
         stage4_signature = hashlib.sha256(
             json.dumps(stage4_signature_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -19517,6 +20283,8 @@ async def process_project(
         state.data["chapters"] = chapter_plan
         state.data["chapter_plan_signature"] = stage4_signature
         state.data["micro_sfx_events"] = sfx_events
+        state.data["micro_sfx_asset_events"] = sfx_asset_events
+        state.data["context_ambient_track"] = str(ambient_path) if ambient_path else ""
         state.data["stage4_version"] = STAGE4_VERSION
         state.data["stage4_signature"] = stage4_signature
         if chapter_plan:
@@ -19532,6 +20300,14 @@ async def process_project(
             len(sfx_events), ENABLE_MICRO_SFX, MICRO_SFX_GAIN,
             "ON" if ENABLE_BACKGROUND_MUSIC else "OFF",
         )
+        if sfx_asset_events:
+            log.info(
+                "[SFX Assets] Using %s local transition MP3 files at %.1fdB: %s",
+                len(sfx_asset_events), TRANSITION_SFX_GAIN_DB,
+                ", ".join(Path(str(item["asset"])).name for item in sfx_asset_events),
+            )
+        elif ENABLE_MICRO_SFX:
+            log.info("[SFX Assets] No usable local SFX assets; existing synthetic pulse fallback remains available.")
         state.save()
 
         if (
@@ -19723,9 +20499,12 @@ async def process_project(
                 defer_character_locks=True,
             )
 
-        planned_zoom_dirs: list[str] = []
+        planned_zoom_dirs: list[str | None] = []
         zoom_history: list[str] = []
         for zoom_idx, zoom_record in enumerate(state.data["main_clips"]):
+            if str(zoom_record.get("media_type", "image")).casefold() == "video":
+                planned_zoom_dirs.append(None)
+                continue
             zoom_plan = state.data.get("scene_plan", [])[zoom_idx] if zoom_idx < len(
                 state.data.get("scene_plan", [])) else ""
             zoom_image = Path(str(zoom_record.get("image_path", "")))
@@ -19752,7 +20531,26 @@ async def process_project(
         prev_motion_modes: list[str] = []
         prev_pan_dirs: list[str] = []
         last_scene_image_path: Path | None = None
-        for idx, record in enumerate(state.data["main_clips"]):
+        video_batch_indices, image_batch_indices = build_media_generation_order(state.data["main_clips"])
+        generation_order = list(video_batch_indices) + list(image_batch_indices)
+        video_batch_count = len(video_batch_indices)
+        image_phase_sorted = False
+        generation_position = 0
+        log.info(
+            "[Media Batching] Phase 1 video scenes=%s | Phase 2 image scenes=%s | timeline indices remain 1..%s",
+            len(video_batch_indices), len(image_batch_indices), len(state.data["main_clips"]),
+        )
+        while generation_position < len(generation_order):
+            if generation_position >= video_batch_count and not image_phase_sorted:
+                generation_order[video_batch_count:] = sorted(set(generation_order[video_batch_count:]))
+                image_phase_sorted = True
+                log.info(
+                    "[Media Batching] Starting continuous Image batch: %s scenes (including any Veo fallbacks)",
+                    len(generation_order) - video_batch_count,
+                )
+            idx = generation_order[generation_position]
+            generation_position += 1
+            record = state.data["main_clips"][idx]
             previous_image_for_scene = last_scene_image_path
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
@@ -19911,6 +20709,13 @@ async def process_project(
                     raw_video.unlink(missing_ok=True)
                     output_path.unlink(missing_ok=True)
                     state.save()
+                    if idx not in generation_order[video_batch_count:]:
+                        generation_order.append(idx)
+                    log.info(
+                        "[Media Batching] Veo scene %s queued into the Image batch after video fallback",
+                        idx + 1,
+                    )
+                    continue
             image_path = Path(record["image_path"])
             scene_plan_for_effect = (
                 state.data.get("scene_plan", [])[idx]
@@ -20082,8 +20887,11 @@ async def process_project(
 
             # Start at most one prompt ahead. Only prefetch when the upcoming scene
             # actually needs a new still and its saved prompt is absent/obsolete.
-            next_idx = idx + 1
-            if next_idx < len(state.data["main_clips"]) and next_idx not in prompt_prefetch_tasks:
+            next_idx = next((
+                candidate for candidate in generation_order[generation_position:]
+                if str(state.data["main_clips"][candidate].get("media_type", "image")).casefold() == "image"
+            ), None)
+            if next_idx is not None and next_idx not in prompt_prefetch_tasks:
                 next_record = state.data["main_clips"][next_idx]
                 next_saved_prompt = str(next_record.get("prompt", "") or "").strip()
                 next_lower = next_saved_prompt.casefold()
@@ -20333,6 +21141,17 @@ async def process_project(
                 beat_time_offset=beat_time_offset,
                 prev_pan_dirs=prev_pan_dirs,
             )
+            try:
+                with Image.open(image_path) as cutin_source_image:
+                    cutin_width, cutin_height = cutin_source_image.size
+            except Exception:
+                cutin_width, cutin_height = 0, 0
+            cutin_plan = build_slide_cutin_plan(
+                cutin_width, cutin_height, scene_duration, beat_time_offset,
+                idx + 1, project_key=folder.name, enabled=ENABLE_SLIDE_CUTIN, fps=FPS,
+            )
+            record["parallax_cut_in"] = bool(cutin_plan.get("enabled"))
+            record["parallax_cut_in_split"] = cutin_plan.get("split_seconds")
             motion_mode = str(motion_choice.get("motion_mode", "cinematic_breath"))
             record["parallax_motion_mode"] = motion_mode
             if motion_mode == "comic_panel_pop" and idx > 0:
@@ -20360,20 +21179,13 @@ async def process_project(
             )
             use_parallax_for_scene = bool(parallax_available)
             if parallax_available:
-                if motion_mode == "two_phase_beat":
-                    log.info(
-                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | beat=%.2fs | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
-                        idx + 1, living_reason, motion_profile, motion_mode, beat_for_log,
-                        zoom_dir, zoom_amount * 100, pan_dir, parallax_strength,
-                        turn_strength, turn_direction,
-                    )
-                else:
-                    log.info(
-                        "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f",
-                        idx + 1, living_reason, motion_profile, motion_mode, zoom_dir,
-                        zoom_amount * 100, pan_dir, parallax_strength,
-                        turn_strength, turn_direction,
-                    )
+                log.info(
+                    "🎚️ [Parallax] Scene %s: %s | profile=%s | mode=%s | zoom=%s %.0f%% | pan=%s | depth=%.2f | turn=%.2f dir=%+.0f | cut_in=%s%s",
+                    idx + 1, living_reason, motion_profile, motion_mode, zoom_dir,
+                    zoom_amount * 100, pan_dir, parallax_strength, turn_strength, turn_direction,
+                    "yes" if cutin_plan.get("enabled") else "no",
+                    f" (split={float(cutin_plan.get('split_seconds') or 0.0):.3f}s)" if cutin_plan.get("enabled") else "",
+                )
             rendered_ok = False
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
             if use_parallax_for_scene:
@@ -20399,6 +21211,11 @@ async def process_project(
                     prev_image_path=previous_image_path,
                     beat_time_offset=beat_time_offset,
                     motion_seed=int(motion_choice.get("motion_seed", 0)),
+                    cut_in_enabled=bool(cutin_plan.get("enabled")),
+                    cut_in_split_seconds=cutin_plan.get("split_seconds"),
+                    cut_in_zoom_factor=float(cutin_plan.get("zoom_factor", 1.28)),
+                    cut_in_focus_x=float(cutin_plan.get("focus_x", 0.62)),
+                    cut_in_focus_y=float(cutin_plan.get("focus_y", 0.43)),
                 )
                 future = parallax_executor.submit(
                     _render_scene_parallax_task, task, parallax_cancel_event
@@ -20689,6 +21506,8 @@ async def process_project(
             if not add_audio_to_video(
                     no_audio, audio_path, music, with_audio,
                     micro_sfx_times=sfx_events,
+                    ambient_path=ambient_path,
+                    transition_sfx_events=sfx_asset_events,
             ):
                 raise RuntimeError("Audio mix failed")
 

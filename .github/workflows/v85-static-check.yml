@@ -108,7 +108,10 @@ jobs:
           corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
           assert corrected == "Матео Сан-Херонимо", corrected
 
-          assert 'PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"' in source
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"',
+          ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
                          "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
