@@ -11111,13 +11111,13 @@ class FlowController:
                     const style = getComputedStyle(el);
                     if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
                     const rect = el.getBoundingClientRect();
-                    // Keep only actual result tiles in Flow's left media gallery.
-                    // The Agent sidebar also displays a small copy/preview of the same
-                    // generated image; accepting it makes the right-click hit the browser's
-                    // native image menu instead of Flow's download menu. The previous
-                    // working detector used x <= 650 and at least 200x100 CSS pixels.
+                    // Detect both large gallery results and large images inside an Agent assistant response.
+                    // User prompt/attachment bubbles were excluded above; the full-DOM baseline also
+                    // excludes unchanged reference previews by URL.
                     const galleryRightEdge = Math.min(650, vw * 0.64);
-                    if (rect.width < 200 || rect.height < 100 || rect.x < -10 || rect.x > galleryRightEdge || rect.width > vw * 0.92) continue;
+                    const inAgentResponse = !!el.closest('[data-message-author-role="assistant"], [data-testid*="assistant-message" i], [class*="assistant-message" i], [class*="agent-response" i], [class*="agent-message" i]');
+                    if (rect.width < 200 || rect.height < 100 || rect.x < -10 ||
+                        (rect.x > galleryRightEdge && !inAgentResponse) || rect.width > vw * 0.92) continue;
                     const src = String(el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '').trim()
                         || String(el.getAttribute('srcset') || '').trim().split(',')[0].trim().split(/\\s+/)[0] || '';
                     if (!src) continue;
