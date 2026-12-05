@@ -596,10 +596,10 @@ def visual_style_description(media_kind: str = "image", style_id: str | None = N
             return "vibrant 2D graphic-novel thumbnail illustration, bold clean ink outlines, cel-shaded characters, saturated palette and strong focal composition"
         return core
     if media_kind == "video":
-        return "photorealistic live-action historical documentary cinematography, natural lighting and authentic textures"
+        return "photorealistic live-action cinematography with natural lighting and authentic textures, matching the supplied general_context and current narration"
     if media_kind == "thumbnail":
-        return "photorealistic historical documentary photography, clear focal subject and natural cinematic lighting"
-    return "photorealistic full-colour historical documentary photography, natural lifelike colours and authentic textures"
+        return "photorealistic full-colour photography, clear focal subject and natural cinematic lighting matching the supplied general_context and current narration"
+    return "photorealistic full-colour photography, natural lifelike colours and authentic textures matching the supplied general_context and current narration"
 
 
 def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -> str:
@@ -649,7 +649,7 @@ def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -
                     "not 3D/CGI, not anime or manga. STRICTLY flat 2D hand-drawn / cel-shaded comic illustration with crisp ink outlines; NEVER 3D CGI, NEVER Pixar/Disney 3D render, NEVER volumetric plastic 3D shading."
                     + extra)
     if media_kind == "video":
-        return "- VISUAL STYLE: photorealistic live-action historical documentary cinematography, natural lighting and authentic textures; no illustration, painting, CGI or cartoon style."
+        return "- VISUAL STYLE: photorealistic live-action cinematography with natural lighting and authentic textures, matching the supplied general_context and current narration; no illustration, painting, CGI or cartoon style."
     return "- VISUAL STYLE: photorealistic full-colour historical documentary photography, natural lifelike colours, realistic textures and believable anatomy; no illustration, painting, CGI or cartoon style."
 
 
@@ -4012,7 +4012,7 @@ def analyze_context(transcription: str) -> dict[str, Any]:
     is not valid JSON, allowing the pipeline to use its existing fallbacks.
     """
     prompt = f"""
-Extract realistic documentary setting information from the story.
+Extract visual setting information from the story for consistent scene generation.
 Return ONLY valid JSON with these keys:
 {{
   "setting": "specific place and environmental details",
@@ -6777,7 +6777,7 @@ Return ONLY the final video prompt, 70-120 words.
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
-        f"{plan_entry}. Period-appropriate lighting, story-accurate subjects, "
+        f"{plan_entry}. Lighting appropriate to the supplied general_context and narration, story-accurate subjects, "
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
     )
@@ -6813,7 +6813,7 @@ def generate_image_prompt(
 
     prompt = f"""
 ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
-You are a historical visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
+You are a visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
 Create one coherent image for the CURRENT STORY SEGMENT.
 
 GLOBAL CHARACTER CONTINUITY:
