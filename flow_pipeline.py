@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-05-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V84-UNIVERSAL-FLOW-STYLE-SFX"
+PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -3715,7 +3715,18 @@ def proofread_whisper_segments(
                 old_joined[0] == new_joined[0] or old_joined[-1] == new_joined[-1]
             ))
             short_preposition_merge = surrounded_by_equal and (shared_substring or edge_match)
-        threshold = 0.62 if short_preposition_merge else 0.82
+        proper_name_anchor = False
+        if i2 - i1 == 1 and j2 - j1 == 1:
+            source_name = src_slice[0][1]
+            whisper_name = targets[0]["raw"]
+            anchored_left = opcode_index > 0 and opcodes[opcode_index - 1][0] == "equal"
+            anchored_right = opcode_index + 1 < len(opcodes) and opcodes[opcode_index + 1][0] == "equal"
+            near_spelling = (
+                len(source_name) >= 5 and len(whisper_name) >= 5
+                and difflib.SequenceMatcher(None, whisper_name.casefold(), source_name.casefold(), autojunk=False).ratio() >= 0.72
+            )
+            proper_name_anchor = bool(source_name[:1].isupper() and whisper_name[:1].isupper()) and (anchored_left or anchored_right) and near_spelling
+        threshold = 0.62 if short_preposition_merge else (0.72 if proper_name_anchor else 0.82)
         if similarity < threshold or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
             continue
 
@@ -3765,6 +3776,41 @@ def proofread_whisper_segments(
             )
         changed_segments.add(segment_index)
         token_edits += 1
+
+    # Reconcile a conflicting final punctuation mark only for lexically aligned
+    # tokens. This changes text only and never touches word or segment timestamps.
+    source_matches = list(token_pattern.finditer(str(source_text or "")))
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag not in {"equal", "replace"} or i2 - i1 != j2 - j1:
+            continue
+        if tag == "replace" and i2 - i1 != 1:
+            continue
+        for source_index, whisper_index in zip(range(i1, i2), range(j1, j2)):
+            if source_index >= len(source_matches):
+                continue
+            source_match = source_matches[source_index]
+            gap_end = source_matches[source_index + 1].start() if source_index + 1 < len(source_matches) else len(str(source_text or ""))
+            source_gap = str(source_text or "")[source_match.end():gap_end]
+            source_mark_match = re.search(r"([.!?…])\s*$", source_gap)
+            if not source_mark_match:
+                continue
+            source_mark = source_mark_match.group(1)
+            target = whisper_tokens[whisper_index]
+            if target["word_index"] is not None:
+                word_item = corrected[target["segment"]]["words"][target["word_index"]]
+                current_word = str(word_item.get("word", "") or "")
+                target_mark_match = re.search(r"([.!?…])\s*$", current_word)
+                if target_mark_match and target_mark_match.group(1) != source_mark:
+                    mark_pos = target_mark_match.start(1)
+                    word_edits.setdefault((target["segment"], target["word_index"]), []).append((mark_pos, mark_pos + 1, source_mark))
+                    changed_segments.add(target["segment"])
+            else:
+                current_text = str(corrected[target["segment"]].get("text", "") or "")
+                target_mark_match = re.search(r"([.!?…])\s*$", current_text)
+                if target_mark_match and target_mark_match.group(1) != source_mark:
+                    mark_pos = target_mark_match.start(1)
+                    text_edits.setdefault(target["segment"], []).append((mark_pos, mark_pos + 1, source_mark))
+                    changed_segments.add(target["segment"])
 
     for (segment_index, word_index), edits_for_word in word_edits.items():
         w_text = str(corrected[segment_index]["words"][word_index].get("word", "") or "")
@@ -4175,9 +4221,12 @@ Return ONLY valid JSON with this schema:
 }}
 
 Rules:
+- Include only real, recurring story participants: concrete people with a role/name who take part in narrated events, and recurring animals that genuinely act within the story. A narrator's rhetorical "I/we/you" used only to address the audience, invite the viewer along, introduce a topic, or say "let us begin" is NOT a character and must never create a presenter/host.
+- Distinguish a real first-person life/story from impersonal documentary, educational, science, history, nature, review, relaxation or sleep narration. A first-person narrator is a protagonist only when the narrator personally experiences concrete events, performs actions, makes decisions, interacts with others, or recounts their own lived experience. Rhetorical audience-facing pronouns alone are not evidence of a character.
+- If the script contains no actual recurring story participant, return exactly {{"version": 5, "characters": []}}. Do not invent a host, presenter, anonymous expert or person silently facing the camera. Empty character_bible is the correct result for impersonal narration.
 - Include up to 8 important recurring named people and up to 3 important recurring animals. Include children with their actual story age; do not age them up. Include pregnant adult characters when story-relevant and explicitly stated; preserve pregnancy as a temporary story state without adding medical assumptions. Animals are characters too.
-- Identify the single central PROTAGONIST explicitly with narrative_role="protagonist". If the story is narrated in first person, identify the narrator/"I" as the protagonist even if the script never gives that person a proper name. In that case include a character entry named "The Narrator" or a concise role-based name, and add grounded aliases for the narrator's specific occupation/role used in visuals (e.g. "the young mechanic" only if the story supports it). Do not create a narrator if the story is actually about a different central person.
-- Use narrative_role="narrator" only when the first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
+- Identify a central PROTAGONIST only when a real story participant exists. For a genuine first-person personal story, include the narrator as protagonist even without a proper name, grounded in their concrete lived actions/events. Never infer a protagonist from rhetorical "we", "I", or "you" addressed to viewers.
+- Use narrative_role="narrator" only when a real first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
 - Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
 - AGE IS A HARD IDENTITY LOCK: write an explicit numeric age or narrow range and concrete age-appropriate build in age_or_stage, build_or_body and continuity_lock. For a child, state e.g. "11–12-year-old boy, narrow childlike shoulders, youthful face, never a young adult"; never age a child into an adult-looking body.
@@ -4211,8 +4260,33 @@ STORY:
     entries = data.get("characters", []) if isinstance(data, dict) else []
     if not isinstance(entries, list):
         entries = []
+    # Remove a model-invented presenter when first-person wording is only rhetorical.
+    if entries:
+        rhetorical_only = bool(re.search(
+            r"(?is)\b(?:today\s+we\s+(?:will|are)|let(?:'s| us)\s+begin|join\s+me|i\s+invite\s+you|today\s+i\s+will\s+show)\b|"
+            r"(?:сегодня\s+мы\s+(?:отправимся|поговорим|узнаем)|приглашаю\s+вас|давайте\s+(?:начнём|начнем|посмотрим|разберёмся))",
+            str(transcription or "")
+        ))
+        lived_first_person = bool(re.search(
+            r"(?is)\b(?:i|we)\s+(?:was|were|have|had|am|remember|remembered|grew|became|spent|went|saw|lived|worked|met|found|lost|experienced|entered|left|carried|decided|[a-z]+ed)\b|"
+            r"(?:я\s+(?:был|была|родился|родилась|вырос|выросла|помню|помнил|помнила|жил|жила|пошёл|пошла|увидел|увидела|встретил|встретила|работал|работала|нашёл|нашла|потерял|потеряла|решил|решила|вошёл|вошла|\w+(?:л|ла|ли|лся|лась))|мы\s+(?:были|жили|пошли|увидели|встретили|работали|нашли|\w+(?:ли|лись)))",
+            str(transcription or "")
+        ))
+        if rhetorical_only and not lived_first_person:
+            entries = [
+                entry for entry in entries
+                if isinstance(entry, dict)
+                and not (
+                    str(entry.get("name", "")).strip().casefold()
+                    in {"the narrator", "narrator", "ведущий", "рассказчик", "host", "presenter"}
+                    or (
+                        str(entry.get("narrative_role", "")).strip().casefold() == "narrator"
+                        and not str(entry.get("name", "")).strip()
+                    )
+                )
+            ]
     if not entries:
-        log.error("[Character Bible] No valid characters after 3 attempts: %s", parse_error)
+        log.info("[Character Bible] No recurring story characters; using an empty character bible.")
     try:
         cleaned = []
         for entry in entries:
@@ -5947,7 +6021,7 @@ def generate_intro_storyboard_gemini(
     ) or "Story-accurate figures in attire matching the supplied general_context."
 
     setting = json.dumps(context or {}, ensure_ascii=False)
-    visual_language = narration_language_name(target_lang)
+    visual_language = "the narration language" if str(target_lang).casefold() == "auto" else narration_language_name(target_lang)
     shot_count = len(timed_windows) if isinstance(timed_windows, list) and timed_windows else INTRO_SHOT_COUNT
     windows = timed_windows if isinstance(timed_windows, list) and len(timed_windows) == shot_count else []
     if windows:
@@ -6000,6 +6074,7 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 
 RULES:
 {visual_style_rules("video")}
+{universal_visual_guardrails(target_lang, "ANY")}
 - Match the exact period, location, environment, wardrobe and atmosphere established by general_context and the opening narration; do not assume a historical setting.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light; do not contradict explicit day/night or lighting cues.
@@ -6010,7 +6085,7 @@ RULES:
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Preserve the exact character_bible base wardrobe/equipment throughout the continuous event. Change it only when the CURRENT narration explicitly describes the clothing/equipment change.
 - Motion is continuous, restrained, and physically coherent while the selected painted/illustrated/photographic medium remains unchanged throughout all frames.
 - Respect each named character's canonical age. Children may appear only when the story calls for them and only in ordinary, safe, non-graphic scenes; never age them up or down. No text overlays, subtitles, logos, watermarks, decorative borders, or letterboxing.
-- If physical writing is genuinely needed inside the depicted scene (for example a sign, notice, paper, or shop sign), any readable wording must be in {visual_language}, the same language as the narration; never default to English. If not needed, show no readable writing.
+- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in {visual_language}, the narration language. Otherwise show blank surfaces or non-text visual marks.
 - General-audience visual safety: never depict a person harming an animal, a visibly suffering or severely emaciated animal, blood, open wounds, graphic injury, or death. If such topics appear in the narration, show a calm recovery/rescue/veterinary-care alternative or a neutral setting; do not depict the harmful act.
 - No graphic violence, cruelty, or sensationalized suffering.
 - AUDIO: ONLY very soft natural location ambience (gentle wind, footsteps, fabric movement, room tone, mild weather). Absolutely NO dialogue, voice-over, music, melody, humming, whistling, shrill bird calls, squeals, screeches, metallic squeaks, sharp whooshes, sudden stingers, abrupt impacts, or piercing high tones. Keep ambience smooth and quiet; prefer near-silence to harsh or unnatural sound.
@@ -6452,6 +6527,40 @@ def _scene_plan_recovery_wait(attempt_number: int) -> tuple[float | None, str]:
     return max(backoff, resource_wait), detail
 
 
+def universal_visual_guardrails(target_lang: str = "ru", cast_mode: str = "NONE") -> str:
+    """Shared niche-neutral visual constraints for every generated shot."""
+    visual_language = narration_language_name(target_lang)
+    cast = str(cast_mode or "NONE").strip().upper()
+    cast_none_rule = (
+        "- CAST=NONE / DOCUMENTARY VOICEOVER: do not show a person silently staring "
+        "directly into the camera with a closed mouth; keep the frame focused on the "
+        "narration-relevant subject, environment, object, process or visual metaphor.\n"
+        if cast == "NONE" else ""
+    )
+    return (
+        "UNIVERSAL VISUAL GUARDRAILS (apply in every style and subject area):\n"
+        "STRICTLY NO TEXT LABELS, NO CALLOUTS, NO CAPTIONS, NO UI WORDS, "
+        "NO LOGOS/EMBLEMS on infographics, screens, gauges, documents, or equipment. "
+        "Do not draw arrows with explanatory labels, chart legends, annotations, "
+        "pseudo-writing, fake lettering or brand marks. If scale, comparison, a graph "
+        "or instrument reading matters, communicate it only with clean silhouettes, "
+        "unlabeled geometric scales, luminous lines/contours and abstract indicators "
+        "without letters or words. Readable text is permitted only in the rare case "
+        "where the narration literally quotes a short inscription of 1–2 words; then "
+        "reproduce only that exact wording in " + visual_language + ", never invent "
+        "labels for diagrams or interfaces.\n"
+        "DARK / NIGHT SCENES: even when darkness, night, fading light or an enclosed "
+        "space is described, never use a pitch-black or nearly blank dark frame; "
+        "maintain a readable composition with visible silhouettes, subtle rim light, "
+        "atmospheric shafts, dust/particles, reflections or natural low-light accents "
+        "so visual detail remains legible throughout the shot.\n"
+        "PHYSICAL PLAUSIBILITY: objects, clothing, props and equipment must be "
+        "physically coherent and appropriate to the depicted environment; avoid "
+        "surreal hybrid objects and gear that does not belong in the shown setting.\n"
+        + cast_none_rule
+    )
+
+
 def generate_scene_plan(
         all_segments_text: list[str],
         scene_contexts: list[dict[str, str]] | None = None,
@@ -6515,6 +6624,7 @@ DIRECTORIAL PRIORITIES:
 8. Keep every line compact: one clip ID, one CAST marker, and one concrete sentence. Do not add headings, explanations, summaries, JSON, or markdown fences.
 
 {visual_style_rules("image")}
+{universal_visual_guardrails("auto", "ANY")}
 
 CLIPS:
 {chr(10).join(blocks)}
@@ -6740,6 +6850,7 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("video")}
+{universal_visual_guardrails(target_lang, _scene_cast_mode(plan_entry))}
 - Keep colour, lighting, texture and motion consistent with the selected style.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
@@ -6755,7 +6866,7 @@ RULES:
 - Keep facial identity, wardrobe and environment coherent with the global context.
 - No split screen, no subtitles or graphic text overlays, no watermark, no logos, no borders, no letterboxing, no black bars, no film-strip edges, no date, no timecode, no decorative overlay.
 - If physical writing is essential within the scene, all readable wording must be in {visual_language}, the narration language; never default to English. Otherwise keep writing out of view.
-- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
+- Every screen, monitor, radar, chart, instrument, clock, timer, scoreboard and document must remain free of letters, pseudo-words, captions and fake digits by default. The only exception is the exact 1–2-word inscription literally quoted in the CURRENT narration; never label a diagram or interface. Use clean graphic lines, abstract glow or unlabeled scales.
 - AUDIO: preserve only subtle natural environmental ambience (wind, footsteps, fabric, wood creaks, rain, room tone) where appropriate. Absolutely no dialogue, conversations, spoken words, narrator, voice-over, singing, vocalizations, or music of any kind. No cinematic score or rhythmic soundtrack. Ambience must remain quiet and natural.
 - Do not switch visual styles mid-clip. Preserve the selected style consistently.
 
@@ -6840,6 +6951,7 @@ TEXT AFTER:
 
 RULES:
 {visual_style_rules("image")}
+{universal_visual_guardrails(target_lang, _scene_cast_mode(plan_entry))}
 - Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
@@ -6859,8 +6971,8 @@ RULES:
 - Strictly a single STILL image: DO NOT describe motion, seconds, or camera movement.
 - Absolutely no monochrome, grayscale, black-and-white, sepia, blue-tinted monochrome or desaturated film look.
 - Absolutely no black side bars, black top/bottom bars, borders, frames, film strips, sprocket holes, camera UI, timestamps, subtitles, or graphic text overlays.
-- If a physical sign, notice, label, paper, book, or screen is essential to the current scene, any readable text must be in {visual_language}, the narration language; never use English by default. If writing is not relevant, do not include readable words.
-- Unless readable text is explicitly required by the story, every screen, monitor, laboratory display, radar, chart, instrument, clock, stopwatch, timer and scoreboard MUST contain no readable letters, pseudo-words, text fragments, or fake digits/timers. Show clean graphic lines, abstract glow or unlabeled scales only, or keep the display out of focus/angled so no text is legible.
+- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in {visual_language}, the narration language. Otherwise show blank surfaces or non-text visual marks.
+- Every screen, monitor, radar, chart, instrument, clock, timer, scoreboard and document must remain free of letters, pseudo-words, captions and fake digits by default. The only exception is the exact 1–2-word inscription literally quoted in the CURRENT narration; never label a diagram or interface. Use clean graphic lines, abstract glow or unlabeled scales.
 - Do not add artificial film grain, vignette, borders, or faux archival treatment unless demanded by the selected style.
 - Do not switch visual styles within the project; follow the selected style consistently.
 
@@ -19057,33 +19169,14 @@ async def process_project(
                 and int(analysis.get("character_bible", {}).get("version", 0) or 0) >= 5
                 and analysis.get("character_bible_source_sha256") == story_source_sha256
                 and isinstance(bible_entries, list)
-                and bool(bible_entries)
                 and all(
             isinstance(item, dict) and bool(item.get("aliases")) and bool(item.get("narrative_role")) for item in
             bible_entries)
         )
         if not bible_is_current:
             bible = analyze_character_bible(text_content)
-            if not bible.get("characters"):
-                # Conservative fallback: preserve existing descriptions when the API
-                # is temporarily unavailable, then save them as a basic canonical bible.
-                fallback = analysis.get("characters", {}) if isinstance(analysis.get("characters", {}), dict) else {}
-                entries = []
-                for fallback_index, (name, description) in enumerate(list(fallback.items())[:8]):
-                    entries.append({
-                        "id": re.sub(r"[^A-Z0-9]+", "_", str(name).upper()).strip("_"),
-                        "name": str(name), "aliases": [str(name)], "kind": "human",
-                        "narrative_role": "protagonist" if fallback_index == 0 else "supporting",
-                        "visual_reference_priority": "primary" if fallback_index == 0 else "supporting",
-                        "age_or_stage": "follow story; keep unchanged",
-                        "face_or_head": "use the same face every time", "skin_tone_or_coat": "keep one consistent tone",
-                        "hair_or_mane": "keep the same colour and hairstyle", "eyes": "keep the same eye colour",
-                        "build_or_body": "keep the same body type",
-                        "wardrobe_or_equipment": "canonical base outfit/equipment, including colours, layers and accessories; change only when the current story explicitly describes a change",
-                        "distinctive_features": "do not invent new permanent marks",
-                        "continuity_lock": str(description)[:700],
-                    })
-                bible = {"version": 5, "characters": entries}
+            if not isinstance(bible.get("characters"), list):
+                bible["characters"] = []
             analysis["character_bible"] = bible
             analysis["character_bible_source_sha256"] = story_source_sha256
             log.info("[Character Bible] Сохранено постоянных персонажей: %s", len(bible.get("characters", [])))
@@ -19109,8 +19202,9 @@ async def process_project(
         )
         if canonical_map:
             analysis["characters"] = canonical_map
-        elif not analysis.get("characters"):
-            analysis["characters"] = analyze_characters(text_content)
+        else:
+            # An intentionally empty character bible means no on-screen presenter.
+            analysis["characters"] = {}
         analysis["done"] = True
         state.save()
         try:
