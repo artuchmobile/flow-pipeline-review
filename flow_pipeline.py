@@ -628,7 +628,7 @@ def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -
                     "subtle gradient accents, expressive but coherent faces, warm cinematic lighting and cool shadow separation, vivid balanced "
                     "colours, detailed-but-simplified backgrounds, strong readable silhouettes, medium/wide storytelling composition, full-bleed "
                     "landscape 16:9. Preserve the same character identity and art direction across scenes. Not photorealistic, not an oil painting, "
-                    "not 3D/CGI, not anime or manga." + extra)
+                    "not 3D/CGI, not anime or manga. STRICTLY flat 2D hand-drawn / cel-shaded comic illustration with crisp ink outlines; NEVER 3D CGI, NEVER Pixar/Disney 3D render, NEVER volumetric plastic 3D shading." + extra)
     if style == "cartoon_2d":
         if media_kind == "video":
             extra = (
@@ -646,7 +646,7 @@ def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -
                     "rich saturated but controlled colours, clear silhouettes, stylised yet coherent anatomy, expressive and recognisable "
                     "faces, consistent character design, layered illustrated backgrounds, full-bleed landscape 16:9 composition. Preserve each "
                     "character's canonical age, face shape, hair, skin tone and distinguishing features. Not photorealistic, not an oil painting, "
-                    "not 3D/CGI, not anime or manga."
+                    "not 3D/CGI, not anime or manga. STRICTLY flat 2D hand-drawn / cel-shaded comic illustration with crisp ink outlines; NEVER 3D CGI, NEVER Pixar/Disney 3D render, NEVER volumetric plastic 3D shading."
                     + extra)
     if media_kind == "video":
         return "- VISUAL STYLE: photorealistic live-action historical documentary cinematography, natural lighting and authentic textures; no illustration, painting, CGI or cartoon style."
@@ -5979,7 +5979,7 @@ Identify the concrete subject/action/place/object/relationship conveyed by that 
 If the excerpt is abstract, use a restrained visual metaphor that preserves its exact meaning; do not invent a separate event.
 If no words are spoken in a window, create only a quiet continuity shot consistent with the already established scene and do not introduce a new plot event.
 The eight clips must progress chronologically with the narration. Different compositions are welcome, but semantic accuracy is more important than visual variety.
-{contextual_visual_integrity_rules(context, None, target_lang, reference_attached=True)}
+{contextual_visual_integrity_rules(context, None, target_lang, reference_attached=False)}
 
 ERA & SETTING:
 {setting}
@@ -6007,7 +6007,7 @@ RULES:
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Match the period, location, environment, materials and technology in general_context exactly; use modern elements in modern settings and avoid anachronisms only when the supplied context establishes a non-modern setting.
-- Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Keep wardrobe consistent within a continuous moment; change clothing only when the narration, time jump, weather, location, or activity clearly calls for it.
+- Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Preserve the exact character_bible base wardrobe/equipment throughout the continuous event. Change it only when the CURRENT narration explicitly describes the clothing/equipment change.
 - Motion is continuous, restrained, and physically coherent while the selected painted/illustrated/photographic medium remains unchanged throughout all frames.
 - Respect each named character's canonical age. Children may appear only when the story calls for them and only in ordinary, safe, non-graphic scenes; never age them up or down. No text overlays, subtitles, logos, watermarks, decorative borders, or letterboxing.
 - If physical writing is genuinely needed inside the depicted scene (for example a sign, notice, paper, or shop sign), any readable wording must be in {visual_language}, the same language as the narration; never default to English. If not needed, show no readable writing.
@@ -6744,7 +6744,7 @@ RULES:
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
-- Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Use the listed outfit as the default, but follow explicit clothing changes and sensible changes required by the story's time, weather, location, or activity. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
+- Lock identity from the canonical bible: face shape, skin tone, hair colour/style, eyes, age, build, and permanent features must not drift. Preserve the exact canonical base wardrobe/equipment, including garment types, colours, layers and accessories. Change it only when the CURRENT narration explicitly describes a wardrobe/equipment change. Preserve the outfit across adjacent shots of the same event; do not vary it randomly.
 - Children/minors and pregnant adult women may appear when explicitly relevant to the current story beat. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind, blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - Only show subjects relevant to the current segment.
 - Never depict deliberate harm to animals, an animal in visible pain/distress, severe emaciation, blood, wounds, graphic injury, death, or any harmful act. If the story mentions these topics, show calm recovery, respectful non-graphic care, an uninjured animal in a safe place, neutral setting details, or a non-graphic aftermath.
@@ -8948,6 +8948,10 @@ def detect_flow_agent_quota_banner(raw_text: str, baseline_text: str = "") -> st
         ("reached the usage limit", "try again later"),
         ("you have reached your limit", "try again later"),
         ("you have reached the limit", "try again later"),
+        ("you ve reached your usage limit", "try again later"),
+        ("you ve reached your limit", "try again later"),
+        ("you ve reached the limit", "try again later"),
+        ("usage limit", "try again later"),
         ("has alcanzado el limite de uso", "vuelve a intentarlo mas tarde"),
         ("alcanzaste el limite de uso", "intentalo de nuevo mas tarde"),
         ("osiagnieto limitu uzycia", "sprobuj ponownie pozniej"),
@@ -11089,7 +11093,21 @@ class FlowController:
                 for (let index = 0; index < all.length; index++) {
                     const el = all[index];
                     // Uploaded reference previews in the user's prompt bubble are never generation results.
-                    if (el.closest('[data-message-author-role="user"], [data-testid*="user-message" i], [class*="user-message" i], [class*="prompt-bubble" i], [class*="user-prompt" i]')) continue;
+                    let ancestor = el, insideUserPrompt = false;
+                    for (let depth = 0; ancestor && depth < 9; depth++, ancestor = ancestor.parentElement) {
+                        const role = String(ancestor.getAttribute('data-message-author-role') || ancestor.getAttribute('role') || '');
+                        const clue = [
+                            ancestor.getAttribute('data-testid') || '',
+                            ancestor.getAttribute('aria-label') || '',
+                            typeof ancestor.className === 'string' ? ancestor.className : ''
+                        ].join(' ');
+                        if (/^(user|human)$/i.test(role) ||
+                            /user[-_ ]message|prompt[-_ ]bubble|user[-_ ]prompt|message[-_ ]user/i.test(clue)) {
+                            insideUserPrompt = true;
+                            break;
+                        }
+                    }
+                    if (insideUserPrompt) continue;
                     const style = getComputedStyle(el);
                     if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
                     const rect = el.getBoundingClientRect();
