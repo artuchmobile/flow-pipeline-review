@@ -5671,6 +5671,13 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
         delta = round(float(audio_duration) - float(expanded[-1]["end"]), 3)
         expanded[-1]["end"] = round(float(audio_duration), 3)
         expanded[-1]["duration"] = round(expanded[-1]["duration"] + delta, 3)
+    hard_cap_violations = [
+        (idx, round(float(item["end"]) - float(item["start"]), 3))
+        for idx, item in enumerate(expanded)
+        if float(item["end"]) - float(item["start"]) > 10.5
+    ]
+    if hard_cap_violations:
+        raise RuntimeError(f"[Veo Inserts] Timeline contains >10.5s scene after remainder merge: {hard_cap_violations[:12]}")
     final_indices = [i for i, clip in enumerate(expanded) if clip.get("media_type") == "video"]
     gaps = [b - a - 1 for a, b in zip(final_indices, final_indices[1:])]
     has_climax_pair = any(gap == 0 and 0.65 <= (a / max(1, len(expanded)-1)) <= 0.92
@@ -13288,6 +13295,8 @@ def fit_semantic_scene_count(
             if combined <= SLIDE_MAX_DUR + 0.05:
                 pause = float(result[i + 1].get("pause_before", 0.0) or 0.0)
                 candidates.append((pause, abs(combined - 8.5), i))
+        if not candidates:
+            break
         _, _, index = min(candidates)
         result[index]["end"] = result[index + 1]["end"]
         result[index]["_sentence_to"] = result[index + 1].get("_sentence_to")
@@ -19195,7 +19204,7 @@ async def process_project(
             fadeblack_allowed = scene_idx - last_fadeblack_scene >= 4 and next_start - last_fadeblack_time >= 50.0
             if bool(next_scene.get("scene_break", False)):
                 scene_break_count += 1
-            if bool(next_scene.get("scene_break", False)) and fadeblack_allowed:
+            if bool(next_scene.get("scene_break", False)):
                 scene_record["transition_out"] = "fadeblack"
                 scene_record["transition_dur"] = round(random.uniform(0.45, 0.50), 3)
                 last_fadeblack_scene = scene_idx
