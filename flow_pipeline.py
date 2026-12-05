@@ -5610,7 +5610,7 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             remainder_end = end
             next_record = main_clips[i + 1] if i + 1 < len(main_clips) else None
             if remainder_end - cut < 5.5:
-                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 22.0:
+                if next_record is None or i + 1 in selected or float(next_record["end"]) - cut > 10.5:
                     continue
                 remainder_end = float(next_record["end"])
                 merged_next_indices.add(i + 1)
@@ -5942,8 +5942,8 @@ You are an elite visual director working in this selected style: {visual_style_d
 Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
 Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
 
-OPENING 15-SECOND HOOK RULE:
-The first one or two clips (00:00–00:16) must immediately earn attention by visibly presenting the key person, animal, object, conflict, or striking contrast already established in the opening narration. Do not spend these first 16 seconds on an anonymous empty landscape or repeated CAST=NONE establishing shots when the words have already introduced a concrete hero, animal, conflict, or meaningful object. Show only what the words in that shot have actually introduced; never invent a character or reveal a later event early. Apply the required CAST classification exactly, and keep every visible mouth closed and still.
+OPENING HOOK AND STRICT FIRST-FRAME SPOILER LOCK:
+SHOT 1 covers only its own exact 00:00–00:08 narration window. It may show ONLY people, animals, objects, places and actions explicitly present in those exact words. Strictly forbid every character, antagonist, animal, weapon, vehicle, clue or plot object first mentioned in SHOT 2–8, even as a distant silhouette, reflection, shadow, prop or background detail. If the opening words describe only a road, landscape or atmosphere, show only that compelling environment (and only a hero if the words in this window explicitly establish the hero). Do not use later story knowledge to make SHOT 1 more dramatic. SHOT 2–8 may reveal their own subjects only when their words begin. Keep every visible mouth closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -5969,7 +5969,7 @@ CAST CLASSIFICATION — required for every shot:
 - `SUPPORTING`: only a secondary character is visible; the channel protagonist must not appear.
 - `BOTH`: the protagonist and a specific secondary character are both visibly needed.
 First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Prefer `NONE` for setting, object, money, car, document, or environmental shots.
-The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes.
+The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image; never omit it on intro frames or early main-story scenes.
 
 RULES:
 {visual_style_rules("video")}
@@ -19195,7 +19195,7 @@ async def process_project(
             fadeblack_allowed = scene_idx - last_fadeblack_scene >= 4 and next_start - last_fadeblack_time >= 50.0
             if bool(next_scene.get("scene_break", False)):
                 scene_break_count += 1
-            if bool(next_scene.get("scene_break", False)) and pause >= 0.8 and fadeblack_allowed:
+            if bool(next_scene.get("scene_break", False)) and fadeblack_allowed:
                 scene_record["transition_out"] = "fadeblack"
                 scene_record["transition_dur"] = round(random.uniform(0.45, 0.50), 3)
                 last_fadeblack_scene = scene_idx
