@@ -11230,7 +11230,7 @@ class FlowController:
                 })
                 .map(el => String(el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '').trim())
                 .filter(Boolean)""")
-            result.update(str(src).strip() for src in (visible_sources || []) if str(src).strip())
+            result.update(str(src).strip() for src in (visible_sources or []) if str(src).strip())
         except Exception as exc:
             log.debug("[Flow Image Baseline] Не удалось снять полный baseline DOM img: %s", exc)
         return result
