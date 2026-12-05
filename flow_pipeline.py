@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-04-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V82"
+PIPELINE_VERSION = "2026-12-05-QUIC-RECOVERY-FLOW-COOKIE-CLEANUP-V83-MOTION-TIMELINE"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -365,7 +365,7 @@ ENABLE_SUBTITLE_KARAOKE = False
 # are not anti-detection measures and do not make repetitive material eligible for YPP.
 # Restored visual-variation / Ken Burns parameters from the original montage.
 SLIDE_MIN_DUR = 6.0
-SLIDE_MAX_DUR = 13.5
+SLIDE_MAX_DUR = 9.5
 AUDIO_PITCH_JITTER = (0.988, 1.012)
 AUDIO_TEMPO_JITTER = (0.995, 1.005)
 CROP_PERCENT_RANGE = (0.015, 0.045)
@@ -386,9 +386,9 @@ TRANSITION_DURATION_RANGE = (0.25, 0.40)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-whip-zoom-dissolve-fadeblack-v2"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-dynamic-fadeblack-xfade-comp-v3"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
-SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v79-short-scenes"
+SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v83-max9p5"
 USE_DYNAMIC_SLIDE_INTERVALS = True
 
 # 2.5D depth parallax is applied to still-image scenes rendered into video clips,
@@ -5273,7 +5273,7 @@ INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
 INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
-MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35"
+MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35-v83-max9p5-transitions"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
@@ -5429,9 +5429,9 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
     for i, clip in candidates:
         narrative = " ".join((str(clip.get("text", "")), str(clip.get("plan", ""))))
         score = 0.0
-        score += 3.0 * len(action_re.findall(narrative))
-        score += 1.8 * len(motion_re.findall(narrative))
-        score += 2.4 * len(transport_re.findall(narrative))
+        score += 4.8 * len(action_re.findall(narrative))
+        score += 2.8 * len(motion_re.findall(narrative))
+        score += 4.0 * len(transport_re.findall(narrative))
         score += 2.0 * len(weather_re.findall(narrative))
         score += 2.2 * len(conflict_re.findall(narrative))
         score += 1.5 * len(emotion_re.findall(narrative))
@@ -13131,7 +13131,7 @@ def _semantic_boundary_time(left: dict, right: dict) -> tuple[float, float]:
 
 def calculate_pause_aligned_intervals(
         segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
-        target_dur: float = 10.0, max_dur: float = 13.5,
+        target_dur: float = 8.5, max_dur: float = SLIDE_MAX_DUR,
 ) -> list[dict[str, Any]]:
     """Deterministic local fallback: cut only at sentence/pause boundaries."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -13259,7 +13259,7 @@ def fit_semantic_scene_count(
 
 def plan_semantic_scene_intervals(
         segments, audio_duration: float, start_time: float, min_dur: float = 6.0,
-        target_dur: float = 10.0, max_dur: float = 13.5,
+        target_dur: float = 8.5, max_dur: float = SLIDE_MAX_DUR,
 ) -> list[dict[str, Any]]:
     """Ask the text model for semantic sentence groups; locally validate and align every cut."""
     sentences = extract_whisper_sentences(segments, start_time, audio_duration)
@@ -18964,7 +18964,7 @@ async def process_project(
                 )
         )
 
-        semantic_stale = "semantic-v2" not in saved_timeline_signature
+        semantic_stale = SEMANTIC_TIMELINE_VERSION not in saved_timeline_signature
         if saved_intervals and all(
                 x is not None for x in saved_intervals) and not timeline_shifted and not semantic_stale:
             intervals = [x for x in saved_intervals if x is not None]
@@ -18975,11 +18975,11 @@ async def process_project(
             )
         elif USE_DYNAMIC_SLIDE_INTERVALS:
             semantic_scenes = plan_semantic_scene_intervals(
-                segments, audio_duration, intro_duration, min_dur=6.0, target_dur=10.0, max_dur=13.5
+                segments, audio_duration, intro_duration, min_dur=6.0, target_dur=8.5, max_dur=SLIDE_MAX_DUR
             )
             # Existing projects keep their previous scene count so semantic timing
             # never increases the number of Flow image requests.
-            prior_count = sum(1 for item in saved_intervals if item is not None)
+            prior_count = 0 if semantic_stale else sum(1 for item in saved_intervals if item is not None)
             if prior_count and len(semantic_scenes) != prior_count:
                 semantic_scenes = fit_semantic_scene_count(semantic_scenes, segments, prior_count, intro_duration,
                                                            audio_duration)
