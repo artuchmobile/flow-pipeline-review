@@ -380,7 +380,7 @@ COLOR_BRIGHTNESS_JITTER = (-0.012, 0.018)
 COLOR_SATURATION_JITTER = (0.96, 1.04)
 VIDEO_BITRATE_RANGE = (9000, 11000)
 ZOOM_SPEED_FACTOR_RANGE = (0.65, 0.95)
-TRANSITION_DURATION_RANGE = (0.25, 0.40)
+TRANSITION_DURATION_RANGE = (0.25, 0.35)
 # Montage-only cross-dissolve between still-image slides. This does not alter
 # the motion rendered inside any scene and preserves total timeline duration.
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
@@ -3665,9 +3665,8 @@ def proofread_whisper_segments(
         short_preposition_merge = False
         if i2 - i1 == 2 and j2 - j1 == 1 and len(src_slice[0][1]) in (1, 2, 3):
             surrounded_by_equal = (
-                opcode_index > 0 and opcode_index + 1 < len(opcodes)
-                and opcodes[opcode_index - 1][0] == "equal"
-                and opcodes[opcode_index + 1][0] == "equal"
+                opcode_index > 0 and opcodes[opcode_index - 1][0] == "equal"
+                and (opcode_index + 1 == len(opcodes) or opcodes[opcode_index + 1][0] == "equal")
             )
             matching_blocks = difflib.SequenceMatcher(
                 None, old_joined, new_joined, autojunk=False
@@ -5637,8 +5636,8 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
             clip["end"] = round(cut, 3)
             clip["duration"] = round(cut - start, 3)
             clip["text"] = get_text_for_timeslot(segments, start, cut)
-            clip["transition_out"] = "cut"
-            clip["transition_dur"] = 0.0
+            clip.setdefault("transition_out", "cut")
+            clip.setdefault("transition_dur", 0.0)
         if MAIN_VIDEO_INSERT_MIN_DUR <= float(clip["end"]) - float(clip["start"]) <= MAIN_VIDEO_INSERT_MAX_DUR:
             clip["media_type"] = "video"
 
@@ -15582,7 +15581,7 @@ def _render_crossfade_group(
         preserve_audio: bool,
         transitions: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Render only requested dissolves/fade-to-black seams; hard-cut runs are pre-concatenated."""
+    """Render only requested non-cut seams; tpad adds d before xfade consumes d, preserving sum(durations). Hard-cut runs are pre-concatenated."""
     if len(input_paths) < 2 or len(input_paths) != len(durations):
         return False
     transitions = transitions or [{"type": "dissolve", "duration": SLIDE_CROSSFADE_SECONDS} for _ in
@@ -15598,13 +15597,14 @@ def _render_crossfade_group(
         transition = max(0.0, float(spec.get("duration", 0.0) or 0.0))
         if transition <= 0.0:
             return False
-        # Freeze the incoming first frame for T seconds. The scene's actual motion
-        # therefore starts on its exact scheduled boundary after the overlap.
+        # Compensation invariant: incoming tpad adds d seconds; xfade consumes d
+        # seconds, so final duration remains sum(input durations) with no speech drift.
         filters.append(
             f"[{i}:v]tpad=start_mode=clone:start_duration={transition:.3f},fps={FPS},settb=AVTB,format=yuv420p[p{i}]")
         next_label = f"xf{i}"
-        kind = {"whip_left": "smoothleft", "whip_right": "smoothright",
-                "zoom_punch": "zoomin", "dissolve": "fade", "fadeblack": "fadeblack"}.get(
+        kind = {"whip_left": "smoothleft", "whip_right": "smoothright", "smoothleft": "smoothleft",
+                "smoothright": "smoothright", "zoom_punch": "zoomin", "dissolve": "fade",
+                "fade": "fade", "fadeblack": "fadeblack"}.get(
                     str(spec.get("type", "dissolve")).lower(), "fade")
         offset = max(0.0, accumulated_duration - transition)
         filters.append(
@@ -15704,6 +15704,11 @@ def concatenate_videos(
 
         prefix = [x for x in normalized if x[0] < transition_start_index]
         slides = [x for x in normalized if x[0] >= transition_start_index]
+        # Include the final intro clip in the transition group when the intro/main seam is not a hard cut.
+        if prefix and slides:
+            intro_boundary = spec_after(prefix[-1][0])
+            if intro_boundary["type"] in {"dissolve", "fadeblack", "whip_left", "whip_right", "zoom_punch", "smoothleft", "smoothright", "fade"} and intro_boundary["duration"] > 0:
+                slides = [prefix.pop()] + slides
         last_source_index = max((x[0] for x in slides), default=-1)
         # Merge contiguous hard-cut scenes into one deterministic CFR file each.
         runs: list[tuple[Path, float]] = []
@@ -15712,7 +15717,7 @@ def concatenate_videos(
         for item in slides:
             current.append(item)
             boundary = spec_after(item[0]) if item[0] < last_source_index else {"type": "cut", "duration": 0.0}
-            if boundary["type"] in {"dissolve", "fadeblack", "whip_left", "whip_right", "zoom_punch"} and boundary["duration"] > 0:
+            if boundary["type"] in {"dissolve", "fadeblack", "whip_left", "whip_right", "zoom_punch", "smoothleft", "smoothright", "fade"} and boundary["duration"] > 0:
                 run_path = current[0][1] if len(
                     current) == 1 else temp_dir / f"{output_path.stem}_cutrun_{len(runs):04d}.mp4"
                 if len(current) > 1:
@@ -19151,18 +19156,21 @@ async def process_project(
                 last_fadeblack_scene = scene_idx
                 last_fadeblack_time = next_start
             else:
-                pattern = ("cut", "cut", "whip_left", "cut", "cut", "dissolve", "cut", "whip_right", "cut", "cut")
-                transition_type = pattern[scene_idx % len(pattern)]
-                previous_type = str(main_clips[scene_idx - 1].get("transition_out", "")) if scene_idx > 0 else ""
-                if transition_type == previous_type:
-                    transition_type = "whip_left" if transition_type == "cut" else "cut"
+                digest = hashlib.sha256(
+                    f"{scene_record.get('start', 0)}:{next_scene.get('start', 0)}:{scene_idx}".encode("utf-8")
+                ).hexdigest()
+                bucket = int(digest[:8], 16) % 100
+                if bucket < 45:
+                    transition_type = "cut"
+                elif bucket < 85:
+                    transition_type = "dissolve"
+                else:
+                    transition_type = "whip_left" if int(digest[8:10], 16) % 2 == 0 else "whip_right"
                 scene_record["transition_out"] = transition_type
                 if transition_type in {"whip_left", "whip_right"}:
-                    scene_record["transition_dur"] = round(0.36 + (scene_idx % 7) * 0.01, 3)
-                elif transition_type == "zoom_punch":
-                    scene_record["transition_dur"] = round(0.28 + (scene_idx % 7) * 0.01, 3)
+                    scene_record["transition_dur"] = round(0.20 + (int(digest[10:12], 16) % 6) * 0.01, 3)
                 elif transition_type == "dissolve":
-                    scene_record["transition_dur"] = round(0.38 + (scene_idx % 7) * 0.01, 3)
+                    scene_record["transition_dur"] = round(0.25 + (int(digest[12:14], 16) % 11) * 0.01, 3)
                 else:
                     scene_record["transition_dur"] = 0.0
 
@@ -19180,7 +19188,7 @@ async def process_project(
                 except (TypeError, ValueError, AttributeError):
                     continue
         for scene_record in main_clips:
-            if str(scene_record.get("transition_out", "cut")).lower() in {"fadeblack", "whip_left", "whip_right", "zoom_punch"}:
+            if str(scene_record.get("transition_out", "cut")).lower() in {"fadeblack", "whip_left", "whip_right", "zoom_punch", "smoothleft", "smoothright"}:
                 try:
                     boundary = float(scene_record.get("end", 0.0) or 0.0)
                     transition_duration = float(scene_record.get("transition_dur", 0.0) or 0.0)
@@ -19366,13 +19374,6 @@ async def process_project(
         for scene_record in state.data.get("main_clips", []):
             scene_record.pop("previous_media_type", None)
             scene_record.pop("previous_timeline_signature", None)
-        # Veo clips should enter and leave on clean cuts; retain semantic fade-to-black breaks.
-        for transition_index, transition_record in enumerate(state.data.get("main_clips", [])[:-1]):
-            following_record = state.data["main_clips"][transition_index + 1]
-            if (transition_record.get("media_type") == "video" or following_record.get("media_type") == "video"):
-                if str(transition_record.get("transition_out", "cut")).lower() != "fadeblack":
-                    transition_record["transition_out"] = "cut"
-                    transition_record["transition_dur"] = 0.0
         # 6. Flow Images -> Video Clips. Use adaptive 2.5D on every still image:
         # soft depth when visual cues suggest people/animals, full depth on landscapes.
         # Intro/Flow/Veo video files are never passed through this renderer.
@@ -20297,7 +20298,7 @@ async def process_project(
 
         transition_specs = []
         if state.data["intro"]["done"]:
-            transition_specs.append({"type": "cut", "duration": 0.0})
+            transition_specs.append({"type": "fadeblack", "duration": 0.52})
         for record in state.data["main_clips"]:
             all_parts.append((Path(record["output_path"]), float(record["duration"])))
             transition_specs.append({
@@ -20305,6 +20306,32 @@ async def process_project(
                 "duration": float(record.get("transition_dur", 0.0) or 0.0),
             })
 
+        raw_video_seconds = sum(float(duration or 0.0) for _, duration in all_parts)
+        overlap_seconds = sum(
+            max(0.0, float(spec.get("duration", 0.0) or 0.0))
+            for spec in transition_specs
+            if str(spec.get("type", "cut")).lower() != "cut"
+        )
+        expected_after_xfade_without_pad = raw_video_seconds - overlap_seconds
+        expected_after_xfade_with_compensation = expected_after_xfade_without_pad + overlap_seconds
+        timeline_cursor = float(intro_duration) if state.data.get("intro", {}).get("done") else 0.0
+        max_clip_clock_deviation = 0.0
+        for audit_record in state.data.get("main_clips", []):
+            audit_start = float(audit_record.get("start", timeline_cursor) or 0.0)
+            audit_end = float(audit_record.get("end", audit_start) or audit_start)
+            audit_duration = float(audit_record.get("duration", audit_end - audit_start) or 0.0)
+            max_clip_clock_deviation = max(
+                max_clip_clock_deviation, abs(audit_start - timeline_cursor),
+                abs(audit_end - (audit_start + audit_duration))
+            )
+            timeline_cursor = audit_end
+        log.info(
+            "[Timeline Audit] audio=%.3fs raw_clips=%.3fs xfade_overlap=%.3fs raw_after_xfade=%.3fs "
+            "compensated_expected=%.3fs max_clip_clock_deviation=%.3fs",
+            float(audio_duration), raw_video_seconds, overlap_seconds,
+            expected_after_xfade_without_pad, expected_after_xfade_with_compensation,
+            max_clip_clock_deviation,
+        )
         no_audio = Path(state.data["montage"]["no_audio"])
         montage_data = state.data.setdefault("montage", {})
         audio_clock = get_duration(Path(str(state.data.get("audio", {}).get("path", ""))))
