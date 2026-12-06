@@ -589,6 +589,8 @@ jobs:
               "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
               "visual_style_description": lambda *args, **kwargs: "",
               "visual_style_rules": lambda *args, **kwargs: "",
+              "_scene_cast_mode": lambda *texts: None,
+              "_scene_subject_text": lambda value: str(value or ""),
           }
           exec(compile(ast.Module(body=living_nodes, type_ignores=[]),
                        "midas_marker_regression.py", "exec"), ns_living)
