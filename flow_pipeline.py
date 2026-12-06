@@ -5014,27 +5014,34 @@ def strip_character_identity_lock_sections(prompt: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+
 def _scene_subject_text(text: str) -> str:
-    """Keep only the actual visual description, excluding boilerplate and Agent reply text."""
+    """Extract the visual shot description, excluding global character lists and adjacent narration."""
     cleaned = strip_character_identity_lock_sections(str(text or ""))
     cut_markers = (
-        "MANDATORY FINAL IMAGE FORMAT",
-        "YOUTUBE CONTENT SAFETY CONSTRAINTS",
-        "VISIBLE SCENE TEXT LANGUAGE",
-        "CANONICAL VISUAL REFERENCE INSTRUCTION",
-        "Option 1",
-        "Option 2",
-        "I've generated",
-        "I’ve generated",
-        "I've created",
-        "I’ve created",
+        "MANDATORY FINAL IMAGE FORMAT", "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+        "VISIBLE SCENE TEXT LANGUAGE", "CANONICAL VISUAL REFERENCE INSTRUCTION",
+        FLOW_FINAL_STYLE_LOCK_START,
+        "Option 1", "Option 2", "I've generated", "I’ve generated", "I've created", "I’ve created",
     )
     lowered = cleaned.casefold()
-    positions = [lowered.find(marker.casefold()) for marker in cut_markers if lowered.find(marker.casefold()) >= 0]
+    positions = [lowered.find(marker.casefold()) for marker in cut_markers if marker and lowered.find(marker.casefold()) >= 0]
     if positions:
         cleaned = cleaned[:min(positions)]
+    shot_match = re.search(
+        r"(?is)\bSHOT PLAN:\s*(.*?)(?=\n\s*(?:TEXT BEFORE|CURRENT SEGMENT|TEXT AFTER|RULES):|\Z)",
+        cleaned,
+    )
+    if shot_match:
+        cleaned = shot_match.group(1)
+    else:
+        direction_match = re.search(
+            r"(?is)\bSCENE DIRECTION:\s*(.*?)(?=\n\s*(?:NARRATION BEAT|CURRENT SEGMENT|RULES):|\Z)",
+            cleaned,
+        )
+        if direction_match:
+            cleaned = direction_match.group(1)
     return re.sub(r"\s+", " ", cleaned).strip()
-
 
 def _is_detail_only_scene(text: str) -> bool:
     """Detect macro/detail shots where face portraits would be a distracting reference.
@@ -5403,9 +5410,12 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         hero_is_visible = visible(protagonist_for_scene)
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
-        if path and is_valid_image(path):
+        if path and is_valid_image(path) and (hero_is_visible or cast_mode == "PROTAGONIST"):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
+        elif path and cast_mode == "BOTH" and not hero_is_visible:
+            omitted.append(str(protagonist_for_scene.get("name", "protagonist")) +
+                           " (not visible in prompt / scene; BOTH reference skipped)")
 
     if cast_mode == "PROTAGONIST" and not selected and protagonist_for_scene is not None:
         # Planner intent is explicit. If the scene uses a generic visual subject
@@ -5435,7 +5445,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
                 omitted.append(name + " (detail-only shot)")
                 continue
             if not visible(entry):
-                omitted.append(name + " (not visible in prompt)")
+                omitted.append(name + " (not visible in prompt / scene; reference skipped)")
                 continue
             raw_path = str(entry.get("reference_image_path", "")).strip()
             path = Path(raw_path) if raw_path else None
@@ -6043,6 +6053,8 @@ def master_main_video_insert(
         target_duration,
         narration_segments: list[dict[str, Any]] | None = None,
         clip_start: float = 0.0,
+        cast_mode: str | None = None,
+        visual_prompt: str = "",
 ):
     if not is_valid_video(raw_path):
         return False
@@ -6054,6 +6066,7 @@ def master_main_video_insert(
     target = float(target_duration)
     hook_plan = build_hook_punchin_plan(
         narration_segments or [], clip_start, target, current, target,
+        cast_mode=cast_mode, visual_prompt=visual_prompt,
     )
     start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
     available_duration = max(0.1, current - start_trim)
@@ -14499,6 +14512,30 @@ def _mask_negative_human_phrases(text: str) -> str:
     )
 
 
+
+def _strip_midas_service_and_negative_clauses(text: str) -> str:
+    """Remove service and human-exclusion clauses before portrait-marker search."""
+    value = str(text or "")
+    chunks = re.split(r"(\n\s*\n)", value)
+    kept = []
+    for chunk in chunks:
+        if re.search(
+            r"(?i)\b(?:ABSOLUTE FINAL VISUAL STYLE LOCK|STRICTLY ZERO PEOPLE|"
+            r"MANDATORY CAST OVERRIDE\s*[—-]\s*CAST\s*=\s*NONE)\b", chunk,
+        ):
+            continue
+        kept.append(chunk)
+    value = "".join(kept)
+    negative_clause = re.compile(
+        r"(?i)\b(?:do\s+not|don['’]t|never|avoid|exclude|strictly\s+zero|no|without|"
+        r"free\s+of|absence\s+of|none\s+of|devoid\s+of)\b"
+        r"(?:(?![.!?;\n]).){0,420}\b(?:human|people|persons?|person|men|women|girls?|boys?|"
+        r"figures?|silhouettes?|faces?|characters?)\b"
+        r"(?:(?![.!?;\n]).)*(?=[.!?;]|\n|$)"
+    )
+    return negative_clause.sub(" ", value)
+
+
 def _strip_prompt_boilerplate(text: str) -> str:
     cleaned = str(text or "")
     cleaned = re.sub(
@@ -14512,19 +14549,23 @@ def _strip_prompt_boilerplate(text: str) -> str:
                 if snippet:
                     cleaned = cleaned.replace(snippet, " ")
     for sep_pat in (
-            r"(?im)^\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|VISUAL MEDIUM(?:\s+FIRST)?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES|LANGUAGE RULE|TEXT RULE|AUDIO RULE|DO NOT|AVOID|IMPORTANT|CRITICAL)\s*[:\-]",
-            r"(?i)(?<=[.!?\n])\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES)\s*[:\-]",
+        r"(?im)^\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|VISUAL MEDIUM(?:\s+FIRST)?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES|LANGUAGE RULE|TEXT RULE|AUDIO RULE|IMPORTANT|CRITICAL)\s*[:\-]",
+        r"(?i)(?<=[.!?\n])\s*[-?*]?\s*(?:STYLE LOCK|VISUAL STYLE(?:\s*\([^)]*\))?|NEGATIVE(?: PROMPT)?|CONTENT SAFETY|SAFETY RULES|CAMERA RULES)\s*[:\-]",
     ):
         parts = re.split(sep_pat, cleaned, maxsplit=1)
         if len(parts) > 1 and parts[0].strip():
             cleaned = parts[0]
     cleaned = re.sub(
-        r"(?i)\b(?:first|second|third)[-\s]person\b|\bman[-\s]made\b|\bsimplified\s+rounded\s+human\s+character\s+designs?\b|\bexpressive\s+(?:but\s+coherent\s+)?faces?\b|\bkeep\s+faces?\s+recognisable\b|\bbelievable\s+anatomy\b|\bno\s+(?:talking[-\s]head|people|persons?|humans?|figures?|characters?)\b|\bwithout\s+(?:any\s+)?(?:a\s+)?(?:people|persons?|humans?|figures?|characters?)\b|\b(?:when|if)\s+a\s+(?:person|face)\s+is\s+visible\b",
-        " ",
-        cleaned,
+        r"(?i)\b(?:first|second|third)[-\s]person\b|\bman[-\s]made\b|"
+        r"\bsimplified\s+rounded\s+human\s+character\s+designs?\b|"
+        r"\bexpressive\s+(?:but\s+coherent\s+)?faces?\b|\bkeep\s+faces?\s+recognisable\b|"
+        r"\bbelievable\s+anatomy\b|\b(?:when|if)\s+a\s+(?:person|face)\s+is\s+visible\b",
+        " ", cleaned,
     )
-    return cleaned
+    return _strip_midas_service_and_negative_clauses(cleaned)
 
+
+def _find_positive_living_match(text: str):
 
 def _find_positive_living_match(text: str):
     """Find a positive person/animal cue while ignoring common negative/boilerplate prompt text."""
@@ -14546,37 +14587,45 @@ def _find_positive_living_match(text: str):
     return None
 
 
+
 def scene_has_living_subject(
         record: dict,
         scene_plan: Any = None,
         characters: Any = None,
         image_path: Path | None = None,
 ) -> tuple[bool, str]:
-    """Classify living subjects from the VISUAL PROMPT only (no face detector).
-
-    We intentionally avoid computer-vision face/person detection here because it
-    produced false positives on backgrounds and non-human shapes. Narration text is
-    not used: only what the image prompt or, when absent, scene plan says is visible.
-    """
-    visual_prompt_parts = [
-        str(record.get("prompt", "")),
-        str(record.get("visual_prompt", "")),
+    """Classify visible subjects from the active shot, never from global or negative prompt boilerplate."""
+    prompt_parts = [
+        str(record.get("prompt", "")), str(record.get("visual_prompt", "")),
         str(record.get("scene_description", "")),
     ]
-    visual_prompt = _strip_prompt_boilerplate(" ".join(p for p in visual_prompt_parts if p)).strip()
+    combined_prompt = " ".join(part for part in prompt_parts if part)
     plan_text = str(scene_plan or record.get("plan", ""))
+    cast_mode = _scene_cast_mode(plan_text, combined_prompt)
 
+    if cast_mode == "NONE":
+        description = _scene_subject_text(plan_text)
+        if "|" in description:
+            description = description.split("|", 1)[1].strip()
+        if not description:
+            description = _scene_subject_text(combined_prompt)
+        cleaned_description = _strip_prompt_boilerplate(description)
+        match = _find_positive_living_match(cleaned_description)
+        if match:
+            return True, f"CAST=NONE positive visual subject '{match.group(0)}'"
+        return False, "CAST=NONE; no positive living subject after negative/service cleanup"
+
+    visual_prompt = _strip_prompt_boilerplate(_scene_subject_text(combined_prompt)).strip()
     if visual_prompt:
         match = _find_positive_living_match(visual_prompt)
         if match:
             return True, f"visual prompt marker '{match.group(0)}'"
     else:
-        match = _find_positive_living_match(plan_text)
+        scene_description = _strip_prompt_boilerplate(_scene_subject_text(plan_text))
+        match = _find_positive_living_match(scene_description)
         if match:
             return True, f"scene plan marker '{match.group(0)}'"
 
-    # Known character names are only a text cue when explicitly present in the
-    # visual prompt; no image face/person detectors are called.
     if visual_prompt and isinstance(characters, dict):
         names: list[str] = []
         for key, value in characters.items():
@@ -14593,8 +14642,7 @@ def scene_has_living_subject(
             if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", visual_prompt, re.IGNORECASE):
                 return True, f"visual prompt character '{name}'"
 
-    return False, "no living-subject cue in visual prompt"
-
+    return False, "no living-subject cue in current scene description"
 
 def _scene_whisper_beat_offset(
         segments: list[dict[str, Any]],
@@ -17671,21 +17719,30 @@ def build_programmatic_callout_filter_graph(
     return ";".join(parts)
 
 
+
 def build_hook_punchin_plan(
         segments: list[dict[str, Any]], clip_start: float, clip_duration: float,
         source_duration: float | None = None, target_duration: float | None = None,
+        cast_mode: str | None = None, visual_prompt: str = "",
 ) -> dict[str, Any]:
-    """Plan a 2-phase hook cut only at a Whisper pause or word boundary."""
+    """Plan a Whisper-boundary punch-in with character-safe upper headroom."""
     start = max(0.0, float(clip_start or 0.0))
     duration = max(0.0, float(target_duration if target_duration is not None else clip_duration))
     source = float(source_duration if source_duration is not None else clip_duration)
     start_trim = float(HOOK_START_TRIM_SECONDS) if source - duration >= float(HOOK_START_TRIM_MIN_EXTRA) else 0.0
+    mode = str(cast_mode or "").strip().upper()
+    person_present = mode in {"PROTAGONIST", "SUPPORTING", "BOTH"}
+    if not person_present and str(visual_prompt or "").strip():
+        cleaned_prompt = _strip_prompt_boilerplate(_scene_subject_text(visual_prompt))
+        person_present = bool(_find_positive_living_match(cleaned_prompt))
     disabled = {
         "enabled": False, "split_seconds": None, "zoom_factor": 1.0,
         "focus_x": 0.5, "focus_y": 0.5, "start_trim": round(start_trim, 3),
+        "has_visible_person": bool(person_present),
     }
     if not ENABLE_DYNAMIC_HOOK_PACING or start >= float(HOOK_WINDOW_SEC) or duration < float(HOOK_PUNCHIN_MIN_DUR):
         return disabled
+
     words = []
     clip_end = start + duration
     for segment in segments or []:
@@ -17725,19 +17782,22 @@ def build_hook_punchin_plan(
     if not pool:
         return disabled
     selected = min(pool, key=lambda item: (abs(item[0] - target), -item[1]))
-    # The output clip begins start_trim seconds into the raw source, so shift the
-    # Whisper boundary into the post-seek clip's clock before building the filter.
     split_after_trim = max(0.1, float(selected[0]) - start_trim)
     digest = hashlib.sha256(f"{start:.3f}|{duration:.3f}|{HOOK_PUNCHIN_VERSION}".encode()).hexdigest()
-    zoom = 1.14 + (int(digest[:8], 16) / 0xFFFFFFFF) * 0.04
+    zoom_seed = int(digest[:8], 16) / 0xFFFFFFFF
+    if person_present:
+        zoom = 1.14 + zoom_seed * 0.02
+        focus_y = 0.22 + (int(digest[10:12], 16) / 255.0) * 0.08
+    else:
+        zoom = 1.15 + zoom_seed * 0.03
+        focus_y = 0.43 if int(digest[10:12], 16) % 2 == 0 else 0.57
     return {
         "enabled": True, "split_seconds": round(split_after_trim, 3),
         "zoom_factor": round(zoom, 3),
         "focus_x": 0.38 if int(digest[8:10], 16) % 2 == 0 else 0.62,
-        "focus_y": 0.43 if int(digest[10:12], 16) % 2 == 0 else 0.57,
-        "start_trim": round(start_trim, 3), "pause_gap": round(float(selected[1]), 3),
+        "focus_y": round(focus_y, 3), "start_trim": round(start_trim, 3),
+        "pause_gap": round(float(selected[1]), 3), "has_visible_person": bool(person_present),
     }
-
 
 def build_hook_punchin_video_filter(
         split_seconds: float, zoom_factor: float = 1.16, focus_x: float = 0.5, focus_y: float = 0.5,
@@ -19286,8 +19346,10 @@ def normalize_intro_clip_duration(
         target_duration: float = FLOW_CLIP_SECONDS,
         narration_segments: list[dict[str, Any]] | None = None,
         clip_start: float = 0.0,
+        cast_mode: str | None = None,
+        visual_prompt: str = "",
 ) -> bool:
-    """Silently master an intro clip, adding a Whisper-safe hook punch-in when eligible."""
+    """Silently master an intro clip, adding a Whisper-safe hook punch-in with character headroom."""
     if not is_valid_video(path):
         return False
     current = get_duration(path)
@@ -19297,6 +19359,7 @@ def normalize_intro_clip_duration(
     temp.unlink(missing_ok=True)
     hook_plan = build_hook_punchin_plan(
         narration_segments or [], clip_start, target_duration, current, target_duration,
+        cast_mode=cast_mode, visual_prompt=visual_prompt,
     )
     start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
     available_duration = max(0.1, current - start_trim)
@@ -19622,13 +19685,17 @@ async def build_intro(
                 shot_references = references_for_scene(
                     intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", ""))
                 )
-            if intro_hero_path and cast_mode in {"PROTAGONIST", "BOTH"}:
+            if intro_hero_path and cast_mode == "PROTAGONIST":
                 hero_key = str(intro_hero_path.resolve()).casefold()
                 if not any(str(path.resolve()).casefold() == hero_key for path in shot_references):
                     shot_references.insert(0, intro_hero_path)
-            if intro_hero_path and cast_mode in {"PROTAGONIST", "BOTH"}:
-                log.info("[Intro Reference] Shot %s/%s CAST=%s; прикрепляю эталон главного героя %s.", idx, intro_count,
-                         cast_mode, intro_hero_path.name)
+            hero_key = str(intro_hero_path.resolve()).casefold() if intro_hero_path else ""
+            hero_is_attached = bool(
+                hero_key and any(str(path.resolve()).casefold() == hero_key for path in shot_references)
+            )
+            if hero_is_attached:
+                log.info("[Intro Reference] Shot %s/%s CAST=%s; visible hero etalon=%s.",
+                         idx, intro_count, cast_mode, intro_hero_path.name)
             elif cast_mode == "NONE":
                 log.info("[Intro Reference] Shot %s/%s CAST=NONE; эталон героя не прикрепляется.", idx, intro_count)
             else:
@@ -19658,6 +19725,9 @@ async def build_intro(
                 generation_prompt = append_channel_hero_skin_lock(generation_prompt, intro_hero_entry, "video")
             # Enforce silent facial performance last so later prompt additions cannot
             # accidentally weaken the closed-mouth / no-lip-motion rule.
+            generation_prompt = enforce_single_shot_multi_reference_prompt(
+                generation_prompt, len(shot_references),
+            )
             generation_prompt = enforce_flow_intro_silent_visual_policy(generation_prompt)
             # Always retry any missing shot: the final intro must contain all eight clips.
             try:
@@ -19748,6 +19818,8 @@ async def build_intro(
             if not normalize_intro_clip_duration(
                     clip_path, shot_target_duration,
                     narration_segments=narration_segments, clip_start=shot_start,
+                    cast_mode=str(shot.get("cast", "NONE") or "NONE").strip().upper(),
+                    visual_prompt=str(shot.get("plan", "") or "") + "\n" + str(shot.get("prompt", "") or ""),
             ):
                 raise FlowTechnicalError(
                     f"Intro {idx}: не удалось выровнять клип по окну озвучки {shot_start:.3f}-{shot_end:.3f}s"
@@ -21872,6 +21944,8 @@ async def process_project(
                         if master_main_video_insert(
                             raw_video, output_path, target_duration,
                             narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
+                            cast_mode=_scene_cast_mode(record.get("plan", "")),
+                            visual_prompt=str(record.get("plan", "") or "") + "\n" + str(record.get("prompt", "") or ""),
                         ):
                             record["done"] = True
                             record["video_insert_raw_path"] = str(raw_video)
@@ -21919,6 +21993,9 @@ async def process_project(
                     video_references = references_for_scene(
                         character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt
                     ) if video_cast_mode else []
+                    video_prompt = enforce_single_shot_multi_reference_prompt(
+                        video_prompt, len(video_references),
+                    )
                     await generate_flow_with_failover(
                         manager, playwright, "video", video_prompt, raw_video,
                         reference_images=video_references,
@@ -21926,6 +22003,8 @@ async def process_project(
                     if not master_main_video_insert(
                         raw_video, output_path, target_duration,
                         narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
+                        cast_mode=video_cast_mode,
+                        visual_prompt=str(scene_plan_video or "") + "\n" + str(video_prompt or ""),
                     ):
                         raise FlowTechnicalError("Veo insert mastering failed")
                     record["done"] = True
