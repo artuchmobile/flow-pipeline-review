@@ -31,11 +31,11 @@ from typing import Any
 
 import psutil
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"
+PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -441,10 +441,25 @@ FLOW_INTRO_AUDIO_PEAK_LIMIT = 0.15  # cap the ambience peak at 15% full scale
 ENABLE_BACKGROUND_MUSIC = False
 ENABLE_CONTEXT_AMBIENT = True
 AUDIO_ASSETS_DIR = Path(os.environ.get("FLOW_AUDIO_ASSETS_DIR", r"C:\TRANSLATE\_audio_assets"))
-CONTEXT_AMBIENT_GAIN_DB = -8.5
+CONTEXT_AMBIENT_GAIN_DB = -15.5
 TRANSITION_SFX_GAIN_DB = -13.5
-CONTEXT_AMBIENT_VERSION = "context-ambient-acrossfade-eq-sidechain-v1"
+ENABLE_AMBIENT_MACRO_ACTS = True
+AMBIENT_MIN_ACT_DUR = 45.0
+AMBIENT_ACT_XFADE_SEC = 4.0
+CONTEXT_AMBIENT_VERSION = "context-ambient-macro-acts-soft-eq-sidechain-v87"
 TRANSITION_SFX_ASSET_VERSION = "local-transition-sfx-v1"
+
+ENABLE_PROGRAMMATIC_CALLOUTS = True
+CALLOUT_MAX_PER_MINUTE = 1.2
+CALLOUT_MIN_GAP_SEC = 18.0
+PROGRAMMATIC_CALLOUT_VERSION = "programmatic-png-callouts-look-overlay-ass-v87"
+
+ENABLE_DYNAMIC_HOOK_PACING = True
+HOOK_WINDOW_SEC = 28.0
+HOOK_PUNCHIN_MIN_DUR = 6.8
+HOOK_START_TRIM_MIN_EXTRA = 0.6
+HOOK_START_TRIM_SECONDS = 0.4
+HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-punchin-v87"
 
 ENABLE_SLIDE_CUTIN = True
 SLIDE_CUTIN_MIN_DUR = 6.5
@@ -456,7 +471,7 @@ UNIFIED_LOOK_PASS_VERSION = "lookpass-before-ass-style-aware-v1"
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-06-stage4-context-ambient-real-transition-sfx-v86"
+STAGE4_VERSION = "2026-12-06-stage4-macro-ambient-callouts-v87"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -5460,7 +5475,8 @@ INTRO_SHORT_VIDEO_MAX_SHARE = 0.38
 INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
-MAIN_VIDEO_INSERTS_VERSION = "v86-narrative-hybrid-0.35-v83-max9p5-transitions"
+MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-v83-max9p5-transitions"
+MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-hook-punchin-v87"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
@@ -14242,6 +14258,20 @@ _LIVING_NEGATION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN = re.compile(
+    r"\b(?:strictly\s+)?(?:zero|no|without|free\s+of|empty\s+of|devoid\s+of|absence\s+of|avoid)\b"
+    r"[^.,;:\n]{0,48}\b(?:people|persons?|humans?|men|women|girls?|boys?|characters?|figures?|silhouettes?)\b",
+    re.IGNORECASE,
+)
+
+
+def _mask_negative_human_phrases(text: str) -> str:
+    """Mask a negated human phrase without hiding a later positive subject."""
+    value = str(text or "")
+    return _LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN.sub(
+        lambda match: " " * len(match.group(0)), value
+    )
+
 
 def _strip_prompt_boilerplate(text: str) -> str:
     cleaned = str(text or "")
@@ -14272,7 +14302,7 @@ def _strip_prompt_boilerplate(text: str) -> str:
 
 def _find_positive_living_match(text: str):
     """Find a positive person/animal cue while ignoring common negative/boilerplate prompt text."""
-    text = _strip_prompt_boilerplate(text)
+    text = _mask_negative_human_phrases(_strip_prompt_boilerplate(text))
     for match in _LIVING_SUBJECT_PATTERN.finditer(text or ""):
         token = match.group(0).lower()
         # Avoid matching "man" inside the style phrase "man-made structure".
@@ -16546,13 +16576,20 @@ STORY SUMMARY: {str(story_summary or "")[:1800]}
     return fallback
 
 
-def build_context_ambient_filter(input_count: int, target_duration: float, source_duration: float) -> str:
-    """Build a finite seamless-loop filter graph; never uses -stream_loop."""
+def build_context_ambient_filter(
+        input_count: int,
+        target_duration: float,
+        source_duration: float,
+        fade_edges: bool = True,
+        loop_crossfade: float = 3.0,
+) -> str:
+    """Build a finite seamless-loop graph; macro-act segments can omit local edge fades."""
     count = max(1, int(input_count))
     target = max(0.1, float(target_duration))
     source = max(0.1, float(source_duration))
-    if count > 1 and source <= 3.0:
-        raise ValueError("ambient source must exceed the 3-second acrossfade overlap")
+    overlap = max(0.0, float(loop_crossfade))
+    if count > 1 and source <= overlap:
+        raise ValueError(f"ambient source must exceed the {overlap:.3f}s acrossfade overlap")
     parts: list[str] = []
     first_label = "amb0"
     parts.append(
@@ -16568,17 +16605,20 @@ def build_context_ambient_filter(input_count: int, target_duration: float, sourc
             f"atrim=duration={source:.6f},asetpts=PTS-STARTPTS[{source_label}]"
         )
         parts.append(
-            f"[{prior}][{source_label}]acrossfade=d=3:c1=tri:c2=tri[{next_label}]"
+            f"[{prior}][{source_label}]acrossfade=d={overlap:.3f}:c1=tri:c2=tri[{next_label}]"
         )
         prior = next_label
-    fade_out = min(2.0, target)
-    fade_in = min(1.5, target)
-    fade_start = max(0.0, target - fade_out)
-    parts.append(
-        f"[{prior}]atrim=duration={target:.6f},asetpts=PTS-STARTPTS,"
-        f"afade=t=in:st=0:d={fade_in:.3f},"
-        f"afade=t=out:st={fade_start:.6f}:d={fade_out:.3f}[ambient_out]"
-    )
+    if fade_edges:
+        fade_out = min(2.0, target)
+        fade_in = min(1.5, target)
+        fade_start = max(0.0, target - fade_out)
+        parts.append(
+            f"[{prior}]atrim=duration={target:.6f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_start:.6f}:d={fade_out:.3f}[ambient_out]"
+        )
+    else:
+        parts.append(f"[{prior}]atrim=duration={target:.6f},asetpts=PTS-STARTPTS[ambient_out]")
     return ";".join(parts)
 
 
@@ -16589,8 +16629,10 @@ def prepare_context_ambient_track(
         story_summary: str,
         target_duration: float,
         assets_dir: Path | None = None,
+        whisper_segments: list[dict[str, Any]] | None = None,
+        narration_language: str = "en",
 ) -> Path | None:
-    """Select and cache one context ambient track in state.json for reliable Resume."""
+    """Select/cache ambience, preferring resumable semantic macro-acts for long narration."""
     base_dir = Path(assets_dir or AUDIO_ASSETS_DIR)
     if not ENABLE_CONTEXT_AMBIENT:
         log.info("[Ambient] Context ambience disabled by configuration")
@@ -16617,6 +16659,23 @@ def prepare_context_ambient_track(
                 catalog_rows.append(f"{category}/{path.name}:missing")
     catalog_signature = hashlib.sha256("\\n".join(catalog_rows).encode("utf-8")).hexdigest()
     audio_state = state.data.setdefault("audio_mix", {})
+    if ENABLE_AMBIENT_MACRO_ACTS and float(target_duration) >= 90.0 and whisper_segments:
+        try:
+            macro_output = _prepare_ambient_macro_track(
+                state, project_name, categories, catalog_signature, general_context,
+                story_summary, float(target_duration), whisper_segments, narration_language,
+            )
+            if macro_output is not None:
+                return macro_output
+        except Exception as macro_exc:
+            audio_state["context_ambient_macro_fallback_reason"] = (
+                f"{type(macro_exc).__name__}: {str(macro_exc)[:500]}"
+            )
+            state.save()
+            log.warning(
+                "[Ambient Acts] Macro-act render failed; reverting to one continuous ambience: %s",
+                macro_exc,
+            )
     saved_category = str(audio_state.get("context_ambient_category", "") or "")
     saved_catalog = str(audio_state.get("context_ambient_catalog_signature", "") or "")
     category = saved_category if saved_catalog == catalog_signature and saved_category in categories else None
@@ -16706,6 +16765,772 @@ def prepare_context_ambient_track(
         temp_path.unlink(missing_ok=True)
         log.warning("[Ambient] Safe fallback: ambient track not used (%s)", exc)
         return None
+
+
+
+def build_ambient_macro_act_blocks(segments: list[dict[str, Any]], target_duration: float) -> list[dict[str, Any]]:
+    """Partition Whisper-timed narration into large semantic blocks with >=45s duration."""
+    duration = max(0.0, float(target_duration or 0.0))
+    if duration < 90.0:
+        return []
+    valid = []
+    for item in segments or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = max(0.0, float(item.get("start", 0.0) or 0.0))
+            end = min(duration, float(item.get("end", start) or start))
+        except (TypeError, ValueError):
+            continue
+        text_value = str(item.get("text", "") or "").strip()
+        if end > start and text_value:
+            valid.append((start, end, text_value))
+    if not valid:
+        return []
+    valid.sort(key=lambda row: (row[0], row[1]))
+    if duration < 240.0:
+        count = 2 if duration < 165.0 else 3
+    else:
+        count = max(
+            int(math.ceil(duration / 180.0)),
+            min(int(math.floor(duration / 60.0)), int(round(duration / 120.0))),
+        )
+    count = max(2, min(count, int(duration // float(AMBIENT_MIN_ACT_DUR))))
+    if count < 2:
+        return []
+    boundaries = [0.0]
+    for boundary_index in range(1, count):
+        nominal = duration * boundary_index / count
+        lower = boundaries[-1] + float(AMBIENT_MIN_ACT_DUR)
+        upper = duration - (count - boundary_index) * float(AMBIENT_MIN_ACT_DUR)
+        options = [end for _, end, _ in valid if lower <= end <= upper]
+        boundary = min(options, key=lambda value: abs(value - nominal)) if options else nominal
+        boundaries.append(round(min(upper, max(lower, float(boundary))), 3))
+    boundaries.append(round(duration, 3))
+    result = []
+    for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), start=1):
+        summary = " ".join(
+            value for seg_start, seg_end, value in valid
+            if seg_end > start and seg_start < end
+        ).strip()
+        if summary:
+            result.append({
+                "index": index, "start": round(start, 3), "end": round(end, 3),
+                "summary": summary[:1200],
+            })
+    return result if len(result) >= 2 else []
+
+
+def assign_ambient_macro_act_categories(
+        categories: dict[str, list[Path]],
+        blocks: list[dict[str, Any]],
+        general_context: dict[str, Any] | None,
+        story_summary: str,
+        project_name: str,
+        narration_language: str,
+) -> list[dict[str, Any]] | None:
+    """Make one constrained model request using only populated local categories."""
+    available = sorted((name for name, files in categories.items() if files), key=str.casefold)
+    if not available or len(blocks) < 2:
+        return None
+    language = str(narration_language or "en").upper()
+    payload = [
+        {
+            "index": int(block["index"]),
+            "start_sec": round(float(block["start"]), 3),
+            "end_sec": round(float(block["end"]), 3),
+            "narration_excerpt": str(block.get("summary", ""))[:900],
+        }
+        for block in blocks
+    ]
+    prompt = f"""
+Assign ONE ambience category to each macro-act of this video.
+Choose exact names only from these NON-EMPTY local audio categories: {json.dumps(available, ensure_ascii=False)}.
+Narration language: {language}. Project: {project_name}.
+Use only the supplied Whisper-timed excerpts and general story context. Do not invent locations, weather, rooms, vehicles, crowds or sound sources unsupported by the narration. Prefer restrained neutral ambience over an unsupported specific sound.
+Return JSON only: {{"acts":[{{"index":1,"category":"exact_available_category"}}, ...]}}.
+Every act index must appear exactly once. Never return another category.
+GENERAL CONTEXT: {json.dumps(general_context or {}, ensure_ascii=False)[:2200]}
+STORY SUMMARY: {str(story_summary or "")[:1600]}
+WHISPER MACRO-ACTS: {json.dumps(payload, ensure_ascii=False)}
+""".strip()
+    try:
+        response = str(call_text_api(prompt) or "").strip()
+        match = re.search(r"\{.*\}", response, flags=re.DOTALL)
+        if not match:
+            return None
+        parsed = json.loads(match.group(0))
+        rows = parsed.get("acts") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            return None
+        by_index = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                index = int(row.get("index"))
+            except (TypeError, ValueError):
+                continue
+            key = str(row.get("category", "") or "").strip().casefold()
+            category = next((name for name in available if name.casefold() == key), None)
+            if category:
+                by_index[index] = category
+        if len(by_index) != len(blocks):
+            return None
+        return [{**block, "category": by_index[int(block["index"])]} for block in blocks]
+    except Exception as exc:
+        log.warning("[Ambient Acts] Category selection failed; using one-track fallback: %s", exc)
+        return None
+
+
+def merge_ambient_macro_acts(
+        acts: list[dict[str, Any]],
+        target_duration: float,
+        min_duration: float = AMBIENT_MIN_ACT_DUR,
+) -> list[dict[str, Any]]:
+    """Normalize consecutive boundaries, merge equal categories and absorb short fragments."""
+    duration = max(0.0, float(target_duration or 0.0))
+    minimum = max(1.0, float(min_duration))
+    normalized = []
+    for row in sorted(acts or [], key=lambda item: float(item.get("start", 0.0) or 0.0)):
+        if not isinstance(row, dict):
+            continue
+        try:
+            start = max(0.0, float(row.get("start", 0.0) or 0.0))
+            end = min(duration, float(row.get("end", start) or start))
+        except (TypeError, ValueError):
+            continue
+        category = str(row.get("category", "") or "").strip()
+        if end <= start or not category:
+            continue
+        normalized.append({
+            "start": start, "end": end, "category": category,
+            "summary": str(row.get("summary", "") or "").strip()[:1200],
+        })
+    if not normalized:
+        return []
+    cursor = 0.0
+    for row in normalized:
+        row["start"] = round(cursor, 3)
+        row["end"] = round(max(cursor, row["end"]), 3)
+        cursor = row["end"]
+    normalized[-1]["end"] = round(duration, 3)
+
+    def merge_pair(left_index: int, right_index: int, category_source: int | None = None):
+        left, right = normalized[left_index], normalized[right_index]
+        category = normalized[category_source]["category"] if category_source is not None else left["category"]
+        normalized[left_index:right_index + 1] = [{
+            "start": left["start"], "end": right["end"], "category": category,
+            "summary": " ".join(v for v in (left["summary"], right["summary"]) if v)[:1200],
+        }]
+
+    index = 0
+    while index + 1 < len(normalized):
+        if normalized[index]["category"].casefold() == normalized[index + 1]["category"].casefold():
+            merge_pair(index, index + 1)
+        else:
+            index += 1
+    while len(normalized) > 1:
+        short_index = next(
+            (i for i, row in enumerate(normalized) if row["end"] - row["start"] < minimum),
+            None,
+        )
+        if short_index is None:
+            break
+        if short_index == 0:
+            neighbour = 1
+        elif short_index == len(normalized) - 1:
+            neighbour = short_index - 1
+        else:
+            left, current, right = normalized[short_index - 1], normalized[short_index], normalized[short_index + 1]
+            if left["category"].casefold() == current["category"].casefold():
+                neighbour = short_index - 1
+            elif right["category"].casefold() == current["category"].casefold():
+                neighbour = short_index + 1
+            else:
+                neighbour = short_index - 1 if left["end"] - left["start"] >= right["end"] - right["start"] else short_index + 1
+        left_index, right_index = sorted((short_index, neighbour))
+        if normalized[left_index]["category"].casefold() == normalized[right_index]["category"].casefold():
+            category_source = left_index
+        elif normalized[short_index]["category"].casefold() == normalized[neighbour]["category"].casefold():
+            category_source = short_index
+        else:
+            category_source = neighbour
+        merge_pair(left_index, right_index, category_source)
+        index = 0
+        while index + 1 < len(normalized):
+            if normalized[index]["category"].casefold() == normalized[index + 1]["category"].casefold():
+                merge_pair(index, index + 1)
+            else:
+                index += 1
+    normalized[0]["start"] = 0.0
+    normalized[-1]["end"] = round(duration, 3)
+    cursor = 0.0
+    for row in normalized:
+        row["start"] = round(cursor, 3)
+        cursor = float(row["end"])
+    return [
+        {**row, "start": round(float(row["start"]), 3), "end": round(float(row["end"]), 3)}
+        for row in normalized if float(row["end"]) > float(row["start"])
+    ]
+
+
+def build_ambient_macro_act_crossfade_filter(
+        act_durations: list[float],
+        target_duration: float,
+        crossfade_seconds: float = AMBIENT_ACT_XFADE_SEC,
+) -> str:
+    """Mix prepared act beds with one exact 4s overlap per boundary."""
+    durations = [max(0.001, float(value)) for value in act_durations]
+    if not durations:
+        raise ValueError("at least one ambience act is required")
+    target = max(0.001, float(target_duration))
+    crossfade = max(0.0, float(crossfade_seconds))
+    if len(durations) > 1 and crossfade <= 0.0:
+        raise ValueError("crossfade must be positive for multiple ambience acts")
+    parts = []
+    for index, length in enumerate(durations):
+        expected = length + (crossfade if index < len(durations) - 1 else 0.0)
+        parts.append(
+            f"[{index}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={expected:.6f},asetpts=PTS-STARTPTS[actsrc{index}]"
+        )
+    prior = "actsrc0"
+    for index in range(1, len(durations)):
+        label = f"actmix{index}"
+        parts.append(
+            f"[{prior}][actsrc{index}]acrossfade=d={crossfade:.1f}:c1=tri:c2=tri[{label}]"
+        )
+        prior = label
+    fade_in, fade_out = min(0.8, target), min(2.0, target)
+    parts.append(
+        f"[{prior}]atrim=duration={target:.6f},asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d={fade_in:.3f},"
+        f"afade=t=out:st={max(0.0, target - fade_out):.6f}:d={fade_out:.3f}[ambient_out]"
+    )
+    return ";".join(parts)
+
+
+def _ambient_asset_for_category(
+        categories: dict[str, list[Path]],
+        project_name: str,
+        category: str,
+        catalog_signature: str,
+) -> Path:
+    files = sorted(categories.get(category, []), key=lambda path: path.name.casefold())
+    if not files:
+        raise FileNotFoundError(f"no non-empty ambient asset category: {category}")
+    seed = hashlib.sha256(
+        f"{project_name}|{category}|{catalog_signature}".encode("utf-8", errors="ignore")
+    ).hexdigest()
+    return files[int(seed[:8], 16) % len(files)]
+
+
+def _prepare_ambient_macro_track(
+        state: ProjectState,
+        project_name: str,
+        categories: dict[str, list[Path]],
+        catalog_signature: str,
+        general_context: dict[str, Any] | None,
+        story_summary: str,
+        target_duration: float,
+        whisper_segments: list[dict[str, Any]],
+        narration_language: str,
+) -> Path | None:
+    """Build and cache one full ambience track from labelled macro-acts."""
+    blocks = build_ambient_macro_act_blocks(whisper_segments, target_duration)
+    if not blocks:
+        return None
+    audio_state = state.data.setdefault("audio_mix", {})
+    input_signature = hashlib.sha256(json.dumps({
+        "blocks": blocks, "duration": round(float(target_duration), 3),
+        "categories": sorted(name for name, files in categories.items() if files),
+        "catalog": catalog_signature, "language": str(narration_language or "").casefold(),
+        "summary": str(story_summary or "")[:1800],
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    saved_plan = audio_state.get("context_ambient_macro_acts")
+    if (
+        str(audio_state.get("context_ambient_macro_input_signature", "")) == input_signature
+        and isinstance(saved_plan, list) and saved_plan
+        and all(isinstance(row, dict) and str(row.get("category", "")) in categories for row in saved_plan)
+    ):
+        acts = merge_ambient_macro_acts(saved_plan, target_duration)
+    else:
+        labelled = assign_ambient_macro_act_categories(
+            categories, blocks, general_context, story_summary, project_name, narration_language,
+        )
+        if labelled is None:
+            log.warning("[Ambient Acts] No valid category plan; using one full-length ambience fallback.")
+            return None
+        acts = merge_ambient_macro_acts(labelled, target_duration)
+    if not acts:
+        return None
+
+    resolved = []
+    for index, act in enumerate(acts):
+        asset = _ambient_asset_for_category(categories, project_name, act["category"], catalog_signature)
+        resolved.append({
+            "index": index + 1, "start": round(float(act["start"]), 3),
+            "end": round(float(act["end"]), 3), "category": str(act["category"]),
+            "summary": str(act.get("summary", ""))[:1200],
+            "file": str(asset), "file_name": asset.name,
+        })
+    plan_signature = hashlib.sha256(json.dumps({
+        "version": CONTEXT_AMBIENT_VERSION, "input": input_signature, "acts": resolved,
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    output_path = state.work_dir / f"context_ambient_macro_{plan_signature[:12]}.m4a"
+    audio_state.update({
+        "context_ambient_enabled": True, "context_ambient_category": "macro_acts",
+        "context_ambient_file": resolved[0]["file"],
+        "context_ambient_files": [row["file"] for row in resolved],
+        "context_ambient_output": str(output_path),
+        "context_ambient_catalog_signature": catalog_signature,
+        "context_ambient_version": CONTEXT_AMBIENT_VERSION,
+        "context_ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
+        "context_ambient_macro_acts": resolved,
+        "context_ambient_macro_input_signature": input_signature,
+        "context_ambient_macro_signature": plan_signature,
+    })
+    audio_state.pop("context_ambient_skipped", None)
+    state.save()
+    expected_total = max(0.1, float(target_duration))
+    existing = get_duration(output_path) if output_path.is_file() else None
+    if is_valid_audio(output_path) and existing is not None and abs(existing - expected_total) < 0.05:
+        log.info("[Ambient] Resume reuse | macro acts=%s | output=%.3fs", len(resolved), existing)
+        log.info("[Ambient Acts] %s", " | ".join(
+            f'{row["start"]:.1f}-{row["end"]:.1f}s={row["category"]} ({row["file_name"]})'
+            for row in resolved
+        ))
+        return output_path
+
+    act_paths, logical_lengths = [], []
+    for index, row in enumerate(resolved):
+        logical_length = max(0.1, float(row["end"]) - float(row["start"]))
+        render_length = logical_length + (
+            float(AMBIENT_ACT_XFADE_SEC) if index < len(resolved) - 1 else 0.0
+        )
+        asset_path = Path(row["file"])
+        source_duration = get_duration(asset_path)
+        if source_duration is None or source_duration <= 0.1:
+            raise RuntimeError(f"invalid macro ambient file duration: {asset_path}")
+        loop_overlap = 3.0
+        if source_duration < render_length:
+            if source_duration <= loop_overlap:
+                raise RuntimeError(f"ambient loop source too short: {asset_path}")
+            input_count = max(2, int(math.ceil(
+                (render_length - loop_overlap) / max(0.001, source_duration - loop_overlap)
+            )))
+        else:
+            input_count = 1
+        if input_count > 32:
+            raise RuntimeError(f"ambient macro act requires {input_count} loops: {asset_path}")
+        act_path = state.work_dir / (
+            f"ambient_act_{index + 1:02d}_{plan_signature[:10]}_"
+            f"{hashlib.sha1(str(asset_path).encode()).hexdigest()[:6]}.m4a"
+        )
+        cached = get_duration(act_path) if act_path.is_file() else None
+        if not (is_valid_audio(act_path) and cached is not None and abs(cached - render_length) < 0.05):
+            temp_act = act_path.with_name(act_path.stem + ".tmp.m4a")
+            temp_act.unlink(missing_ok=True)
+            loop_graph = build_context_ambient_filter(
+                input_count, render_length, source_duration, fade_edges=False, loop_crossfade=loop_overlap,
+            )
+            command = [FFMPEG_BIN, "-y"]
+            for _ in range(input_count):
+                command.extend(["-i", str(asset_path)])
+            command.extend([
+                "-filter_complex", loop_graph, "-map", "[ambient_out]",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                "-t", f"{render_length:.6f}", *FFMPEG_CLEAN_META_AV, str(temp_act),
+            ])
+            subprocess.run(
+                command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=max(180, int(render_length * 2.0)),
+            )
+            actual_act = get_duration(temp_act)
+            if not is_valid_audio(temp_act) or actual_act is None or abs(actual_act - render_length) >= 0.05:
+                temp_act.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"ambient act duration mismatch: expected={render_length:.3f} actual={actual_act}"
+                )
+            os.replace(temp_act, act_path)
+        act_paths.append(act_path)
+        logical_lengths.append(logical_length)
+
+    final_temp = output_path.with_name(output_path.stem + ".tmp.m4a")
+    final_temp.unlink(missing_ok=True)
+    command = [FFMPEG_BIN, "-y"]
+    for act_path in act_paths:
+        command.extend(["-i", str(act_path)])
+    graph = build_ambient_macro_act_crossfade_filter(
+        logical_lengths, expected_total, float(AMBIENT_ACT_XFADE_SEC),
+    )
+    command.extend([
+        "-filter_complex", graph, "-map", "[ambient_out]",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-t", f"{expected_total:.6f}", *FFMPEG_CLEAN_META_AV, str(final_temp),
+    ])
+    try:
+        subprocess.run(
+            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=max(240, int(expected_total * 2.0)),
+        )
+        actual = get_duration(final_temp)
+        if not is_valid_audio(final_temp) or actual is None or abs(actual - expected_total) >= 0.05:
+            raise RuntimeError(f"macro ambient duration mismatch: expected={expected_total:.3f} actual={actual}")
+        os.replace(final_temp, output_path)
+    except Exception:
+        final_temp.unlink(missing_ok=True)
+        raise
+    log.info("[Ambient Acts] %s", " | ".join(
+        f'{row["start"]:.1f}-{row["end"]:.1f}s={row["category"]} ({row["file_name"]})'
+        for row in resolved
+    ))
+    log.info(
+        "[Ambient] Macro-acts ready | gain=%.1fdB | xfade=%.1fs | duration=%.3fs | acts=%s",
+        CONTEXT_AMBIENT_GAIN_DB, AMBIENT_ACT_XFADE_SEC, actual, len(resolved),
+    )
+    return output_path
+
+
+def _callout_normalized_tokens(value: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
+    plain = "".join(char for char in normalized if not unicodedata.combining(char))
+    return re.findall(r"[\\w]+", plain, flags=re.UNICODE)
+
+
+def programmatic_callout_input_signature(
+        segments: list[dict[str, Any]], duration: float, narration_language: str, story_sha256: str = "",
+) -> str:
+    payload = [
+        {
+            "start": round(float(item.get("start", 0.0) or 0.0), 3),
+            "end": round(float(item.get("end", 0.0) or 0.0), 3),
+            "text": str(item.get("text", "") or ""),
+        }
+        for item in (segments or []) if isinstance(item, dict)
+    ]
+    return hashlib.sha256(json.dumps({
+        "version": PROGRAMMATIC_CALLOUT_VERSION, "segments": payload,
+        "duration": round(float(duration), 3), "language": str(narration_language or "").casefold(),
+        "story": str(story_sha256 or ""), "enabled": bool(ENABLE_PROGRAMMATIC_CALLOUTS),
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def plan_programmatic_callouts(
+        segments: list[dict[str, Any]], duration: float, narration_language: str, project_name: str = "",
+) -> list[dict[str, Any]]:
+    """Ask once for sparse cards, then verify every text token against nearby Whisper words."""
+    total = max(0.0, float(duration or 0.0))
+    if not ENABLE_PROGRAMMATIC_CALLOUTS or total < 12.0 or not segments:
+        return []
+    valid_segments, transcript_rows = [], []
+    for item in segments:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = float(item.get("start", 0.0) or 0.0)
+            end = float(item.get("end", start) or start)
+        except (TypeError, ValueError):
+            continue
+        text_value = str(item.get("text", "") or "").strip()
+        if end > start and text_value:
+            valid_segments.append((start, end, text_value))
+            transcript_rows.append(f"[{start:.2f}-{end:.2f}] {text_value}")
+    if not transcript_rows:
+        return []
+    language = str(narration_language or "en").upper()
+    prompt = f"""
+Extract sparse, useful on-screen fact/chapter cards from the Whisper transcript below.
+Output language MUST be {language}; do not translate names, dates, places, figures or quotes.
+Only use information explicitly spoken in the timestamped transcript. Never infer, calculate, embellish or invent a fact. Do not duplicate normal subtitles.
+Allowed type: chapter, location, date, stat, quote_fact.
+JSON fields: type, title, subtitle (optional), start_sec, duration_sec.
+title: 1-4 short words, digits/year/location or exact spoken phrase. subtitle: optional, max 6 words, also supported by nearby spoken words.
+start_sec must point to the actual mention. duration_sec must be 3.0-4.2.
+For an artistic story without explicit numbers/dates, 1-3 restrained location/time/chapter cards are allowed only when directly supported; otherwise return zero cards.
+Return JSON only: {{"cards":[...]}}. Prefer fewer cards; an empty list is correct.
+PROJECT: {project_name}
+TRANSCRIPT:
+{chr(10).join(transcript_rows)[:18000]}
+""".strip()
+    try:
+        response = str(call_text_api(prompt) or "").strip()
+        match = re.search(r"\{.*\}", response, flags=re.DOTALL)
+        if not match:
+            return []
+        parsed = json.loads(match.group(0))
+        rows = parsed.get("cards") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            return []
+    except Exception as exc:
+        log.warning("[Callouts] Planning request failed safely; no cards will be rendered: %s", exc)
+        return []
+    candidates = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        card_type = str(row.get("type", "") or "").casefold().strip()
+        if card_type not in {"chapter", "location", "date", "stat", "quote_fact"}:
+            continue
+        title = re.sub(r"\\s+", " ", str(row.get("title", "") or "")).strip()
+        subtitle = re.sub(r"\\s+", " ", str(row.get("subtitle", "") or "")).strip()
+        title_tokens = _callout_normalized_tokens(title)
+        subtitle_tokens = _callout_normalized_tokens(subtitle)
+        if not title_tokens or len(title_tokens) > 4 or len(subtitle_tokens) > 6:
+            continue
+        try:
+            start = float(row.get("start_sec"))
+            card_duration = float(row.get("duration_sec", 3.6))
+        except (TypeError, ValueError):
+            continue
+        end = start + card_duration
+        if not 3.0 <= card_duration <= 4.2 or start < 3.0 or end > total - 4.0:
+            continue
+        nearby = " ".join(
+            value for seg_start, seg_end, value in valid_segments
+            if seg_end >= start - 5.0 and seg_start <= end + 5.0
+        )
+        spoken = set(_callout_normalized_tokens(nearby))
+        if not all(token in spoken for token in title_tokens):
+            continue
+        if subtitle_tokens and not all(token in spoken for token in subtitle_tokens):
+            continue
+        candidates.append({
+            "type": card_type, "title": title, "subtitle": subtitle,
+            "start_sec": round(start, 3), "duration_sec": round(card_duration, 3),
+            "end_sec": round(end, 3),
+        })
+    candidates.sort(key=lambda card: (card["start_sec"], card["title"].casefold()))
+    accepted, seen = [], set()
+    max_cards = max(0, int(math.floor(total / 60.0 * float(CALLOUT_MAX_PER_MINUTE))))
+    for card in candidates:
+        title_key = " ".join(_callout_normalized_tokens(card["title"]))
+        if title_key in seen:
+            continue
+        if accepted and card["start_sec"] - accepted[-1]["start_sec"] < float(CALLOUT_MIN_GAP_SEC):
+            continue
+        accepted.append(card)
+        seen.add(title_key)
+        if len(accepted) >= max_cards:
+            break
+    log.info("[Callouts] Planned %s cards: %s", len(accepted), " | ".join(
+        f'{item["start_sec"]:.1f}s {item["type"]}:{item["title"]}' for item in accepted
+    ) or "none")
+    return accepted
+
+
+def render_programmatic_callout_png(
+        card: dict[str, Any], output_path: Path, visual_style_id: str = "realistic",
+) -> Path | None:
+    """Draw a clean translucent Unicode card with Pillow; never ask an image model for text."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        style = normalize_visual_style(visual_style_id)
+        fonts = [
+            Path(os.environ.get("WINDIR", r"C:\\Windows")) / "Fonts" / "segoeui.ttf",
+            Path(os.environ.get("WINDIR", r"C:\\Windows")) / "Fonts" / "arial.ttf",
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        ]
+        font_path = next((path for path in fonts if path.is_file()), None)
+        if font_path is None:
+            log.warning("[Callouts] No installed Unicode font found; skipping %s", card.get("title", "card"))
+            return None
+        title_font, subtitle_font = ImageFont.truetype(str(font_path), 38), ImageFont.truetype(str(font_path), 25)
+        probe = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+        probe_draw = ImageDraw.Draw(probe)
+        title, subtitle = str(card.get("title", "") or "").strip(), str(card.get("subtitle", "") or "").strip()
+        if not title:
+            return None
+        max_text_width = 568
+        def wrap(value: str, font) -> list[str]:
+            rows, current = [], ""
+            for word in value.split():
+                candidate = f"{current} {word}".strip()
+                if current and probe_draw.textbbox((0, 0), candidate, font=font)[2] > max_text_width:
+                    rows.append(current)
+                    current = word
+                else:
+                    current = candidate
+            if current:
+                rows.append(current)
+            return rows[:2]
+        title_lines = wrap(title, title_font)
+        subtitle_lines = wrap(subtitle, subtitle_font) if subtitle else []
+        title_h = sum(probe_draw.textbbox((0, 0), line, font=title_font)[3] + 3 for line in title_lines)
+        subtitle_h = sum(probe_draw.textbbox((0, 0), line, font=subtitle_font)[3] + 2 for line in subtitle_lines)
+        width = 650
+        height = max(92, 24 + title_h + (8 + subtitle_h if subtitle_lines else 18))
+        image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        accent = (238, 184, 112, 245) if style not in {"comic_explainer", "cartoon_2d"} else (112, 190, 255, 250)
+        draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=18,
+                               fill=(17, 20, 24, 218), outline=(255, 255, 255, 38), width=1)
+        draw.rounded_rectangle((0, 0, 7, height - 1), radius=3, fill=accent)
+        y = 16
+        for line in title_lines:
+            draw.text((25, y), line, font=title_font, fill=(255, 255, 255, 255))
+            y += probe_draw.textbbox((0, 0), line, font=title_font)[3] + 3
+        if subtitle_lines:
+            y += 6
+            for line in subtitle_lines:
+                draw.text((25, y), line, font=subtitle_font, fill=(214, 219, 225, 245))
+                y += probe_draw.textbbox((0, 0), line, font=subtitle_font)[3] + 2
+        image.save(output_path, format="PNG", optimize=True)
+        with Image.open(output_path) as check:
+            return output_path if check.mode == "RGBA" and check.width <= int(1920 * 0.38) else None
+    except Exception as exc:
+        log.warning("[Callouts] PNG render failed for %s: %s", card.get("title", "card"), exc)
+        return None
+
+
+def render_programmatic_callout_assets(
+        cards: list[dict[str, Any]], output_dir: Path, visual_style_id: str,
+) -> list[dict[str, Any]]:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = []
+    for index, source in enumerate(cards or []):
+        card = dict(source)
+        signature = hashlib.sha256(json.dumps({
+            "card": {key: card.get(key) for key in ("type", "title", "subtitle", "start_sec", "duration_sec")},
+            "style": normalize_visual_style(visual_style_id), "version": PROGRAMMATIC_CALLOUT_VERSION,
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+        png = output_dir / f"callout_{index + 1:02d}_{signature}.png"
+        if not png.is_file() or png.stat().st_size <= 64:
+            if render_programmatic_callout_png(card, png, visual_style_id) is None:
+                continue
+        card["png_path"] = str(png)
+        card["end_sec"] = round(float(card["start_sec"]) + float(card["duration_sec"]), 3)
+        result.append(card)
+    return result
+
+
+def build_programmatic_callout_filter_graph(
+        look_filter: str, subtitle_filter: str, cards: list[dict[str, Any]],
+) -> str:
+    """One graph: Unified Look Pass -> crisp timed PNG overlays -> final subtitle/ASS layer."""
+    parts = [f"[0:v]{str(look_filter or 'null')}[lookpass]"]
+    prior = "lookpass"
+    valid = [card for card in (cards or []) if str(card.get("png_path", "")).strip()]
+    for index, card in enumerate(valid):
+        start = float(card.get("start_sec", 0.0))
+        end = float(card.get("end_sec", start + float(card.get("duration_sec", 0.0))))
+        image_label, overlay_label = f"callout_image{index}", f"callout_overlay{index}"
+        parts.append(
+            f"[{index + 1}:v]format=rgba,"
+            f"fade=t=in:st={start:.3f}:d=0.350:alpha=1,"
+            f"fade=t=out:st={max(start, end - 0.35):.3f}:d=0.350:alpha=1[{image_label}]"
+        )
+        parts.append(
+            f"[{prior}][{image_label}]overlay=x=64:y=64:"
+            f"enable='between(t\\\\,{start:.3f}\\\\,{end:.3f})':eof_action=pass[{overlay_label}]"
+        )
+        prior = overlay_label
+    parts.append(f"[{prior}]{subtitle_filter}[v]")
+    return ";".join(parts)
+
+
+def build_hook_punchin_plan(
+        segments: list[dict[str, Any]], clip_start: float, clip_duration: float,
+        source_duration: float | None = None, target_duration: float | None = None,
+) -> dict[str, Any]:
+    """Plan a 2-phase hook cut only at a Whisper pause or word boundary."""
+    start = max(0.0, float(clip_start or 0.0))
+    duration = max(0.0, float(target_duration if target_duration is not None else clip_duration))
+    source = float(source_duration if source_duration is not None else clip_duration)
+    start_trim = float(HOOK_START_TRIM_SECONDS) if source - duration >= float(HOOK_START_TRIM_MIN_EXTRA) else 0.0
+    disabled = {
+        "enabled": False, "split_seconds": None, "zoom_factor": 1.0,
+        "focus_x": 0.5, "focus_y": 0.5, "start_trim": round(start_trim, 3),
+    }
+    if not ENABLE_DYNAMIC_HOOK_PACING or start >= float(HOOK_WINDOW_SEC) or duration < float(HOOK_PUNCHIN_MIN_DUR):
+        return disabled
+    words = []
+    clip_end = start + duration
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        segment_start = float(segment.get("start", 0.0) or 0.0)
+        items = segment.get("words") if isinstance(segment.get("words"), list) else []
+        if not items:
+            text_value = str(segment.get("text", "") or "").strip()
+            segment_end = float(segment.get("end", segment_start) or segment_start)
+            if text_value and re.search(r"[.!?…]$", text_value) and start < segment_end < clip_end:
+                words.append((segment_end, segment_end, text_value))
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                word_start = float(item.get("start", segment_start))
+                word_end = float(item.get("end", word_start))
+            except (TypeError, ValueError):
+                continue
+            if word_end > start and word_start < clip_end:
+                words.append((word_start, word_end, str(item.get("word", "") or "")))
+    words.sort(key=lambda row: (row[0], row[1]))
+    lower, upper, target = duration * 0.35, duration * 0.62, duration * 0.48
+    pause_candidates, boundary_candidates = [], []
+    for index, (_, word_end, token) in enumerate(words):
+        next_start = words[index + 1][0] if index + 1 < len(words) else clip_end
+        gap = max(0.0, next_start - word_end)
+        point = word_end + gap * 0.5 if gap >= 0.12 else word_end
+        relative = point - start
+        if lower <= relative <= upper:
+            boundary_candidates.append(relative)
+            if gap >= 0.12 or re.search(r"[.!?…][\\"'»)]*$", token.strip()):
+                pause_candidates.append((relative, gap))
+    pool = pause_candidates if pause_candidates else [(value, 0.0) for value in boundary_candidates]
+    if not pool:
+        return disabled
+    selected = min(pool, key=lambda item: (abs(item[0] - target), -item[1]))
+    digest = hashlib.sha256(f"{start:.3f}|{duration:.3f}|{HOOK_PUNCHIN_VERSION}".encode()).hexdigest()
+    zoom = 1.14 + (int(digest[:8], 16) / 0xFFFFFFFF) * 0.04
+    return {
+        "enabled": True, "split_seconds": round(float(selected[0]), 3),
+        "zoom_factor": round(zoom, 3),
+        "focus_x": 0.38 if int(digest[8:10], 16) % 2 == 0 else 0.62,
+        "focus_y": 0.43 if int(digest[10:12], 16) % 2 == 0 else 0.57,
+        "start_trim": round(start_trim, 3), "pause_gap": round(float(selected[1]), 3),
+    }
+
+
+def build_hook_punchin_video_filter(
+        split_seconds: float, zoom_factor: float = 1.16, focus_x: float = 0.5, focus_y: float = 0.5,
+        speed_factor: float = 1.0, rotation: float = 0.0, crop_ratio: float = 1.0,
+        contrast: float = 1.0, brightness: float = 0.0, saturation: float = 1.0,
+        grain: int = 0, pad_seconds: float = 0.0, fps: int = FPS,
+) -> str:
+    """Create frame-accurate phase-1 / phase-2 zoom with one clean hard cut."""
+    split = max(0.1, float(split_seconds))
+    zoom = max(1.0, float(zoom_factor))
+    width, height = int(round(1920 * zoom)), int(round(1080 * zoom))
+    x = int(round(max(0, width - 1920) * min(1.0, max(0.0, float(focus_x)))))
+    y = int(round(max(0, height - 1080) * min(1.0, max(0.0, float(focus_y)))))
+    return (
+        f"setpts=PTS-STARTPTS,setpts=PTS/{float(speed_factor):.6f},"
+        f"rotate={float(rotation):.9f}:ow=iw:oh=ih:bilinear=1,"
+        f"crop=iw*{float(crop_ratio):.6f}:ih*{float(crop_ratio):.6f},"
+        f"scale=1920:1080:flags=lanczos,fps={int(fps)},split=2[hook_base1][hook_base2];"
+        f"[hook_base1]trim=duration={split:.6f},setpts=PTS-STARTPTS[hook_phase1];"
+        f"[hook_base2]trim=start={split:.6f},setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:flags=lanczos,crop=1920:1080:x={x}:y={y}[hook_phase2];"
+        f"[hook_phase1][hook_phase2]concat=n=2:v=1:a=0,"
+        f"eq=contrast={float(contrast):.4f}:brightness={float(brightness):.4f}:saturation={float(saturation):.4f},"
+        f"noise=alls={int(grain)}:allf=t+u,"
+        f"tpad=stop_mode=clone:stop_duration={max(0.0, float(pad_seconds)):.3f},setsar=1,format=yuv420p"
+    )
+
+
+def intro_audio_status_message(has_audio: bool) -> str:
+    if has_audio:
+        return "[Intro] Сохраняю исходную аудиодорожку Flow с gain=0.150; intro_ambience=True."
+    return "[Intro Audio] Аудиодорожка интро отключена после silent mastering; intro_ambience=False."
 
 
 def build_transition_sfx_event_records(
@@ -17281,12 +18106,12 @@ def build_audio_mix_filter(
         chains.append(
             f"[{int(ambient_input_index)}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"atrim=duration={duration_text},asetpts=PTS-STARTPTS,"
-            "highpass=f=65,lowpass=f=7000,equalizer=f=2000:t=q:w=1.2:g=-3.5,"
+            "highpass=f=65,lowpass=f=4200,equalizer=f=2000:t=q:w=1.2:g=-3.5,"
             f"volume={float(CONTEXT_AMBIENT_GAIN_DB):.2f}dB[ambient_preduck]"
         )
         chains.append(
             "[ambient_preduck][voice_sidechain]"
-            "sidechaincompress=threshold=0.015:ratio=4:attack=70:release=500:makeup=1"
+            "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1"
             "[ambient_ducked]"
         )
     else:
@@ -17385,8 +18210,8 @@ def add_audio_to_video(
     )
     if use_ambient:
         log.info(
-            "[Ambient] EQ=65Hz-7kHz, 2kHz=-3.5dB, gain=%.1fdB; "
-            "sidechaincompress threshold=0.015 ratio=4 attack=70ms release=500ms",
+            "[Ambient] EQ=65Hz-4.2kHz, 2kHz=-3.5dB, gain=%.1fdB; "
+            "sidechaincompress threshold=0.02 ratio=2.5 attack=100ms release=700ms",
             CONTEXT_AMBIENT_GAIN_DB,
         )
     try:
