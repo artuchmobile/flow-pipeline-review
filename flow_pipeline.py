@@ -5893,8 +5893,9 @@ def master_main_video_insert(
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
+        split_after_speed = float(hook_plan["split_seconds"]) * pts_factor
         vf = build_hook_punchin_video_filter(
-            hook_plan["split_seconds"], hook_plan["zoom_factor"],
+            split_after_speed, hook_plan["zoom_factor"],
             hook_plan["focus_x"], hook_plan["focus_y"],
             speed_factor=1.0 / pts_factor, rotation=angle, crop_ratio=crop,
             contrast=contrast, brightness=brightness, saturation=saturation,
@@ -5902,7 +5903,7 @@ def master_main_video_insert(
         )
         log.info(
             "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx)",
-            output_path.name, float(hook_plan["split_seconds"]), float(hook_plan["zoom_factor"]),
+            output_path.name, split_after_speed, float(hook_plan["zoom_factor"]),
         )
     else:
         vf = (
@@ -17555,7 +17556,8 @@ def build_hook_punchin_video_filter(
         grain: int = 0, pad_seconds: float = 0.0, fps: int = FPS,
 ) -> str:
     """Create frame-accurate phase-1 / phase-2 zoom with one clean hard cut."""
-    split = max(0.1, float(split_seconds))
+    frame_rate = max(1, int(fps))
+    split = max(1.0 / frame_rate, round(float(split_seconds) * frame_rate) / frame_rate)
     zoom = max(1.0, float(zoom_factor))
     width, height = int(round(1920 * zoom)), int(round(1080 * zoom))
     x = int(round(max(0, width - 1920) * min(1.0, max(0.0, float(focus_x)))))
@@ -19122,8 +19124,9 @@ def normalize_intro_clip_duration(
         *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
+        split_after_speed = float(hook_plan["split_seconds"]) / speed_pts
         vf = build_hook_punchin_video_filter(
-            hook_plan["split_seconds"], hook_plan["zoom_factor"],
+            split_after_speed, hook_plan["zoom_factor"],
             hook_plan["focus_x"], hook_plan["focus_y"],
             speed_factor=speed_pts, rotation=angle, crop_ratio=crop,
             contrast=contrast, brightness=brightness, saturation=saturation,
@@ -19131,7 +19134,7 @@ def normalize_intro_clip_duration(
         )
         log.info(
             "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx, clip_start=%.3fs)",
-            path.name, float(hook_plan["split_seconds"]), float(hook_plan["zoom_factor"]), clip_start,
+            path.name, split_after_speed, float(hook_plan["zoom_factor"]), clip_start,
         )
     else:
         vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
