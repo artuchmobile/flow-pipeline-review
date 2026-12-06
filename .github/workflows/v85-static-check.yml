@@ -43,7 +43,10 @@ jobs:
 
           source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
           module = ast.parse(source, filename="flow_pipeline.py")
-          wanted = {"_normalized_narration_tokens", "proofread_whisper_segments"}
+          wanted = {
+              "_normalized_narration_tokens", "_phonetic_merge_key",
+              "_merge_split_whisper_tokens", "proofread_whisper_segments",
+          }
           nodes = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
           assert {node.name for node in nodes} == wanted
           ns = {"Any": Any, "difflib": difflib, "re": re, "unicodedata": unicodedata}

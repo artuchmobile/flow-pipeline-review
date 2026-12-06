@@ -556,6 +556,7 @@ jobs:
           # Execute the real MiDaS prompt classifier and its production regexes in isolation.
           living_functions = {
               "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_strip_midas_service_and_negative_clauses",
               "_find_positive_living_match", "scene_has_living_subject",
           }
           living_patterns = {
@@ -710,6 +711,7 @@ jobs:
           # MiDaS: negative human phrases are masked locally, later positive people remain visible.
           living_names = {
               "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_strip_midas_service_and_negative_clauses",
               "_find_positive_living_match", "scene_has_living_subject",
           }
           living_patterns = {
@@ -1071,10 +1073,10 @@ jobs:
                       "narrative_role": "supporting", "visual_reference_priority": "supporting",
                   },
               ]}
-              mother_only = "CAST=SUPPORTING\\nSHOT PLAN: woman lying on a simple cot inside a clay hut"
+              mother_only = "CAST=SUPPORTING\nSHOT PLAN: woman lying on a simple cot inside a clay hut"
               selected_supporting = ref_ns["references_for_scene"](bible, mother_only)
               selected_both = ref_ns["references_for_scene"](
-                  bible, "CAST=BOTH\\nSHOT PLAN: woman lying on a simple cot inside a clay hut",
+                  bible, "CAST=BOTH\nSHOT PLAN: woman lying on a simple cot inside a clay hut",
               )
               assert selected_supporting == [], [str(p) for p in selected_supporting]
               assert selected_both == [], [str(p) for p in selected_both]
@@ -1162,9 +1164,9 @@ jobs:
           exec(compile(ast.Module(body=hook_assignments + hook_nodes, type_ignores=[]),
                        "v871_hook_midas.py", "exec"), hook_ns)
           empty_cast_prompt = (
-              "CAST=NONE\\nSHOT PLAN: sunlit empty coastal pier at dawn\\n"
-              "STRICTLY ZERO PEOPLE: no human figures, no visible human presence, no human silhouettes\\n"
-              "Do not depict/show/include/add any human, people, person, figure or face in this shot.\\n"
+              "CAST=NONE\nSHOT PLAN: sunlit empty coastal pier at dawn\n"
+              "STRICTLY ZERO PEOPLE: no human figures, no visible human presence, no human silhouettes\n"
+              "Do not depict/show/include/add any human, people, person, figure or face in this shot.\n"
               "ABSOLUTE FINAL VISUAL STYLE LOCK: human proportions are irrelevant; keep the scene empty."
           )
           none_result = hook_ns["scene_has_living_subject"](
