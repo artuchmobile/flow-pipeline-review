@@ -3839,9 +3839,138 @@ def _normalized_narration_tokens(text: str) -> list[tuple[str, str]]:
     return result
 
 
+
+def _phonetic_merge_key(value: str) -> str:
+    """Normalize Russian e/ё and common voiced/unvoiced consonant pairs."""
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("ё", "е")
+    return text.translate(str.maketrans({
+        "б": "п", "п": "п", "в": "ф", "ф": "ф", "г": "к", "к": "к",
+        "д": "т", "т": "т", "ж": "ш", "ш": "ш", "з": "с", "с": "с",
+    }))
+
+
+def _merge_split_whisper_tokens(
+        segments: list[dict[str, Any]],
+        source_tokens: list[tuple[str, str]],
+) -> tuple[int, set[int]]:
+    """Merge a two-token Whisper fragment only when context identifies one source word."""
+    pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
+    rows = []
+    for segment_index, segment in enumerate(segments or []):
+        if not isinstance(segment, dict):
+            continue
+        words = segment.get("words") if isinstance(segment.get("words"), list) else []
+        if words:
+            for word_index, item in enumerate(words):
+                if not isinstance(item, dict):
+                    continue
+                value = str(item.get("word", "") or "")
+                matches = list(pattern.finditer(value))
+                if len(matches) != 1:
+                    continue
+                match = matches[0]
+                rows.append({
+                    "segment": segment_index, "word_index": word_index,
+                    "start": match.start(), "end": match.end(),
+                    "raw": match.group(0),
+                    "norm": unicodedata.normalize("NFKC", match.group(0)).casefold(),
+                })
+        else:
+            value = str(segment.get("text", "") or "")
+            for match in pattern.finditer(value):
+                rows.append({
+                    "segment": segment_index, "word_index": None,
+                    "start": match.start(), "end": match.end(),
+                    "raw": match.group(0),
+                    "norm": unicodedata.normalize("NFKC", match.group(0)).casefold(),
+                })
+
+    candidates = []
+    for wi in range(len(rows) - 1):
+        first, second = rows[wi], rows[wi + 1]
+        if first["segment"] != second["segment"] or len(first["norm"]) > 3:
+            continue
+        if first["word_index"] is not None and second["word_index"] is not None:
+            if second["word_index"] != first["word_index"] + 1:
+                continue
+        pair_key = _phonetic_merge_key(first["norm"] + second["norm"])
+        if len(pair_key) < 4:
+            continue
+        for si, (source_norm, source_raw) in enumerate(source_tokens):
+            if not 4 <= len(source_norm) <= 28:
+                continue
+            left_anchor = (
+                wi > 0 and rows[wi - 1]["segment"] == first["segment"]
+                and si > 0 and rows[wi - 1]["norm"] == source_tokens[si - 1][0]
+            )
+            right_anchor = (
+                wi + 2 < len(rows) and rows[wi + 2]["segment"] == first["segment"]
+                and si + 1 < len(source_tokens)
+                and rows[wi + 2]["norm"] == source_tokens[si + 1][0]
+            )
+            if not (left_anchor or right_anchor):
+                continue
+            source_key = _phonetic_merge_key(source_norm)
+            similarity = difflib.SequenceMatcher(None, pair_key, source_key, autojunk=False).ratio()
+            if pair_key == source_key or similarity >= 0.86:
+                candidates.append((int(left_anchor) + int(right_anchor), similarity, -wi, wi, source_raw))
+
+    candidates.sort(reverse=True)
+    used_rows = set()
+    merges = []
+    for _, _, _, wi, source_raw in candidates:
+        if wi in used_rows or wi + 1 in used_rows:
+            continue
+        first, second = rows[wi], rows[wi + 1]
+        if first["segment"] != second["segment"]:
+            continue
+        replacement = source_raw
+        if first["raw"].isupper() and len(first["raw"]) > 1:
+            replacement = replacement.upper()
+        elif first["raw"][:1].isupper():
+            replacement = replacement[:1].upper() + replacement[1:]
+        merges.append((wi, first, second, replacement))
+        used_rows.update((wi, wi + 1))
+
+    changed_segments = set()
+    for _, first, second, replacement in sorted(merges, key=lambda row: row[0], reverse=True):
+        segment_index = int(first["segment"])
+        segment = segments[segment_index]
+        words = segment.get("words") if isinstance(segment.get("words"), list) else []
+        if first["word_index"] is not None and second["word_index"] is not None:
+            first_index, second_index = int(first["word_index"]), int(second["word_index"])
+            first_item, second_item = words[first_index], words[second_index]
+            first_text = str(first_item.get("word", "") or "")
+            second_text = str(second_item.get("word", "") or "")
+            first_match = pattern.search(first_text)
+            second_matches = list(pattern.finditer(second_text))
+            if first_match is None or len(second_matches) != 1:
+                continue
+            second_match = second_matches[0]
+            first_item["word"] = (
+                first_text[:first_match.start()] + replacement + second_text[second_match.end():]
+            )
+            if "end" in second_item:
+                first_item["end"] = second_item["end"]
+            del words[second_index]
+            segment["text"] = "".join(str(item.get("word", "") or "") for item in words)
+        else:
+            current = str(segment.get("text", "") or "")
+            start, end = int(first["start"]), int(second["end"])
+            span = current[start:end]
+            span_matches = list(pattern.finditer(span))
+            if len(span_matches) != 2:
+                continue
+            merged = span[:span_matches[0].start()] + replacement + span[span_matches[1].end():]
+            segment["text"] = current[:start] + merged + current[end:]
+        changed_segments.add(segment_index)
+    return len(merges), changed_segments
+
+
 def proofread_whisper_segments(
         segments: list[dict[str, Any]],
         source_text: str,
+        _allow_fragment_merge: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Align Whisper tokens to source text conservatively without changing timestamps."""
     corrected = []
@@ -3852,6 +3981,18 @@ def proofread_whisper_segments(
         corrected.append(copied)
 
     source_tokens = _normalized_narration_tokens(source_text)
+    if _allow_fragment_merge:
+        merge_count, merged_segments = _merge_split_whisper_tokens(corrected, source_tokens)
+        if merge_count:
+            corrected_again, merge_stats = proofread_whisper_segments(
+                corrected, source_text, _allow_fragment_merge=False,
+            )
+            merge_stats["segments_changed"] = min(
+                len(corrected_again), merge_stats["segments_changed"] + len(merged_segments),
+            )
+            merge_stats["token_edits"] += merge_count
+            return corrected_again, merge_stats
+
     token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
     whisper_tokens = []
     seg_joined_texts: dict[int, str] = {}
@@ -7195,6 +7336,7 @@ Return ONLY the final video prompt, 70-120 words.
                 max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
             )
         generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+        generated += "\n\n" + FULL_BLEED_FRAME_RULES
         generated = append_selected_visual_style(generated, "video")
         return enforce_flow_ambience_only_audio(
             apply_visible_text_language_rule(
@@ -7214,6 +7356,7 @@ Return ONLY the final video prompt, 70-120 words.
             max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
     fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+    fallback += "\n\n" + FULL_BLEED_FRAME_RULES
     fallback = append_selected_visual_style(fallback, "video")
     return enforce_flow_ambience_only_audio(
         apply_visible_text_language_rule(
@@ -7309,6 +7452,7 @@ Return ONLY the final image prompt, 40-75 words.
             base_prompt, main_characters, plan_entry, max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
     base_prompt += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+    base_prompt += "\n\n" + FULL_BLEED_FRAME_RULES
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
     return apply_visible_text_language_rule(
         apply_youtube_content_safety_rules(formatted, "image"), target_lang
@@ -22049,6 +22193,16 @@ async def process_project(
             parallax_strength = 1.0
             quality_retry_count = int(record.get("quality_retry_count", 0) or 0)
             existing_quality_issues = image_quality_issues(image_path, project_style) if is_valid_image(image_path) else []
+            if existing_quality_issues and _only_side_seam_issues(existing_quality_issues):
+                seam_repair = repair_image_side_seam(image_path)
+                if seam_repair:
+                    log.warning(
+                        "[Image QA] Scene %s: removed %.2f%% %s edge strip at x=%s; "
+                        "center crop + LANCZOS -> %sx%s, no stretching.",
+                        idx + 1, seam_repair["removed_percent"], seam_repair["side"],
+                        seam_repair["boundary_x"], seam_repair["output_size"][0], seam_repair["output_size"][1],
+                    )
+                    existing_quality_issues = image_quality_issues(image_path, project_style)
 
             # Do not reuse a rendered MP4 when its source image is missing: there is
             # no way to verify that cached visual, so regenerate from a reviewable still.
@@ -22282,6 +22436,15 @@ async def process_project(
                     )
 
                     generated_issues = image_quality_issues(image_path, project_style)
+                    if generated_issues and _only_side_seam_issues(generated_issues):
+                        seam_repair = repair_image_side_seam(image_path)
+                        if seam_repair:
+                            log.warning(
+                                "[Image QA] Scene %s: isolated %s seam (%.2f%%) cropped; output=%sx%s.",
+                                idx + 1, seam_repair["side"], seam_repair["removed_percent"],
+                                seam_repair["output_size"][0], seam_repair["output_size"][1],
+                            )
+                            generated_issues = image_quality_issues(image_path, project_style)
                     if generated_issues and quality_retry_count < IMAGE_QUALITY_RETRIES:
                         quality_retry_count += 1
                         record["quality_retry_count"] = quality_retry_count
@@ -22308,6 +22471,16 @@ async def process_project(
                             reference_images=scene_reference_images,
                         )
                         generated_issues = image_quality_issues(image_path, project_style)
+                        if generated_issues and _only_side_seam_issues(generated_issues):
+                            seam_repair = repair_image_side_seam(image_path)
+                            if seam_repair:
+                                log.warning(
+                                    "[Image QA] Scene %s: after the single QA retry, removed remaining %.2f%% %s seam; "
+                                    "clean output=%sx%s.",
+                                    idx + 1, seam_repair["removed_percent"], seam_repair["side"],
+                                    seam_repair["output_size"][0], seam_repair["output_size"][1],
+                                )
+                                generated_issues = image_quality_issues(image_path, project_style)
                 except FlowGenerationRejectedError as exc:
                     generation_failed = True
                     generation_failure_reason = f"Flow rejection: {exc}"
@@ -22419,7 +22592,7 @@ async def process_project(
                     else:
                         record.pop("quality_issues", None)
                         log.info(
-                            "✅ [Image QA] Scene %s: цветное изображение, без обнаруженных широких чёрных боковых полос.",
+                            "✅ [Image QA] Scene %s: цветной полноэкранный 16:9 кадр; дефекты рамки/полос/швов не обнаружены.",
                             idx + 1,
                         )
                     record["needs_regeneration"] = False
