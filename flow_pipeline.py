@@ -6253,6 +6253,7 @@ def master_main_video_insert(
         "[Veo Inserts] start_trim=%.3fs | source=%.3fs target=%.3fs | clip_start=%.3fs",
         start_trim, current, target, clip_start,
     )
+    duration_tolerance = 0.0005 if hook_plan.get("enabled") else 0.12
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
@@ -6281,7 +6282,7 @@ def master_main_video_insert(
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
             actual = get_duration(temp)
             if is_valid_video(temp) and not has_audio_stream(temp) and actual is not None and abs(
-                    actual - target) <= 0.12:
+                    actual - target) <= duration_tolerance:
                 temp.replace(output_path)
                 delta = abs(float(actual) - float(target))
                 log.info(
@@ -19539,6 +19540,7 @@ def normalize_intro_clip_duration(
         "[Intro Master] %s start_trim=%.3fs | source=%.3fs target=%.3fs",
         path.name, start_trim, current, target_duration,
     )
+    duration_tolerance = 0.0005 if hook_plan.get("enabled") else 0.10
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
@@ -19569,7 +19571,7 @@ def normalize_intro_clip_duration(
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
                 actual = get_duration(temp)
                 if is_valid_video(temp) and actual is not None and abs(
-                        actual - target_duration) <= 0.10 and not has_audio_stream(temp):
+                        actual - target_duration) <= duration_tolerance and not has_audio_stream(temp):
                     temp.replace(path)
                     delta = abs(float(actual) - float(target_duration))
                     log.info(
