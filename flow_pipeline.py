@@ -35,7 +35,21 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87"
+PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"
+
+FULL_BLEED_FRAME_RULES = (
+    "STRICTLY full-bleed edge-to-edge 16:9 widescreen composition; the actual scene fills the complete canvas. "
+    "NO square 1:1 framing inside a 16:9 canvas; NO solid, blurred, coloured or artificial sidebars/pillarboxes; "
+    "NO canvas, paper, photograph or picture frames; NO split-screen, side-by-side portraits, diptych, triptych, "
+    "collage or multi-panel layout; NO watermarks, stock-photo marks, marketplace logos, Avito marks, brand logos "
+    "or generator signatures. The image is one uninterrupted scene, not a picture placed inside another picture."
+)
+MULTI_REFERENCE_SINGLE_SHOT_RULE = (
+    "SINGLE-SHOT MULTI-REFERENCE LOCK: single continuous unified 16:9 camera shot with all visible subjects sharing "
+    "the same physical space — strictly no split-screen or side-by-side portraits, no diptych, collage or panels. "
+    "Use each attached reference only to preserve the identity of its corresponding visible character."
+)
+
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -459,7 +473,7 @@ HOOK_WINDOW_SEC = 28.0
 HOOK_PUNCHIN_MIN_DUR = 6.8
 HOOK_START_TRIM_MIN_EXTRA = 0.6
 HOOK_START_TRIM_SECONDS = 0.4
-HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-punchin-v87"
+HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-headroom-v87.1"
 
 ENABLE_SLIDE_CUTIN = True
 SLIDE_CUTIN_MIN_DUR = 6.5
@@ -812,9 +826,19 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
     lock = (
         f"{FLOW_FINAL_STYLE_LOCK_START} — {style.upper()}\n"
         f"Final style requirement: {medium}. {details}\n"
+        f"{FULL_BLEED_FRAME_RULES}\n"
         f"{FLOW_FINAL_STYLE_LOCK_END}"
     )
     return f"{base}\n\n{lock}".strip() if base else lock
+
+
+
+def enforce_single_shot_multi_reference_prompt(prompt: str, reference_count: int) -> str:
+    """Prevent reference-count-driven split screens when two or more identity etalons are attached."""
+    base = str(prompt or "").strip()
+    if int(reference_count or 0) < 2 or "SINGLE-SHOT MULTI-REFERENCE LOCK" in base:
+        return base
+    return base + "\n\n" + MULTI_REFERENCE_SINGLE_SHOT_RULE
 
 
 def append_selected_visual_style(prompt: str, media_kind: str = "image") -> str:
@@ -1140,12 +1164,171 @@ def _looks_photorealistic_in_2d_style(image: Image.Image) -> bool:
         return False
 
 
-def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list[str]:
-    """Detect obvious black side bars and genuinely monochrome images.
 
-    This intentionally uses conservative thresholds: a dark scene by itself
-    is not rejected, but wide, nearly uniform black side mattes are.
-    """
+def _image_frame_edge_report(image: Image.Image) -> dict[str, Any]:
+    """Measure edge texture and long continuous vertical boundaries on a sampled RGB frame."""
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    sample = image.convert("RGB").resize((320, 180), resampling)
+    rgb = np.asarray(sample, dtype=np.float32)
+    gray = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    height, width = gray.shape
+
+    def region_texture(x0: int, x1: int) -> float:
+        x0 = max(0, min(width - 2, int(x0)))
+        x1 = max(x0 + 2, min(width, int(x1)))
+        patch = gray[:, x0:x1]
+        gx = np.abs(np.diff(patch, axis=1))
+        gy = np.abs(np.diff(patch, axis=0))
+        values = [float(gx.mean())] if gx.size else []
+        if gy.size:
+            values.append(float(gy.mean()))
+        return float(sum(values)) if values else 0.0
+
+    center_x0, center_x1 = int(width * 0.25), int(width * 0.75)
+    center_std = float(gray[:, center_x0:center_x1].std())
+    center_texture = region_texture(center_x0, center_x1)
+    left_std = float(gray[:, int(width * 0.10):int(width * 0.20)].std())
+    right_std = float(gray[:, int(width * 0.80):int(width * 0.90)].std())
+    left_texture = region_texture(int(width * 0.10), int(width * 0.20))
+    right_texture = region_texture(int(width * 0.80), int(width * 0.90))
+
+    def vertical_candidate(x0: int, x1: int) -> dict[str, Any] | None:
+        best = None
+        for x in range(max(2, int(x0)), min(width - 2, int(x1))):
+            delta = np.max(np.abs(rgb[:, x, :] - rgb[:, x - 1, :]), axis=1)
+            neighbour_left = np.max(np.abs(rgb[:, x - 1, :] - rgb[:, x - 2, :]), axis=1)
+            neighbour_right = np.max(np.abs(rgb[:, x + 1, :] - rgb[:, x, :]), axis=1)
+            neighbour = np.maximum(neighbour_left, neighbour_right)
+            threshold = np.maximum(14.0, neighbour * 2.0 + 5.0)
+            continuity = float(np.mean(delta >= threshold))
+            mean_delta = float(np.mean(delta))
+            neighbour_mean = float(np.mean(neighbour))
+            if continuity < 0.75 or mean_delta < 18.0 or mean_delta < neighbour_mean * 1.7 + 7.0:
+                continue
+            score = continuity * mean_delta / max(1.0, neighbour_mean + 4.0)
+            if best is None or score > best["score"]:
+                best = {
+                    "x": int(x), "fraction": float(x / width), "continuity": continuity,
+                    "mean_delta": mean_delta, "neighbour_mean": neighbour_mean, "score": score,
+                }
+        return best
+
+    left_square = vertical_candidate(width * 0.15, width * 0.27)
+    right_square = vertical_candidate(width * 0.73, width * 0.85)
+    square_pair = bool(
+        left_square and right_square
+        and abs(left_square["fraction"] + right_square["fraction"] - 1.0) <= 0.055
+    )
+    left_solid = (
+        left_std < max(7.0, center_std * 0.22)
+        and left_texture < max(1.8, center_texture * 0.22)
+    )
+    right_solid = (
+        right_std < max(7.0, center_std * 0.22)
+        and right_texture < max(1.8, center_texture * 0.22)
+    )
+    left_blurred = left_texture < max(2.4, center_texture * 0.34)
+    right_blurred = right_texture < max(2.4, center_texture * 0.34)
+
+    issues: list[str] = []
+    crop_side = None
+    crop_fraction = 0.0
+    boundary = None
+    if square_pair:
+        if left_solid and right_solid:
+            issues.extend(["solid_pillarbox", "square_frame"])
+        elif left_blurred and right_blurred and center_texture >= 3.0:
+            issues.extend(["blurred_pillarbox", "square_frame"])
+    else:
+        left_outer = vertical_candidate(width * 0.10, width * 0.26)
+        right_outer = vertical_candidate(width * 0.74, width * 0.92)
+        candidates = []
+        if left_outer:
+            outside_texture = region_texture(0, left_outer["x"])
+            if outside_texture < max(3.0, center_texture * 0.58):
+                candidates.append(("left", left_outer, outside_texture))
+        if right_outer:
+            outside_texture = region_texture(right_outer["x"] + 1, width)
+            if outside_texture < max(3.0, center_texture * 0.58):
+                candidates.append(("right", right_outer, outside_texture))
+        if candidates:
+            side, candidate, _ = max(candidates, key=lambda row: row[1]["score"])
+            boundary = candidate["x"]
+            strip_fraction = candidate["fraction"] if side == "left" else 1.0 - candidate["fraction"]
+            issues.append("side_seam_" + side)
+            if 0.0 < strip_fraction <= 0.14:
+                crop_side, crop_fraction = side, strip_fraction
+
+    return {
+        "issues": issues, "square_pair": square_pair,
+        "left_boundary": left_square, "right_boundary": right_square,
+        "center_texture": center_texture, "left_texture": left_texture, "right_texture": right_texture,
+        "crop_side": crop_side, "crop_fraction": crop_fraction, "boundary_x": boundary,
+    }
+
+
+def _only_side_seam_issues(issues: list[str]) -> bool:
+    return bool(issues) and all(item in {"side_seam_left", "side_seam_right"} for item in issues)
+
+
+def repair_image_side_seam(path: Path) -> dict[str, Any] | None:
+    """Crop one narrow foreign edge strip and restore clean 16:9 without stretching."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    temp_path = path.with_name(path.stem + ".imageqa_crop.tmp" + path.suffix)
+    try:
+        with Image.open(path) as original:
+            image = original.convert("RGB")
+            width, height = image.size
+            report = _image_frame_edge_report(image)
+            side = report.get("crop_side")
+            fraction = float(report.get("crop_fraction", 0.0) or 0.0)
+            if side not in {"left", "right"} or not 0.0 < fraction <= 0.14:
+                return None
+            strip_pixels = max(1, int(round(width * fraction)))
+            image = (
+                image.crop((0, 0, width - strip_pixels, height))
+                if side == "right" else image.crop((strip_pixels, 0, width, height))
+            )
+            clean_width, clean_height = image.size
+            ratio = clean_width / max(1, clean_height)
+            target_ratio = 16.0 / 9.0
+            if ratio > target_ratio:
+                fitted_width = max(1, int(round(clean_height * target_ratio)))
+                x0 = max(0, (clean_width - fitted_width) // 2)
+                image = image.crop((x0, 0, x0 + fitted_width, clean_height))
+            elif ratio < target_ratio:
+                fitted_height = max(1, int(round(clean_width / target_ratio)))
+                y0 = max(0, (clean_height - fitted_height) // 2)
+                image = image.crop((0, y0, clean_width, y0 + fitted_height))
+            target_width = max(1920, width)
+            target_height = int(round(target_width * 9.0 / 16.0))
+            lanczos = getattr(Image, "Resampling", Image).LANCZOS
+            image = image.resize((target_width, target_height), lanczos)
+            suffix = path.suffix.casefold()
+            if suffix in {".jpg", ".jpeg"}:
+                image.save(temp_path, format="JPEG", quality=96, subsampling=0, optimize=True)
+            elif suffix == ".webp":
+                image.save(temp_path, format="WEBP", quality=96, method=6)
+            else:
+                image.save(temp_path, format="PNG", optimize=True)
+        if not temp_path.is_file() or temp_path.stat().st_size <= 64:
+            temp_path.unlink(missing_ok=True)
+            return None
+        os.replace(temp_path, path)
+        return {
+            "side": side, "removed_percent": round(fraction * 100.0, 2),
+            "output_size": (target_width, target_height), "boundary_x": report.get("boundary_x"),
+        }
+    except Exception as exc:
+        temp_path.unlink(missing_ok=True)
+        log.warning("[Image QA] Не удалось безопасно обрезать боковой шов %s: %s", path.name, exc)
+        return None
+
+
+def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list[str]:
+    """Detect incomplete 16:9 frames, solid/blurred pillarboxes, square inserts and side seams."""
     if not path.exists():
         return ["файл изображения отсутствует"]
     try:
@@ -1156,6 +1339,8 @@ def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list
             ratio = width / max(1, height)
             if ratio < 1.68 or ratio > 1.88:
                 issues.append(f"неширокий формат холста {ratio:.2f}:1")
+            frame_report = _image_frame_edge_report(image)
+            issues.extend(frame_report["issues"])
 
             resampling = getattr(Image, "Resampling", Image).BILINEAR
             sample = image.resize((128, 72), resampling)
@@ -1179,22 +1364,17 @@ def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list
                 variance = sum((v - mean) ** 2 for v in luminance) / count
                 return mean, variance ** 0.5, near_black / count
 
-            # 10% of the image edge is enough to detect the wide mattes in
-            # Flow outputs while ignoring a few naturally dark pixels.
             edge_w = 13
             left = band_stats(0, 0, edge_w, 72)
             right = band_stats(128 - edge_w, 0, 128, 72)
-            left_black = left[0] < 10 and left[1] < 8 and left[2] > 0.97
-            right_black = right[0] < 10 and right[1] < 8 and right[2] > 0.97
-            if left_black and right_black:
+            if (
+                left[0] < 10 and left[1] < 8 and left[2] > 0.97
+                and right[0] < 10 and right[1] < 8 and right[2] > 0.97
+                and "solid_pillarbox" not in issues
+            ):
                 issues.append("широкие чёрные полосы/рамка по бокам")
 
-            # Evaluate saturation inside the image, excluding edges where
-            # titles/film markings tend to appear. Only near-grayscale images
-            # are flagged; snow/stone/dark scenes can remain naturally muted.
-            x0, x1 = 18, 110
-            y0, y1 = 4, 68
-            hsv = sample.crop((x0, y0, x1, y1)).convert("HSV")
+            hsv = sample.crop((18, 4, 110, 68)).convert("HSV")
             sats = np.asarray(hsv, dtype=np.uint8)[..., 1].reshape(-1)
             mean_sat = float(sats.mean()) if sats.size else 0.0
             colorful_share = float((sats >= 30).mean()) if sats.size else 0.0
@@ -1203,13 +1383,13 @@ def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list
             style_key = str(visual_style_id or "").strip().casefold()
             if style_key in {"cartoon_2d", "comic_explainer"} and _looks_photorealistic_in_2d_style(image):
                 issues.append("похоже на фотореализм вместо 2D-иллюстрации")
-
-            return issues
+            return list(dict.fromkeys(issues))
     except Exception as exc:
-        # Do not fail a whole project if a diagnostic cannot inspect an image.
         log.warning("[Image QA] Не удалось проверить %s: %s", path.name, exc)
         return []
 
+
+def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = None) -> str:
 
 def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = None) -> str:
     """Append image-format constraints while preserving the appended safety rules."""
@@ -1221,7 +1401,7 @@ def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = 
         safety_suffix = prompt[safety_pos:].strip()
     base_prompt = prompt.split(marker, 1)[0].rstrip()
     reason = "; ".join(issues or [])
-    correction = style_format_requirements()
+    correction = style_format_requirements() + "\n- " + FULL_BLEED_FRAME_RULES
     if reason:
         correction += f"\n\nCorrect the previous quality issue(s): {reason}."
     result = f"{base_prompt}\n\n{correction}"
@@ -5476,7 +5656,7 @@ INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
 MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-v83-max9p5-transitions"
-MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-hook-punchin-v87"
+MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-hook-punchin-headroom-v87.1"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
@@ -19227,7 +19407,7 @@ async def build_intro(
     intro["intro_end_time"] = float(intro_plan["intro_end_time"])
     intro_count = len(intro_plan["clip_durations"])
     intro_durations = [float(x) for x in intro_plan["clip_durations"]]
-    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v3-dynamic-hook-v87"
+    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v4-dynamic-hook-headroom-v87.1"
     state.save()
     if intro.get("master_version") != INTRO_MASTER_VERSION:
         intro["master_version"] = INTRO_MASTER_VERSION
