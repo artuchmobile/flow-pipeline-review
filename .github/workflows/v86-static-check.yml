@@ -988,7 +988,7 @@ jobs:
                   left = np.empty((1080, 420, 3), dtype=np.float32)
                   right = np.empty_like(left)
                   for channel, base in enumerate((154.0, 126.0, 91.0)):
-                      low = 6.0 * np.sin(yy * 0.018 + channel) + 2.5 * np.sin(xx * 0.008)
+                      low = 22.0 * np.sin(yy * 0.018 + channel) + 2.5 * np.sin(xx * 0.008)
                       left[..., channel] = base + low
                       right[..., channel] = base + 5.0 + low
                   canvas[:, :420] = np.clip(left, 0, 255).astype(np.uint8)
