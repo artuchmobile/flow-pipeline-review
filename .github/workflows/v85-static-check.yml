@@ -132,6 +132,8 @@ jobs:
               "_normalize_flow_policy_text", "detect_flow_agent_quota_banner",
               "flow_image_candidate_is_eligible", "collect_transition_micro_sfx_events",
               "visual_style_rules", "_scene_cast_mode", "references_for_scene",
+              "_scene_reference_aliases", "_scene_reference_subject_text",
+              "_scene_character_is_explicitly_visible",
               "contextual_visual_integrity_rules",
           }
           nodes_v84 = [node for node in module.body
@@ -150,6 +152,8 @@ jobs:
               "_is_detail_only_scene": lambda value: False, "_alias_count": lambda text, alias: 0,
               "_character_alias_candidates": lambda entry, pool=None: [str(entry.get("name", ""))],
               "_normalize_character_match_text": lambda value: value,
+              "_character_transliteration_aliases": lambda value: [],
+              "_strip_midas_service_and_negative_clauses": lambda value: value,
               "is_valid_image": lambda path: True,
           }
           exec(compile(ast.Module(body=nodes_v84, type_ignores=[]), "v84_extracted_tests.py", "exec"), ns_v84)
