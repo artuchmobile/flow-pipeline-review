@@ -864,7 +864,7 @@ jobs:
               subprocess.run([
                   ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
                   "testsrc2=size=1920x1080:rate=30:duration=8",
-                  "-vf", hook_filter, "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                  "-filter_complex", hook_filter, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "ultrafast",
                   "-crf", "28", "-pix_fmt", "yuv420p", "-t", "8.000", str(hook_output),
               ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
               actual_hook_duration = float(subprocess.check_output([

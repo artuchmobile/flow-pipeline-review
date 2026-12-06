@@ -5922,12 +5922,22 @@ def master_main_video_insert(
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
-         "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+         "-i", str(raw_path),
+         *(
+             ["-filter_complex", vf, "-map", "[v]"]
+             if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
+         ),
+         "-an", "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
          "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
          *FFMPEG_CLEAN_META_VIDEO, str(temp)],
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
-         "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+         "-i", str(raw_path),
+         *(
+             ["-filter_complex", vf, "-map", "[v]"]
+             if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
+         ),
+         "-an", "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
          "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
@@ -17563,7 +17573,7 @@ def build_hook_punchin_video_filter(
     x = int(round(max(0, width - 1920) * min(1.0, max(0.0, float(focus_x)))))
     y = int(round(max(0, height - 1080) * min(1.0, max(0.0, float(focus_y)))))
     return (
-        f"setpts=PTS-STARTPTS,setpts=PTS/{float(speed_factor):.6f},"
+        f"[0:v]setpts=PTS-STARTPTS,setpts=PTS/{float(speed_factor):.6f},"
         f"rotate={float(rotation):.9f}:ow=iw:oh=ih:bilinear=1,"
         f"crop=iw*{float(crop_ratio):.6f}:ih*{float(crop_ratio):.6f},"
         f"scale=1920:1080:flags=lanczos,fps={int(fps)},split=2[hook_base1][hook_base2];"
@@ -17573,7 +17583,7 @@ def build_hook_punchin_video_filter(
         f"[hook_phase1][hook_phase2]concat=n=2:v=1:a=0,"
         f"eq=contrast={float(contrast):.4f}:brightness={float(brightness):.4f}:saturation={float(saturation):.4f},"
         f"noise=alls={int(grain)}:allf=t+u,"
-        f"tpad=stop_mode=clone:stop_duration={max(0.0, float(pad_seconds)):.3f},setsar=1,format=yuv420p"
+        f"tpad=stop_mode=clone:stop_duration={max(0.0, float(pad_seconds)):.3f},setsar=1,format=yuv420p[v]"
     )
 
 
@@ -19145,12 +19155,22 @@ def normalize_intro_clip_duration(
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
-         "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+         "-i", str(path),
+         *(
+             ["-filter_complex", vf, "-map", "[v]"]
+             if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
+         ),
+         "-an", "-t", f"{target_duration:.3f}", "-r",
          str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
          "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
          *FFMPEG_CLEAN_META_VIDEO, str(temp)],
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
-         "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+         "-i", str(path),
+         *(
+             ["-filter_complex", vf, "-map", "[v]"]
+             if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
+         ),
+         "-an", "-t", f"{target_duration:.3f}", "-r",
          str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
          "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
