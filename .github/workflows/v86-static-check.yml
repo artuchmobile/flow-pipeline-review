@@ -469,7 +469,7 @@ jobs:
               "CONTEXT_AMBIENT_GAIN_DB = -15.5", "TRANSITION_SFX_GAIN_DB = -13.5",
               "lowpass=f=4200",
               "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1",
-              "equalizer=f=2000:t=q:w=1.2:g=-3.5", "acrossfade=d=3.000:c1=tri:c2=tri",
+              "equalizer=f=2000:t=q:w=1.2:g=-3.5", "loop_crossfade: float = 3.0",
               "def build_transition_sfx_event_records", "def select_transition_sfx_assets",
               "def _run_transition_sfx_asset_mix", "def build_media_generation_order",
               "def build_slide_cutin_plan", "cut_in_enabled=bool(cutin_plan.get(\"enabled\"))",
