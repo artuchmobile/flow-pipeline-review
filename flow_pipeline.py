@@ -5857,7 +5857,13 @@ def assign_main_video_insert_slots(main_clips, segments, intro_end_time, audio_d
     return expanded
 
 
-def master_main_video_insert(raw_path, output_path, target_duration):
+def master_main_video_insert(
+        raw_path,
+        output_path,
+        target_duration,
+        narration_segments: list[dict[str, Any]] | None = None,
+        clip_start: float = 0.0,
+):
     if not is_valid_video(raw_path):
         return False
     current = get_duration(raw_path)
@@ -5866,8 +5872,13 @@ def master_main_video_insert(raw_path, output_path, target_duration):
     temp = output_path.with_name(output_path.stem + ".master_tmp.mp4")
     temp.unlink(missing_ok=True)
     target = float(target_duration)
-    pts_factor = max(0.85, min(1.22, target / current))
-    pad_seconds = max(0.0, target - current * pts_factor + 0.25)
+    hook_plan = build_hook_punchin_plan(
+        narration_segments or [], clip_start, target, current, target,
+    )
+    start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
+    available_duration = max(0.1, current - start_trim)
+    pts_factor = max(0.85, min(1.22, target / available_duration))
+    pad_seconds = max(0.0, target - available_duration * pts_factor + 0.25)
     if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
         log.warning(
             "[Veo Inserts] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs; "
@@ -5881,22 +5892,41 @@ def master_main_video_insert(raw_path, output_path, target_duration):
     brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
-    vf = (
-        f"setpts=(PTS-STARTPTS)*{pts_factor:.6f},"
-        f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
-        f"crop=iw*{crop:.6f}:ih*{crop:.6f},"
-        f"scale=1920:1080:flags=lanczos,"
-        f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
-        f"noise=alls={grain}:allf=t+u,"
-        f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+    if hook_plan.get("enabled"):
+        vf = build_hook_punchin_video_filter(
+            hook_plan["split_seconds"], hook_plan["zoom_factor"],
+            hook_plan["focus_x"], hook_plan["focus_y"],
+            speed_factor=1.0 / pts_factor, rotation=angle, crop_ratio=crop,
+            contrast=contrast, brightness=brightness, saturation=saturation,
+            grain=grain, pad_seconds=pad_seconds, fps=FPS,
+        )
+        log.info(
+            "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx)",
+            output_path.name, float(hook_plan["split_seconds"]), float(hook_plan["zoom_factor"]),
+        )
+    else:
+        vf = (
+            f"setpts=(PTS-STARTPTS)*{pts_factor:.6f},"
+            f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
+            f"crop=iw*{crop:.6f}:ih*{crop:.6f},"
+            f"scale=1920:1080:flags=lanczos,"
+            f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
+            f"noise=alls={grain}:allf=t+u,"
+            f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+        )
+    log.info(
+        "[Veo Inserts] start_trim=%.3fs | source=%.3fs target=%.3fs | clip_start=%.3fs",
+        start_trim, current, target, clip_start,
     )
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
-        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+        [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
+         "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
          "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
          *FFMPEG_CLEAN_META_VIDEO, str(temp)],
-        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
+        [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
+         "-i", str(raw_path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
          "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
@@ -18365,6 +18395,7 @@ def add_subtitles_to_video(
         video_name: str,
         chapter_cards: list[dict[str, Any]] | None = None,
         visual_style_id: str = "realistic",
+        callout_cards: list[dict[str, Any]] | None = None,
 ) -> Path | None:
     """Burn captions into the video. A silent copy is never treated as a subtitle success."""
     ensure_directory(output_dir)
@@ -18401,6 +18432,19 @@ def add_subtitles_to_video(
         subtitle_vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
         look_filter = build_unified_look_filter(visual_style_id)
         vf = f"{look_filter},{subtitle_vf}" if look_filter else subtitle_vf
+        usable_callouts = [
+            card for card in (callout_cards or [])
+            if str(card.get("png_path", "")).strip() and Path(str(card["png_path"])).is_file()
+        ]
+        filter_graph = (
+            build_programmatic_callout_filter_graph(look_filter, subtitle_vf, usable_callouts)
+            if usable_callouts else ""
+        )
+        if usable_callouts:
+            log.info(
+                "[Callouts] Applied %s programmatic PNG cards after Unified Look Pass and before ASS subtitles.",
+                len(usable_callouts),
+            )
         log.info(
             "[Unified Look Pass] enabled=%s | style=%s | before_ass=%s | filter=%s",
             ENABLE_UNIFIED_LOOK_PASS, normalize_visual_style(visual_style_id), True, look_filter or "OFF",
@@ -18420,19 +18464,28 @@ def add_subtitles_to_video(
             else:
                 raise RuntimeError("chapter ASS generation failed")
 
+        callout_inputs = []
+        if usable_callouts:
+            for card in usable_callouts:
+                callout_inputs.extend(["-loop", "1", "-framerate", str(FPS), "-i", str(card["png_path"])])
+        ffmpeg_inputs = [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path)]
+        ffmpeg_inputs.extend(callout_inputs)
+        output_mapping = (
+            ["-filter_complex", filter_graph, "-map", "[v]", "-map", "0:a?"]
+            if usable_callouts else ["-vf", vf, "-map", "0:v:0", "-map", "0:a?"]
+        )
+        duration_args = ["-t", f"{(get_duration(video_path) or 0.0):.6f}"] if usable_callouts else []
         strategies = [
             (
                 "GPU",
-                [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
-                 "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
+                ffmpeg_inputs + output_mapping + duration_args + [
                  "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", "8000k",
                  "-pix_fmt", "yuv420p", "-profile:v", "high", "-r", str(FPS), "-video_track_timescale", "15360",
                  "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_output)],
             ),
             (
                 "CPU",
-                [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
-                 "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
+                ffmpeg_inputs + output_mapping + duration_args + [
                  "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                  "-profile:v", "high", "-r", str(FPS), "-video_track_timescale", "15360",
                  "-c:a", "copy", "-movflags", "+faststart", *FFMPEG_CLEAN_META_AV, str(temp_output)],
@@ -19018,8 +19071,13 @@ def create_silent_intro_fallback(
         temp_output.unlink(missing_ok=True)
 
 
-def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP_SECONDS) -> bool:
-    """Silently master an intro clip and lock it to its narration window."""
+def normalize_intro_clip_duration(
+        path: Path,
+        target_duration: float = FLOW_CLIP_SECONDS,
+        narration_segments: list[dict[str, Any]] | None = None,
+        clip_start: float = 0.0,
+) -> bool:
+    """Silently master an intro clip, adding a Whisper-safe hook punch-in when eligible."""
     if not is_valid_video(path):
         return False
     current = get_duration(path)
@@ -19027,8 +19085,13 @@ def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP
         return False
     temp = path.with_name(path.stem + ".time_aligned.tmp.mp4")
     temp.unlink(missing_ok=True)
+    hook_plan = build_hook_punchin_plan(
+        narration_segments or [], clip_start, target_duration, current, target_duration,
+    )
+    start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
+    available_duration = max(0.1, current - start_trim)
     speed_pts = random.uniform(0.985, 1.015)
-    pad_seconds = max(0.0, target_duration - current * speed_pts + 0.25)
+    pad_seconds = max(0.0, target_duration - available_duration * speed_pts + 0.25)
     if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
         log.warning(
             "[Intro Master] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs.",
@@ -19040,14 +19103,33 @@ def normalize_intro_clip_duration(path: Path, target_duration: float = FLOW_CLIP
     contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
         *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
-    vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+    if hook_plan.get("enabled"):
+        vf = build_hook_punchin_video_filter(
+            hook_plan["split_seconds"], hook_plan["zoom_factor"],
+            hook_plan["focus_x"], hook_plan["focus_y"],
+            speed_factor=speed_pts, rotation=angle, crop_ratio=crop,
+            contrast=contrast, brightness=brightness, saturation=saturation,
+            grain=grain, pad_seconds=pad_seconds, fps=FPS,
+        )
+        log.info(
+            "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx, clip_start=%.3fs)",
+            path.name, float(hook_plan["split_seconds"]), float(hook_plan["zoom_factor"]), clip_start,
+        )
+    else:
+        vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+    log.info(
+        "[Intro Master] %s start_trim=%.3fs | source=%.3fs target=%.3fs",
+        path.name, start_trim, current, target_duration,
+    )
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
-        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+        [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
+         "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
          str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
          "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
          *FFMPEG_CLEAN_META_VIDEO, str(temp)],
-        [FFMPEG_BIN, "-y", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
+        [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
+         "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-t", f"{target_duration:.3f}", "-r",
          str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
          "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
@@ -19095,7 +19177,7 @@ async def build_intro(
     intro["intro_end_time"] = float(intro_plan["intro_end_time"])
     intro_count = len(intro_plan["clip_durations"])
     intro_durations = [float(x) for x in intro_plan["clip_durations"]]
-    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v2"
+    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v3-dynamic-hook-v87"
     state.save()
     if intro.get("master_version") != INTRO_MASTER_VERSION:
         intro["master_version"] = INTRO_MASTER_VERSION
@@ -19433,7 +19515,10 @@ async def build_intro(
         # survive. The prompt forbids dialogue/music; final mix keeps this track quiet.
 
         if clip_path.name not in mastered_clips or not is_valid_video(clip_path):
-            if not normalize_intro_clip_duration(clip_path, shot_target_duration):
+            if not normalize_intro_clip_duration(
+                    clip_path, shot_target_duration,
+                    narration_segments=narration_segments, clip_start=shot_start,
+            ):
                 raise FlowTechnicalError(
                     f"Intro {idx}: не удалось выровнять клип по окну озвучки {shot_start:.3f}-{shot_end:.3f}s"
                 )
@@ -19527,13 +19612,10 @@ async def build_intro(
     if actual <= 0.05:
         raise RuntimeError("Получилось пустое intro")
 
-    # Every intro clip is locked to its 8-second Whisper narration window; total intro duration is 64 seconds.
+    # Intro clips are silent-mastered before assembly; detect the actual final stream.
     shutil.copy2(temp, Path(intro["output"]))
-    log.info(
-        "🔉 [Intro] Сохраняю исходную аудиодорожку Flow с gain=%.3f (около 15%% исходной амплитуды); пики ограничены под диктором. "
-        "Модель может иногда нарушать ограничения, поэтому громкость снижена и ограничены резкие высокие частоты.",
-        FLOW_INTRO_AUDIO_GAIN,
-    )
+    intro_has_audio = has_audio_stream(Path(intro["output"]))
+    log.info(intro_audio_status_message(intro_has_audio))
     intro["actual_duration"] = get_duration(Path(intro["output"])) or actual
     intro["target_duration"] = float(intro_plan["intro_end_time"])
     intro["done"] = is_valid_video(Path(intro["output"]))
@@ -21097,6 +21179,8 @@ async def process_project(
         ambient_path = prepare_context_ambient_track(
             state, folder.name, analysis.get("context", {}), full_transcription or text_content, float(audio_duration),
             assets_dir=AUDIO_ASSETS_DIR,
+            whisper_segments=segments,
+            narration_language=project_lang,
         )
         ambient_state = state.data.get("audio_mix", {}) if isinstance(state.data.get("audio_mix"), dict) else {}
         stage4_signature_payload = {
@@ -21117,7 +21201,50 @@ async def process_project(
             "ambient_category": ambient_state.get("context_ambient_category", ""),
             "ambient_file": Path(str(ambient_state.get("context_ambient_file", ""))).name,
             "ambient_output": Path(str(ambient_path)).name if ambient_path else "",
+            "ambient_macro_acts": ambient_state.get("context_ambient_macro_acts", []),
+            "ambient_macro_enabled": bool(ENABLE_AMBIENT_MACRO_ACTS),
+            "ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
         }
+        callout_input_signature = programmatic_callout_input_signature(
+            segments, float(audio_duration), project_lang, story_source_sha256,
+        )
+        saved_callouts = state.data.get("programmatic_callouts", {})
+        if (
+            isinstance(saved_callouts, dict)
+            and saved_callouts.get("version") == PROGRAMMATIC_CALLOUT_VERSION
+            and saved_callouts.get("input_signature") == callout_input_signature
+            and isinstance(saved_callouts.get("cards"), list)
+        ):
+            callout_plan = saved_callouts["cards"]
+        else:
+            callout_plan = plan_programmatic_callouts(
+                segments, float(audio_duration), project_lang, folder.name,
+            )
+        callout_cards = render_programmatic_callout_assets(
+            callout_plan, state.work_dir / "programmatic_callouts", project_style,
+        ) if ENABLE_PROGRAMMATIC_CALLOUTS else []
+        callout_signature = hashlib.sha256(json.dumps({
+            "version": PROGRAMMATIC_CALLOUT_VERSION,
+            "input": callout_input_signature,
+            "style": project_style,
+            "cards": [
+                {key: card.get(key) for key in ("type", "title", "subtitle", "start_sec", "duration_sec")}
+                for card in callout_cards
+            ],
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        state.data["programmatic_callouts"] = {
+            "version": PROGRAMMATIC_CALLOUT_VERSION,
+            "input_signature": callout_input_signature,
+            "signature": callout_signature,
+            "cards": callout_cards,
+        }
+        final_callout_state = state.data.setdefault("final", {})
+        if final_callout_state.get("callout_signature") != callout_signature:
+            final_callout_state["done"] = False
+            final_callout_state["subtitles_burned"] = False
+            final_callout_state["callout_signature"] = callout_signature
+        state.save()
+
         stage4_signature = hashlib.sha256(
             json.dumps(stage4_signature_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -21494,7 +21621,11 @@ async def process_project(
                 record.pop("resume_duration_mismatch", None)
 
             if record.get("media_type") == "video":
-                if is_valid_video(output_path) and scene_duration_matches:
+                if (
+                    is_valid_video(output_path)
+                    and scene_duration_matches
+                    and record.get("video_insert_master_version") == MAIN_VIDEO_INSERT_MASTER_VERSION
+                ):
                     record["done"] = True
                     record["video_insert_mastered"] = True
                     state.save()
@@ -21505,10 +21636,14 @@ async def process_project(
                 target_duration = float(record.get("duration", float(record["end"]) - float(record["start"])))
                 if is_valid_video(raw_video):
                     try:
-                        if master_main_video_insert(raw_video, output_path, target_duration):
+                        if master_main_video_insert(
+                            raw_video, output_path, target_duration,
+                            narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
+                        ):
                             record["done"] = True
                             record["video_insert_raw_path"] = str(raw_video)
                             record["video_insert_mastered"] = True
+                            record["video_insert_master_version"] = MAIN_VIDEO_INSERT_MASTER_VERSION
                             record.pop("resume_duration_mismatch", None)
                             scene_render_changed = True
                             state.save()
@@ -21555,11 +21690,15 @@ async def process_project(
                         manager, playwright, "video", video_prompt, raw_video,
                         reference_images=video_references,
                     )
-                    if not master_main_video_insert(raw_video, output_path, target_duration):
+                    if not master_main_video_insert(
+                        raw_video, output_path, target_duration,
+                        narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
+                    ):
                         raise FlowTechnicalError("Veo insert mastering failed")
                     record["done"] = True
                     record["video_insert_raw_path"] = str(raw_video)
                     record["video_insert_mastered"] = True
+                    record["video_insert_master_version"] = MAIN_VIDEO_INSERT_MASTER_VERSION
                     state.save()
                     continue
                 except Exception as video_exc:
@@ -22529,6 +22668,7 @@ async def process_project(
                 final_name,
                 chapter_cards=chapter_plan,
                 visual_style_id=project_style,
+                callout_cards=callout_cards,
             )
             if rendered is None or not is_valid_video(final_path):
                 state.data["final"]["done"] = False
@@ -23123,6 +23263,7 @@ def infer_initial_language_for_channel(channel_dir: Path) -> str | None:
 
 
 def run_gui() -> None:
+    log.info("[Pipeline] Version: %s", PIPELINE_VERSION)
     import tkinter as tk
     from tkinter import ttk, messagebox
 
