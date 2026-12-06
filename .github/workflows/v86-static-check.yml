@@ -484,7 +484,7 @@ jobs:
 
           print("V86 + V85 + V84 isolated checks: PASS (ambient discovery/loop, real SFX/fallback, media batches, 2K cut-in timing, style look pass, Whisper and V84 regressions)")
           PY
-- name: Isolated atomic JSON and MiDaS negative-marker regressions
+      - name: Isolated atomic JSON and MiDaS negative-marker regressions
         run: |
           python - <<'PY'
           import ast
