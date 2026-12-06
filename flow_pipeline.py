@@ -17524,10 +17524,13 @@ def build_hook_punchin_plan(
     if not pool:
         return disabled
     selected = min(pool, key=lambda item: (abs(item[0] - target), -item[1]))
+    # The output clip begins start_trim seconds into the raw source, so shift the
+    # Whisper boundary into the post-seek clip's clock before building the filter.
+    split_after_trim = max(0.1, float(selected[0]) - start_trim)
     digest = hashlib.sha256(f"{start:.3f}|{duration:.3f}|{HOOK_PUNCHIN_VERSION}".encode()).hexdigest()
     zoom = 1.14 + (int(digest[:8], 16) / 0xFFFFFFFF) * 0.04
     return {
-        "enabled": True, "split_seconds": round(float(selected[0]), 3),
+        "enabled": True, "split_seconds": round(split_after_trim, 3),
         "zoom_factor": round(zoom, 3),
         "focus_x": 0.38 if int(digest[8:10], 16) % 2 == 0 else 0.62,
         "focus_y": 0.43 if int(digest[10:12], 16) % 2 == 0 else 0.57,
@@ -21118,6 +21121,8 @@ async def process_project(
                 "timeline_signature": timeline_signature,
                 "render_effect_version": old.get("render_effect_version", ""),
                 "parallax_motion_mode": old.get("parallax_motion_mode", ""),
+                "video_insert_raw_path": old.get("video_insert_raw_path", ""),
+                "video_insert_master_version": old.get("video_insert_master_version", ""),
                 # A semantic timeline refresh changes timing, not the existing Flow still.
                 # Reuse a valid cached image and only regenerate when the still is missing
                 # or a previous quality/safety checkpoint explicitly requested it.
