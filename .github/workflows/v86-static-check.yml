@@ -514,8 +514,6 @@ jobs:
           exec(compile(ast.Module(body=[atomic_node], type_ignores=[]),
                        "atomic_write_regression.py", "exec"), ns_atomic)
 
-          with pathlib.Path(__import__("tempfile").mkdtemp(prefix="atomic-write-test-")) as unused:
-              pass
           import tempfile
           with tempfile.TemporaryDirectory(prefix="atomic-write-test-") as temp_dir:
               target = pathlib.Path(temp_dir) / "state.json"
