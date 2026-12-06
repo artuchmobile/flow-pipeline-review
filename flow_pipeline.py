@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import unicodedata
+import uuid
 import numpy as np
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,7 @@ from PIL import Image, ImageOps
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"
+PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -885,11 +886,44 @@ def safe_name(text: str, fallback: str = "Project") -> str:
     return value[:110] or fallback
 
 
+_ATOMIC_WRITE_LOCKS: dict[str, Any] = {}
+_ATOMIC_WRITE_LOCKS_GUARD = threading.Lock()
+
+
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    """Atomically persist JSON with per-path thread safety and Windows replace retries."""
+    path = Path(path)
+    normalized_path = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _ATOMIC_WRITE_LOCKS_GUARD:
+        path_lock = _ATOMIC_WRITE_LOCKS.get(normalized_path)
+        if path_lock is None:
+            path_lock = threading.Lock()
+            _ATOMIC_WRITE_LOCKS[normalized_path] = path_lock
+
+    with path_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except OSError as exc:
+                    retryable_windows_lock = (
+                        isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32}
+                    )
+                    if not retryable_windows_lock or attempt == 9:
+                        raise
+                    time.sleep(min(0.05 * (2 ** attempt), 0.5))
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                # Do not mask the original write/replace exception if cleanup is also blocked.
+                pass
 
 
 def get_duration(path: Path) -> float | None:
@@ -14202,7 +14236,9 @@ _LIVING_SUBJECT_PATTERN = re.compile(
 )
 
 _LIVING_NEGATION_PATTERN = re.compile(
-    r"\b(?:no|without|exclude|excluding|avoid|absent|absence\s+of|free\s+of|none|nobody|not\s+visible|not\s+present|not\s+shown|no\s+visible)\b",
+    r"\b(?:no|without|exclude|excluding|avoid|absent|absence\s+of|free\s+of|free\s+from|"
+    r"none|none\s+of|nobody|zero|empty\s+of|devoid\s+of|lack\s+of|lacking|"
+    r"not\s+visible|not\s+present|not\s+shown|not\s+any|not\s+a\s+single|not\s+one|no\s+visible)\b",
     re.IGNORECASE,
 )
 

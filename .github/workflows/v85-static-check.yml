@@ -111,6 +111,7 @@ jobs:
           assert any(version in source for version in (
               'PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"',
               'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"',
           ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",

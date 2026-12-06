@@ -115,7 +115,7 @@ jobs:
           corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
           assert corrected == "Матео Сан-Херонимо", corrected
 
-          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"' in source
+          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"' in source
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
                          "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
@@ -483,4 +483,102 @@ jobs:
               assert niche_word not in motion_source, niche_word
 
           print("V86 + V85 + V84 isolated checks: PASS (ambient discovery/loop, real SFX/fallback, media batches, 2K cut-in timing, style look pass, Whisper and V84 regressions)")
+          PY
+- name: Isolated atomic JSON and MiDaS negative-marker regressions
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          import os
+          import pathlib
+          import re
+          import threading
+          import time
+          import uuid
+          from typing import Any
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          # Test the actual production function with os.replace failing twice as WinError 5.
+          atomic_node = next(
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name == "atomic_write_json"
+          )
+          ns_atomic = {
+              "Any": Any, "Path": pathlib.Path, "os": os, "json": json,
+              "threading": threading, "time": time, "uuid": uuid,
+              "_ATOMIC_WRITE_LOCKS": {},
+              "_ATOMIC_WRITE_LOCKS_GUARD": threading.Lock(),
+          }
+          exec(compile(ast.Module(body=[atomic_node], type_ignores=[]),
+                       "atomic_write_regression.py", "exec"), ns_atomic)
+
+          with pathlib.Path(__import__("tempfile").mkdtemp(prefix="atomic-write-test-")) as unused:
+              pass
+          import tempfile
+          with tempfile.TemporaryDirectory(prefix="atomic-write-test-") as temp_dir:
+              target = pathlib.Path(temp_dir) / "state.json"
+              real_replace = os.replace
+              attempts = {"count": 0}
+
+              def fail_first_two_replaces(src_path, dst_path):
+                  attempts["count"] += 1
+                  if attempts["count"] <= 2:
+                      error = PermissionError(5, "Access is denied", str(dst_path))
+                      try:
+                          error.winerror = 5
+                      except (AttributeError, TypeError):
+                          pass
+                      raise error
+                  return real_replace(src_path, dst_path)
+
+              os.replace = fail_first_two_replaces
+              try:
+                  ns_atomic["atomic_write_json"](target, {"scene": 17, "ok": True})
+              finally:
+                  os.replace = real_replace
+
+              assert attempts["count"] == 3, attempts
+              assert json.loads(target.read_text(encoding="utf-8")) == {"scene": 17, "ok": True}
+              leftovers = list(pathlib.Path(temp_dir).glob("*.tmp"))
+              assert not leftovers, leftovers
+
+          # Execute the real MiDaS prompt classifier and its production regexes in isolation.
+          living_functions = {
+              "_strip_prompt_boilerplate", "_find_positive_living_match", "scene_has_living_subject",
+          }
+          living_patterns = {"_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN"}
+          living_nodes = [
+              node for node in module.body
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in living_functions
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id in living_patterns
+                          for target in node.targets)
+              )
+          ]
+          assert living_functions == {
+              node.name for node in living_nodes if isinstance(node, ast.FunctionDef)
+          }
+          ns_living = {
+              "Any": Any, "Path": pathlib.Path, "re": re,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+          }
+          exec(compile(ast.Module(body=living_nodes, type_ignores=[]),
+                       "midas_marker_regression.py", "exec"), ns_living)
+
+          negative_prompt = "STRICTLY ZERO PEOPLE: no human figures, sunlit coastal pier"
+          negative_result = ns_living["scene_has_living_subject"]({"prompt": negative_prompt})
+          assert negative_result[0] is False, negative_result
+
+          positive_prompt = "an old fisherman standing on a pier"
+          positive_result = ns_living["scene_has_living_subject"]({"prompt": positive_prompt})
+          assert positive_result == (True, "visual prompt marker 'fisherman'"), positive_result
+
+          print("Atomic JSON retry/cleanup and MiDaS negative-marker regressions: PASS")
           PY
