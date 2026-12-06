@@ -1341,6 +1341,16 @@ def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list
                 issues.append(f"неширокий формат холста {ratio:.2f}:1")
             frame_report = _image_frame_edge_report(image)
             issues.extend(frame_report["issues"])
+            if frame_report["issues"]:
+                log.warning(
+                    "[Image QA] %s frame verdict=%s | square_pair=%s | boundaries=%s/%s | "
+                    "texture center/left/right=%.2f/%.2f/%.2f | crop=%s %.2f%%",
+                    path.name, ",".join(frame_report["issues"]), frame_report["square_pair"],
+                    frame_report["left_boundary"], frame_report["right_boundary"],
+                    float(frame_report["center_texture"]), float(frame_report["left_texture"]),
+                    float(frame_report["right_texture"]), frame_report["crop_side"],
+                    float(frame_report["crop_fraction"]) * 100.0,
+                )
 
             resampling = getattr(Image, "Resampling", Image).BILINEAR
             sample = image.resize((128, 72), resampling)
@@ -1388,8 +1398,6 @@ def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list
         log.warning("[Image QA] Не удалось проверить %s: %s", path.name, exc)
         return []
 
-
-def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = None) -> str:
 
 def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = None) -> str:
     """Append image-format constraints while preserving the appended safety rules."""
@@ -5446,6 +5454,80 @@ def _scene_cast_mode(*texts: str) -> str | None:
     return match.group(1).upper() if match else None
 
 
+
+
+def _scene_reference_aliases(
+        entry: dict[str, Any],
+        all_entries: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return only explicit canonical names/aliases, never arbitrary ID token fragments."""
+    generic = {
+        "woman", "man", "girl", "boy", "child", "person", "people", "human",
+        "mother", "father", "daughter", "son", "wife", "husband", "sister", "brother",
+        "seamstress", "miner", "mine owner", "horse", "animal", "the woman", "the man",
+        "the girl", "the boy", "the mother", "the father", "old woman", "old man",
+        "женщина", "мужчина", "девочка", "мальчик", "ребёнок", "ребенок",
+        "мать", "отец", "дочь", "сын", "жена", "муж", "сестра", "брат",
+        "лошадь", "конь", "человек", "люди", "швея", "шахтёр", "шахтер",
+    }
+    blocked = {_normalize_character_match_text(value).casefold() for value in generic}
+    raw = [str(entry.get("name", "") or "").strip()]
+    aliases = entry.get("aliases", [])
+    if isinstance(aliases, str):
+        aliases = re.split(r"[;|,]", aliases)
+    if isinstance(aliases, list):
+        raw.extend(str(value or "").strip() for value in aliases)
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        alias = re.sub(r"\s+", " ", value).strip(" \t\r\n-•")
+        normalized = _normalize_character_match_text(alias).casefold()
+        if not alias or len(alias) < 3 or normalized in blocked or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(alias)
+        for translated in _character_transliteration_aliases(alias):
+            translated = re.sub(r"\s+", " ", str(translated or "")).strip()
+            translated_norm = _normalize_character_match_text(translated).casefold()
+            if translated and len(translated) >= 3 and translated_norm not in blocked and translated_norm not in seen:
+                seen.add(translated_norm)
+                result.append(translated)
+    return result
+
+
+def _scene_reference_subject_text(*context_texts: str) -> str:
+    """Restrict reference matching to the actual visual shot and explicit visible-cast slots."""
+    chunks = []
+    for raw in context_texts:
+        value = _scene_subject_text(str(raw or ""))
+        if not value:
+            continue
+        # A shot planner may state a visible-cast slot explicitly; retain the value, not its label.
+        for match in re.finditer(
+            r"(?i)\b(?:VISIBLE CHARACTERS?|VISIBLE SUBJECTS?|SCENE CAST|CHARACTER SLOT)\s*[:=]\s*([^\n.;]+)",
+            value,
+        ):
+            chunks.append(match.group(1).strip())
+        value = re.sub(
+            r"(?i)\bCAST\s*=\s*(?:NONE|PROTAGONIST|SUPPORTING|BOTH)\b",
+            " ", value,
+        )
+        value = _strip_midas_service_and_negative_clauses(value)
+        if value.strip():
+            chunks.append(value)
+    return re.sub(r"\s+", " ", " ".join(chunks)).strip()
+
+
+def _scene_character_is_explicitly_visible(
+        entry: dict[str, Any],
+        scene_text: str,
+        all_entries: list[dict[str, Any]] | None = None,
+) -> bool:
+    """A reference is eligible only when its own bible name/alias occurs in this shot."""
+    return any(_alias_count(scene_text, alias) > 0
+               for alias in _scene_reference_aliases(entry, all_entries))
+
+
 def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Path]:
     """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
@@ -5456,7 +5538,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         log.info("[Flow Reference] CAST=NONE; все character refs пропущены.")
         return []
 
-    combined = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
+    combined = _scene_reference_subject_text(*context_texts)
     detail_only = _is_detail_only_scene(combined)
     primary_priorities = {"primary", "main", "protagonist", "главный", "главная", "главные"}
     supporting_priorities = {
@@ -5466,7 +5548,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
     pool = [entry for entry in entries if isinstance(entry, dict)]
 
     def visible(entry: dict[str, Any]) -> bool:
-        return any(_alias_count(combined, alias) > 0 for alias in _character_alias_candidates(entry, pool))
+        return _scene_character_is_explicitly_visible(entry, combined, pool)
 
     # Protagonist identity is story-level state: never rank it by mentions in the
     # current scene, otherwise a visible supporting primary can replace the hero.
@@ -14659,26 +14741,36 @@ def _mask_negative_human_phrases(text: str) -> str:
 
 
 def _strip_midas_service_and_negative_clauses(text: str) -> str:
-    """Remove service and human-exclusion clauses before portrait-marker search."""
+    """Remove style/service blocks and complete human-exclusion clauses, not scene text."""
     value = str(text or "")
-    chunks = re.split(r"(\n\s*\n)", value)
-    kept = []
-    for chunk in chunks:
-        if re.search(
-            r"(?i)\b(?:ABSOLUTE FINAL VISUAL STYLE LOCK|STRICTLY ZERO PEOPLE|"
-            r"MANDATORY CAST OVERRIDE\s*[—-]\s*CAST\s*=\s*NONE)\b", chunk,
-        ):
-            continue
-        kept.append(chunk)
-    value = "".join(kept)
-    negative_clause = re.compile(
-        r"(?i)\b(?:do\s+not|don['’]t|never|avoid|exclude|strictly\s+zero|no|without|"
-        r"free\s+of|absence\s+of|none\s+of|devoid\s+of)\b"
-        r"(?:(?![.!?;\n]).){0,420}\b(?:human|people|persons?|person|men|women|girls?|boys?|"
-        r"figures?|silhouettes?|faces?|characters?)\b"
-        r"(?:(?![.!?;\n]).)*(?=[.!?;]|\n|$)"
+    # Explicit style-lock blocks are always instructions rather than shot content.
+    value = re.sub(
+        rf"(?is){re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}",
+        " ", value,
     )
-    return negative_clause.sub(" ", value)
+    value = re.sub(
+        r"(?is)ABSOLUTE FINAL VISUAL STYLE LOCK.*?(?=\n\s*\n|\Z)",
+        " ", value,
+    )
+    value = re.sub(
+        r"(?im)^\s*(?:MANDATORY CAST OVERRIDE\s*[—-]\s*CAST\s*=\s*NONE|STRICTLY ZERO PEOPLE)\b[^\n]*(?:\n(?!\s*(?:SHOT PLAN|SCENE DIRECTION|CAST\s*=)).*)*",
+        " ", value,
+    )
+
+    # Remove a negative directive from its negator through the end of its sentence/line.
+    # A contrasting positive clause after ", but ..." remains available to the detector.
+    negative_clause = re.compile(
+        r"(?i)\b(?:do\s+not|don['’]t|never|avoid|exclude|strictly\s+zero|zero|no|without|"
+        r"free\s+of|absence\s+of|none\s+of|devoid\s+of|not\s+any)\b"
+        r"(?:(?![.!?\n]).){0,600}\b(?:human|people|persons?|person|men|women|girls?|boys?|"
+        r"figures?|silhouettes?|faces?|characters?)\b"
+        r"(?:(?![.!?\n]).)*?(?=,\s*(?:but|however|yet|although|while)\b|[.!?]|\n|$)"
+    )
+    previous = None
+    while previous != value:
+        previous = value
+        value = negative_clause.sub(" ", value)
+    return re.sub(r"\s+", " ", value).strip()
 
 
 def _strip_prompt_boilerplate(text: str) -> str:
@@ -14709,8 +14801,6 @@ def _strip_prompt_boilerplate(text: str) -> str:
     )
     return _strip_midas_service_and_negative_clauses(cleaned)
 
-
-def _find_positive_living_match(text: str):
 
 def _find_positive_living_match(text: str):
     """Find a positive person/animal cue while ignoring common negative/boilerplate prompt text."""
@@ -14749,12 +14839,18 @@ def scene_has_living_subject(
     cast_mode = _scene_cast_mode(plan_text, combined_prompt)
 
     if cast_mode == "NONE":
-        description = _scene_subject_text(plan_text)
-        if "|" in description:
-            description = description.split("|", 1)[1].strip()
-        if not description:
-            description = _scene_subject_text(combined_prompt)
-        cleaned_description = _strip_prompt_boilerplate(description)
+        plan_description = _scene_subject_text(plan_text)
+        if "|" in plan_description:
+            plan_description = plan_description.split("|", 1)[1].strip()
+        prompt_description = _scene_subject_text(combined_prompt)
+        description = " ".join(value for value in (plan_description, prompt_description) if value)
+        cleaned_description = _strip_midas_service_and_negative_clauses(
+            _strip_prompt_boilerplate(description)
+        )
+        cleaned_description = re.sub(
+            r"(?i)\bCAST\s*=\s*NONE\b|\bSTRICTLY ZERO PEOPLE\b",
+            " ", cleaned_description,
+        )
         match = _find_positive_living_match(cleaned_description)
         if match:
             return True, f"CAST=NONE positive visual subject '{match.group(0)}'"
@@ -17944,6 +18040,28 @@ def build_hook_punchin_plan(
         "pause_gap": round(float(selected[1]), 3), "has_visible_person": bool(person_present),
     }
 
+
+
+def hook_punchin_crop_geometry(
+        zoom_factor: float,
+        focus_x: float,
+        focus_y: float,
+) -> dict[str, int]:
+    """Return a clamped, pixel-aligned 1920x1080 crop window for the second hook phase."""
+    zoom = max(1.0, float(zoom_factor))
+    width = int(round(1920 * zoom))
+    height = int(round(1080 * zoom))
+    max_x = max(0, width - 1920)
+    max_y = max(0, height - 1080)
+    x = int(round(max_x * min(1.0, max(0.0, float(focus_x)))))
+    y = int(round(max_y * min(1.0, max(0.0, float(focus_y)))))
+    return {
+        "scaled_width": width, "scaled_height": height,
+        "crop_x": x, "crop_y": y,
+        "vertical_margin": max_y,
+    }
+
+
 def build_hook_punchin_video_filter(
         split_seconds: float, zoom_factor: float = 1.16, focus_x: float = 0.5, focus_y: float = 0.5,
         speed_factor: float = 1.0, rotation: float = 0.0, crop_ratio: float = 1.0,
@@ -17953,10 +18071,9 @@ def build_hook_punchin_video_filter(
     """Create frame-accurate phase-1 / phase-2 zoom with one clean hard cut."""
     frame_rate = max(1, int(fps))
     split = max(1.0 / frame_rate, round(float(split_seconds) * frame_rate) / frame_rate)
-    zoom = max(1.0, float(zoom_factor))
-    width, height = int(round(1920 * zoom)), int(round(1080 * zoom))
-    x = int(round(max(0, width - 1920) * min(1.0, max(0.0, float(focus_x)))))
-    y = int(round(max(0, height - 1080) * min(1.0, max(0.0, float(focus_y)))))
+    geometry = hook_punchin_crop_geometry(zoom_factor, focus_x, focus_y)
+    width, height = geometry["scaled_width"], geometry["scaled_height"]
+    x, y = geometry["crop_x"], geometry["crop_y"]
     return (
         f"[0:v]setpts=PTS-STARTPTS,setpts=PTS/{float(speed_factor):.6f},"
         f"rotate={float(rotation):.9f}:ow=iw:oh=ih:bilinear=1,"
