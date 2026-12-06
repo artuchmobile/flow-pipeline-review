@@ -5938,8 +5938,13 @@ def master_main_video_insert(
             if is_valid_video(temp) and not has_audio_stream(temp) and actual is not None and abs(
                     actual - target) <= 0.12:
                 temp.replace(output_path)
-                log.info("[Veo Inserts] Mastered %s: %.3fs -> %.3fs (pts=%.4f); silent output", output_path.name,
-                         current, actual, pts_factor)
+                delta = abs(float(actual) - float(target))
+                log.info(
+                    "[Veo Inserts] Mastered %s: %.3fs -> %.3fs (pts=%.4f); delta=%.3fs; silent output",
+                    output_path.name, current, actual, pts_factor, delta,
+                )
+                if hook_plan.get("enabled"):
+                    log.info("[Hook Pacing] %s exact-duration verification delta=%.3fs", output_path.name, delta)
                 return True
         except Exception as exc:
             log.warning("[Veo Inserts] Mastering failed: %s", exc)
@@ -17226,7 +17231,7 @@ def _prepare_ambient_macro_track(
 def _callout_normalized_tokens(value: str) -> list[str]:
     normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
     plain = "".join(char for char in normalized if not unicodedata.combining(char))
-    return re.findall(r"[\\w]+", plain, flags=re.UNICODE)
+    return re.findall(r"[\w]+", plain, flags=re.UNICODE)
 
 
 def programmatic_callout_input_signature(
@@ -17303,8 +17308,8 @@ TRANSCRIPT:
         card_type = str(row.get("type", "") or "").casefold().strip()
         if card_type not in {"chapter", "location", "date", "stat", "quote_fact"}:
             continue
-        title = re.sub(r"\\s+", " ", str(row.get("title", "") or "")).strip()
-        subtitle = re.sub(r"\\s+", " ", str(row.get("subtitle", "") or "")).strip()
+        title = re.sub(r"\s+", " ", str(row.get("title", "") or "")).strip()
+        subtitle = re.sub(r"\s+", " ", str(row.get("subtitle", "") or "")).strip()
         title_tokens = _callout_normalized_tokens(title)
         subtitle_tokens = _callout_normalized_tokens(subtitle)
         if not title_tokens or len(title_tokens) > 4 or len(subtitle_tokens) > 6:
@@ -17360,8 +17365,8 @@ def render_programmatic_callout_png(
         output_path.parent.mkdir(parents=True, exist_ok=True)
         style = normalize_visual_style(visual_style_id)
         fonts = [
-            Path(os.environ.get("WINDIR", r"C:\\Windows")) / "Fonts" / "segoeui.ttf",
-            Path(os.environ.get("WINDIR", r"C:\\Windows")) / "Fonts" / "arial.ttf",
+            Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "segoeui.ttf",
+            Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf",
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
             Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
             Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -17458,7 +17463,7 @@ def build_programmatic_callout_filter_graph(
         )
         parts.append(
             f"[{prior}][{image_label}]overlay=x=64:y=64:"
-            f"enable='between(t\\\\,{start:.3f}\\\\,{end:.3f})':eof_action=pass[{overlay_label}]"
+            f"enable='between(t\\,{start:.3f}\\,{end:.3f})':eof_action=pass[{overlay_label}]"
         )
         prior = overlay_label
     parts.append(f"[{prior}]{subtitle_filter}[v]")
@@ -17513,7 +17518,7 @@ def build_hook_punchin_plan(
         relative = point - start
         if lower <= relative <= upper:
             boundary_candidates.append(relative)
-            if gap >= 0.12 or re.search(r"[.!?…][\\"'»)]*$", token.strip()):
+            if gap >= 0.12 or re.search(r"""[.!?…]["'»)]*$""", token.strip()):
                 pause_candidates.append((relative, gap))
     pool = pause_candidates if pause_candidates else [(value, 0.0) for value in boundary_candidates]
     if not pool:
@@ -19143,7 +19148,16 @@ def normalize_intro_clip_duration(
                 if is_valid_video(temp) and actual is not None and abs(
                         actual - target_duration) <= 0.10 and not has_audio_stream(temp):
                     temp.replace(path)
-                    log.info("[Intro Master] %s: %.3fs -> %.3fs; silent output", path.name, current, target_duration)
+                    delta = abs(float(actual) - float(target_duration))
+                    log.info(
+                        "[Intro Master] %s: %.3fs -> %.3fs; delta=%.3fs; silent output",
+                        path.name, current, target_duration, delta,
+                    )
+                    if hook_plan.get("enabled"):
+                        log.info(
+                            "[Hook Pacing] %s exact-duration verification delta=%.3fs",
+                            path.name, delta,
+                        )
                     return True
             except Exception as exc:
                 last_error = exc
