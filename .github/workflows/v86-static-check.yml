@@ -1,4 +1,4 @@
-name: V86 Python 3.12 validation
+name: V87 Python 3.12 validation
 on:
   push:
     branches:
@@ -21,6 +21,14 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
           ffmpeg -version | head -n 1
+
+      - name: Install Pillow and Unicode font fallback for V87 cards
+        run: |
+          python -m pip install --disable-pip-version-check pillow
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y fonts-dejavu-core
+          fi
       - name: Compile flow_pipeline.py
         run: python -m py_compile flow_pipeline.py
       - name: Build Python symbol table
@@ -115,7 +123,7 @@ jobs:
           corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
           assert corrected == "Матео Сан-Херонимо", corrected
 
-          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"' in source
+          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87"' in source
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
                          "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
@@ -217,9 +225,11 @@ jobs:
               "ProjectState": type("ProjectState", (), {}),
               "AUDIO_ASSETS_DIR": Path("/tmp/flow_audio_assets"),
               "ENABLE_CONTEXT_AMBIENT": True, "ENABLE_BACKGROUND_MUSIC": False,
+              "ENABLE_AMBIENT_MACRO_ACTS": True, "AMBIENT_MIN_ACT_DUR": 45.0,
+              "AMBIENT_ACT_XFADE_SEC": 4.0,
               "call_text_api": lambda prompt: "room_neutral",
               "scene_has_living_subject": lambda record, **kwargs: (bool(record.get("living")), "fixture"),
-              "VOICE_VOLUME_GAIN": 1.0, "CONTEXT_AMBIENT_GAIN_DB": -8.5,
+              "VOICE_VOLUME_GAIN": 1.0, "CONTEXT_AMBIENT_GAIN_DB": -15.5,
               "FLOW_INTRO_AUDIO_GAIN": 0.15, "FLOW_INTRO_AUDIO_PEAK_LIMIT": 0.15,
           }
           exec(compile(ast.Module(body=v86_nodes, type_ignores=[]), "v86_extracted_tests.py", "exec"), ns_v86)
@@ -371,8 +381,8 @@ jobs:
           )
           assert "asplit=2[voice][voice_sidechain]" in mix_graph
           assert "equalizer=f=2000:t=q:w=1.2:g=-3.5" in mix_graph
-          assert "volume=-8.50dB" in mix_graph
-          assert "sidechaincompress=threshold=0.015:ratio=4:attack=70:release=500:makeup=1" in mix_graph
+          assert "volume=-15.50dB" in mix_graph
+          assert "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1" in mix_graph
           assert "amix=inputs=2:duration=first:normalize=0" in mix_graph
           music_graph = ns_v86["build_audio_mix_filter"](
               80.0, voice_gain=1.0, has_source_audio=True,
@@ -456,8 +466,9 @@ jobs:
           assert "noise=" not in comic_look and "contrast=1.015" in comic_look
 
           for marker in (
-              "CONTEXT_AMBIENT_GAIN_DB = -8.5", "TRANSITION_SFX_GAIN_DB = -13.5",
-              "sidechaincompress=threshold=0.015:ratio=4:attack=70:release=500:makeup=1",
+              "CONTEXT_AMBIENT_GAIN_DB = -15.5", "TRANSITION_SFX_GAIN_DB = -13.5",
+              "lowpass=f=4200",
+              "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1",
               "equalizer=f=2000:t=q:w=1.2:g=-3.5", "acrossfade=d=3:c1=tri:c2=tri",
               "def build_transition_sfx_event_records", "def select_transition_sfx_assets",
               "def _run_transition_sfx_asset_mix", "def build_media_generation_order",
@@ -544,9 +555,13 @@ jobs:
 
           # Execute the real MiDaS prompt classifier and its production regexes in isolation.
           living_functions = {
-              "_strip_prompt_boilerplate", "_find_positive_living_match", "scene_has_living_subject",
+              "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_find_positive_living_match", "scene_has_living_subject",
           }
-          living_patterns = {"_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN"}
+          living_patterns = {
+              "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+              "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+          }
           living_nodes = [
               node for node in module.body
               if (
@@ -579,4 +594,304 @@ jobs:
           assert positive_result == (True, "visual prompt marker 'fisherman'"), positive_result
 
           print("Atomic JSON retry/cleanup and MiDaS negative-marker regressions: PASS")
+          PY
+
+      - name: V87 ambient, MiDaS, callout and hook behavior checks
+        run: |
+          python - <<'PY'
+          import ast
+          import hashlib
+          import json
+          import math
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import unicodedata
+          from pathlib import Path
+          from typing import Any
+          from PIL import Image
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def debug(self, *args, **kwargs): pass
+
+          # Ambient macro-act planning, smoothing, deterministic categories and a real FFmpeg crossfade.
+          ambient_names = {
+              "build_ambient_macro_act_blocks", "assign_ambient_macro_act_categories",
+              "merge_ambient_macro_acts", "build_ambient_macro_act_crossfade_filter",
+              "build_context_ambient_filter",
+          }
+          ambient_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in ambient_names
+          ]
+          assert ambient_names == {node.name for node in ambient_nodes}
+          ambient_ns = {
+              "Any": Any, "Path": Path, "math": math, "json": json, "re": re,
+              "hashlib": hashlib, "log": NullLog(),
+              "AMBIENT_MIN_ACT_DUR": 45.0, "AMBIENT_ACT_XFADE_SEC": 4.0,
+          }
+          exec(compile(ast.Module(body=ambient_nodes, type_ignores=[]),
+                       "v87_ambient_tests.py", "exec"), ambient_ns)
+          assert "CONTEXT_AMBIENT_GAIN_DB = -15.5" in source
+          assert "TRANSITION_SFX_GAIN_DB = -13.5" in source
+          assert "lowpass=f=4200" in source
+          assert "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1" in source
+
+          whisper = [
+              {"start": 0.0, "end": 52.0, "text": "Opening outdoor narration with wind"},
+              {"start": 52.0, "end": 111.0, "text": "The story moves into the old room"},
+              {"start": 111.0, "end": 150.0, "text": "The final room detail"},
+          ]
+          blocks = ambient_ns["build_ambient_macro_act_blocks"](whisper, 150.0)
+          assert len(blocks) == 2, blocks
+          assert all(row["end"] - row["start"] >= 45.0 for row in blocks), blocks
+
+          category_calls = []
+          def fake_ambient_router(prompt):
+              category_calls.append(prompt)
+              return json.dumps({"acts": [
+                  {"index": 1, "category": "wind_open"},
+                  {"index": 2, "category": "room_neutral"},
+              ]})
+          ambient_ns["call_text_api"] = fake_ambient_router
+          categories = {
+              "wind_open": [Path("wind_open_01.mp3")],
+              "room_neutral": [Path("room_neutral_03.mp3")],
+              "empty_noise": [],
+          }
+          selected = ambient_ns["assign_ambient_macro_act_categories"](
+              categories, blocks, {}, "A journey from the road into a room", "project-test", "RU",
+          )
+          assert len(category_calls) == 1
+          assert "empty_noise" not in category_calls[0]
+          assert [row["category"] for row in selected] == ["wind_open", "room_neutral"]
+
+          raw_three_acts = [
+              {"start": 0.0, "end": 60.0, "category": "wind_open", "summary": "outside"},
+              {"start": 60.0, "end": 112.0, "category": "room_neutral", "summary": "inside"},
+              {"start": 112.0, "end": 150.0, "category": "room_neutral", "summary": "short tail"},
+          ]
+          merged = ambient_ns["merge_ambient_macro_acts"](raw_three_acts, 150.0)
+          assert len(merged) == 2, merged
+          assert [(row["start"], row["end"]) for row in merged] == [(0.0, 60.0), (60.0, 150.0)]
+          assert all(row["end"] - row["start"] >= 45.0 for row in merged)
+          ambient_graph = ambient_ns["build_ambient_macro_act_crossfade_filter"](
+              [60.0, 90.0], 150.0, 4.0,
+          )
+          assert "acrossfade=d=4.0:c1=tri:c2=tri" in ambient_graph
+          assert "atrim=duration=150.000000" in ambient_graph
+          ffmpeg = shutil.which("ffmpeg")
+          ffprobe = shutil.which("ffprobe")
+          assert ffmpeg and ffprobe, "FFmpeg/FFprobe required for V87 duration test"
+          with tempfile.TemporaryDirectory(prefix="v87-ambient-") as temp_dir:
+              ambient_output = Path(temp_dir) / "ambient_macro.wav"
+              silence = "anullsrc=channel_layout=stereo:sample_rate=44100"
+              subprocess.run([
+                  ffmpeg, "-y", "-v", "error",
+                  "-f", "lavfi", "-i", silence,
+                  "-f", "lavfi", "-i", silence,
+                  "-filter_complex", ambient_graph, "-map", "[ambient_out]",
+                  "-c:a", "pcm_s16le", "-t", "150.000", str(ambient_output),
+              ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+              actual_ambient_duration = float(subprocess.check_output([
+                  ffprobe, "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", str(ambient_output),
+              ], text=True).strip())
+              assert abs(actual_ambient_duration - 150.0) < 0.05, actual_ambient_duration
+
+          # MiDaS: negative human phrases are masked locally, later positive people remain visible.
+          living_names = {
+              "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_find_positive_living_match", "scene_has_living_subject",
+          }
+          living_patterns = {
+              "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+              "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+          }
+          living_nodes = [
+              node for node in module.body
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in living_names
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id in living_patterns
+                          for target in node.targets)
+              )
+          ]
+          assert living_names == {
+              node.name for node in living_nodes if isinstance(node, ast.FunctionDef)
+          }
+          living_ns = {
+              "Any": Any, "Path": Path, "re": re,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+          }
+          exec(compile(ast.Module(body=living_nodes, type_ignores=[]),
+                       "v87_midas_tests.py", "exec"), living_ns)
+          find_person = living_ns["_find_positive_living_match"]
+          for negative in (
+              "STRICTLY ZERO PEOPLE, no visible human presence, rustic clay hut",
+              "without any human figures in the courtyard",
+          ):
+              assert find_person(negative) is None, (negative, find_person(negative))
+          for positive in (
+              "an old woman sitting near a hearth",
+              "lone fisherman on a pier",
+          ):
+              assert find_person(positive) is not None, (positive, find_person(positive))
+          mixed = find_person("no people in the distance, but a lone woman lying on a cot")
+          assert mixed is not None and mixed.group(0).casefold() == "woman", mixed
+
+          # Programmatic callout selection, spacing/rate gates, Unicode PNGs and final filter order.
+          callout_names = {
+              "_callout_normalized_tokens", "plan_programmatic_callouts",
+              "render_programmatic_callout_png", "build_programmatic_callout_filter_graph",
+          }
+          callout_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in callout_names
+          ]
+          assert callout_names == {node.name for node in callout_nodes}
+          callout_ns = {
+              "Any": Any, "Path": Path, "re": re, "unicodedata": unicodedata,
+              "hashlib": hashlib, "json": json, "math": math, "os": os,
+              "log": NullLog(), "normalize_visual_style": lambda value: value or "realistic",
+              "ENABLE_PROGRAMMATIC_CALLOUTS": True, "CALLOUT_MAX_PER_MINUTE": 1.2,
+              "CALLOUT_MIN_GAP_SEC": 18.0,
+              "PROGRAMMATIC_CALLOUT_VERSION": "programmatic-png-callouts-look-overlay-ass-v87",
+          }
+          candidates = [
+              {"type": "date", "title": "Mexico coast", "subtitle": "", "start_sec": 2.5, "duration_sec": 3.5},
+              {"type": "date", "title": "1894 Mexico", "subtitle": "", "start_sec": 4.0, "duration_sec": 3.5},
+              {"type": "location", "title": "old harbor", "subtitle": "", "start_sec": 12.0, "duration_sec": 3.5},
+              {"type": "date", "title": "Jastarnia 1938", "subtitle": "", "start_sec": 28.0, "duration_sec": 3.5},
+              {"type": "location", "title": "coastal road", "subtitle": "", "start_sec": 50.0, "duration_sec": 3.5},
+              {"type": "chapter", "title": "small town", "subtitle": "", "start_sec": 116.0, "duration_sec": 3.5},
+          ]
+          callout_calls = []
+          def fake_callout_router(prompt):
+              callout_calls.append(prompt)
+              return json.dumps({"cards": candidates}, ensure_ascii=False)
+          callout_ns["call_text_api"] = fake_callout_router
+          exec(compile(ast.Module(body=callout_nodes, type_ignores=[]),
+                       "v87_callout_tests.py", "exec"), callout_ns)
+          transcript = [
+              {"start": 0.0, "end": 8.0, "text": "The year 1894 shaped the history of Mexico and its coast"},
+              {"start": 10.0, "end": 15.0, "text": "An old harbor became a meeting place"},
+              {"start": 25.0, "end": 34.0, "text": "Jastarnia in 1938 stood beside the sea"},
+              {"start": 48.0, "end": 56.0, "text": "A coastal road connected two villages"},
+              {"start": 111.0, "end": 119.0, "text": "The ending returns to the small town"},
+          ]
+          cards = callout_ns["plan_programmatic_callouts"](transcript, 120.0, "PL", "project-test")
+          assert len(callout_calls) == 1
+          assert [card["title"] for card in cards] == ["1894 Mexico", "Jastarnia 1938"], cards
+          assert cards[1]["start_sec"] - cards[0]["start_sec"] >= 18.0
+          assert len(cards) <= int(math.floor(120.0 / 60.0 * 1.2))
+
+          with tempfile.TemporaryDirectory(prefix="v87-callout-png-") as temp_dir:
+              for index, title in enumerate(("1894 • Мексика", "Jastarnia — 1938"), start=1):
+                  png_path = Path(temp_dir) / f"callout_{index}.png"
+                  rendered = callout_ns["render_programmatic_callout_png"](
+                      {"type": "date", "title": title, "subtitle": ""}, png_path, "realistic",
+                  )
+                  assert rendered == png_path and png_path.is_file() and png_path.stat().st_size > 64
+                  with Image.open(png_path) as image:
+                      assert image.mode == "RGBA", image.mode
+                      assert image.width <= int(1920 * 0.38), image.size
+                      assert image.height > 0
+              graph_cards = [
+                  {"png_path": "one.png", "start_sec": 4.0, "end_sec": 7.5},
+                  {"png_path": "two.png", "start_sec": 28.0, "end_sec": 31.5},
+              ]
+              overlay_graph = callout_ns["build_programmatic_callout_filter_graph"](
+                  "eq=contrast=1.02,noise=alls=3:allf=t+u",
+                  "subtitles=filename='captions.ass':force_style='FontSize=40'",
+                  graph_cards,
+              )
+              assert overlay_graph.index("[0:v]eq=") < overlay_graph.index("overlay=x=64:y=64")
+              assert overlay_graph.index("noise=alls=3") < overlay_graph.index("overlay=x=64:y=64")
+              assert overlay_graph.index("overlay=x=64:y=64") < overlay_graph.rindex("subtitles=filename=")
+              assert "fade=t=in:st=4.000:d=0.350:alpha=1" in overlay_graph
+
+          # Dynamic hook pacing: select a Whisper pause at 3.8s, keep the same output clock.
+          hook_names = {"build_hook_punchin_plan", "build_hook_punchin_video_filter"}
+          hook_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in hook_names
+          ]
+          assert hook_names == {node.name for node in hook_nodes}
+          hook_ns = {
+              "Any": Any, "re": re, "hashlib": hashlib, "FPS": 30,
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "HOOK_WINDOW_SEC": 28.0,
+              "HOOK_PUNCHIN_MIN_DUR": 6.8, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
+              "HOOK_START_TRIM_SECONDS": 0.4,
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-punchin-v87",
+          }
+          exec(compile(ast.Module(body=hook_nodes, type_ignores=[]),
+                       "v87_hook_tests.py", "exec"), hook_ns)
+          whisper_words = [{
+              "start": 0.0, "end": 8.0,
+              "words": [
+                  {"start": 3.1, "end": 3.65, "word": "The"},
+                  {"start": 3.95, "end": 4.2, "word": "story"},
+              ],
+          }]
+          plan = hook_ns["build_hook_punchin_plan"](whisper_words, 0.0, 8.0, 8.0, 8.0)
+          assert plan["enabled"] and abs(plan["split_seconds"] - 3.8) < 0.001, plan
+          assert 1.14 <= plan["zoom_factor"] <= 1.18, plan
+          assert plan["start_trim"] == 0.0
+          trimmed_plan = hook_ns["build_hook_punchin_plan"](whisper_words, 0.0, 8.0, 8.8, 8.0)
+          assert trimmed_plan["start_trim"] == 0.4, trimmed_plan
+          assert abs(trimmed_plan["split_seconds"] - 3.4) < 0.001, trimmed_plan
+          hook_filter = hook_ns["build_hook_punchin_video_filter"](
+              plan["split_seconds"], plan["zoom_factor"], plan["focus_x"], plan["focus_y"],
+              speed_factor=1.0, fps=30,
+          )
+          assert "split=2" in hook_filter and "concat=n=2:v=1:a=0" in hook_filter
+          assert "trim=duration=3.800000" in hook_filter and "trim=start=3.800000" in hook_filter
+          with tempfile.TemporaryDirectory(prefix="v87-hook-") as temp_dir:
+              hook_output = Path(temp_dir) / "hook_punchin.mp4"
+              subprocess.run([
+                  ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                  "testsrc2=size=1920x1080:rate=30:duration=8",
+                  "-vf", hook_filter, "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                  "-crf", "28", "-pix_fmt", "yuv420p", "-t", "8.000", str(hook_output),
+              ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+              actual_hook_duration = float(subprocess.check_output([
+                  ffprobe, "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", str(hook_output),
+              ], text=True).strip())
+              assert abs(actual_hook_duration - 8.0) < 0.05, actual_hook_duration
+
+          # Log hygiene and integration seams; final Project Cleanup remains untouched.
+          log_names = {"intro_audio_status_message"}
+          log_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in log_names
+          ]
+          log_ns = {}
+          exec(compile(ast.Module(body=log_nodes, type_ignores=[]), "v87_log_tests.py", "exec"), log_ns)
+          silent_message = log_ns["intro_audio_status_message"](False)
+          audio_message = log_ns["intro_audio_status_message"](True)
+          assert "intro_ambience=False" in silent_message and "gain=0.150" not in silent_message
+          assert "intro_ambience=True" in audio_message and "gain=0.150" in audio_message
+          assert '[Pipeline] Version: %s", PIPELINE_VERSION' in source
+          assert 'intro_has_audio = has_audio_stream(Path(intro["output"]))' in source
+          assert "narration_segments=narration_segments, clip_start=shot_start" in source
+          assert "narration_segments=segments, clip_start=float(record.get" in source
+          assert '"-ss", f"{start_trim:.3f}"' in source
+          assert "video_insert_master_version" in source
+          assert "callout_cards=callout_cards" in source
+          assert "whisper_segments=segments" in source
+          print("V87 ambient macro-acts, MiDaS negation, Pillow callouts, hook punch-in, logging and Resume: PASS")
           PY
