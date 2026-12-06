@@ -16702,10 +16702,20 @@ def prepare_context_ambient_track(
             )
             if macro_output is not None:
                 return macro_output
+            for key in (
+                "context_ambient_macro_acts", "context_ambient_macro_input_signature",
+                "context_ambient_macro_signature", "context_ambient_files",
+            ):
+                audio_state.pop(key, None)
         except Exception as macro_exc:
             audio_state["context_ambient_macro_fallback_reason"] = (
                 f"{type(macro_exc).__name__}: {str(macro_exc)[:500]}"
             )
+            for key in (
+                "context_ambient_macro_acts", "context_ambient_macro_input_signature",
+                "context_ambient_macro_signature", "context_ambient_files",
+            ):
+                audio_state.pop(key, None)
             state.save()
             log.warning(
                 "[Ambient Acts] Macro-act render failed; reverting to one continuous ambience: %s",
@@ -21121,8 +21131,9 @@ async def process_project(
                 "timeline_signature": timeline_signature,
                 "render_effect_version": old.get("render_effect_version", ""),
                 "parallax_motion_mode": old.get("parallax_motion_mode", ""),
-                "video_insert_raw_path": old.get("video_insert_raw_path", ""),
-                "video_insert_master_version": old.get("video_insert_master_version", ""),
+                "video_insert_raw_path": str(old.get("video_insert_raw_path", "") or ""),
+                "video_insert_master_version": str(old.get("video_insert_master_version", "") or ""),
+                "video_insert_mastered": bool(old.get("video_insert_mastered", False)),
                 # A semantic timeline refresh changes timing, not the existing Flow still.
                 # Reuse a valid cached image and only regenerate when the still is missing
                 # or a previous quality/safety checkpoint explicitly requested it.
