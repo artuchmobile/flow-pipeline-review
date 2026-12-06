@@ -1,4 +1,4 @@
-name: V87 Python 3.12 validation
+name: V87.1 Python 3.12 validation
 on:
   push:
     branches:
@@ -123,7 +123,7 @@ jobs:
           corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
           assert corrected == "Матео Сан-Херонимо", corrected
 
-          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87"' in source
+          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"' in source
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
                          "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
@@ -824,7 +824,7 @@ jobs:
               assert "fade=t=in:st=4.000:d=0.350:alpha=1" in overlay_graph
 
           # Dynamic hook pacing: select a Whisper pause at 3.8s, keep the same output clock.
-          hook_names = {"build_hook_punchin_plan", "build_hook_punchin_video_filter"}
+          hook_names = {"build_hook_punchin_plan", "build_hook_punchin_video_filter", "hook_punchin_crop_geometry"}
           hook_nodes = [
               node for node in module.body
               if isinstance(node, ast.FunctionDef) and node.name in hook_names
@@ -903,4 +903,309 @@ jobs:
           assert "callout_cards=callout_cards" in source
           assert "whisper_segments=segments" in source
           print("V87 ambient macro-acts, MiDaS negation, Pillow callouts, hook punch-in, logging and Resume: PASS")
+          PY
+
+      - name: V87.1 visual QA, character binding, Whisper merge, hook headroom and MiDaS tests
+        run: |
+          python - <<'PY'
+          import ast
+          import difflib
+          import hashlib
+          import math
+          import os
+          import pathlib
+          import re
+          import tempfile
+          import unicodedata
+          from pathlib import Path
+          from typing import Any
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFilter
+          import subprocess
+          import shutil
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def debug(self, *args, **kwargs): pass
+
+          def extract_functions(names):
+              nodes = [
+                  node for node in module.body
+                  if isinstance(node, ast.FunctionDef) and node.name in names
+              ]
+              found = {node.name for node in nodes}
+              assert found == set(names), (set(names) - found)
+              return nodes
+
+          # 1) Image QA: full-frame normal landscape, colored pillarboxes, blurred pillarboxes,
+          # and a foreign 11% right-edge strip with a real crop/resize.
+          qa_names = {
+              "_image_frame_edge_report", "_only_side_seam_issues",
+              "repair_image_side_seam", "image_quality_issues",
+          }
+          qa_ns = {
+              "Any": Any, "Path": Path, "Image": Image, "np": np, "os": os,
+              "log": NullLog(), "_looks_photorealistic_in_2d_style": lambda image: False,
+          }
+          exec(compile(ast.Module(body=extract_functions(qa_names), type_ignores=[]),
+                       "v871_image_qa.py", "exec"), qa_ns)
+
+          def textured(width, height, seed=7):
+              rng = np.random.default_rng(seed)
+              y, x = np.mgrid[0:height, 0:width]
+              noise = rng.normal(0.0, 2.0, size=(height, width))
+              out = np.empty((height, width, 3), dtype=np.float32)
+              out[..., 0] = 118 + 48 * np.sin(x * 0.018) + 35 * np.cos(y * 0.025) + noise
+              out[..., 1] = 112 + 42 * np.cos(x * 0.013 + y * 0.006) + 32 * np.sin(y * 0.019) + noise
+              out[..., 2] = 132 + 38 * np.sin(x * 0.009 + y * 0.015) + 26 * np.cos(y * 0.022) + noise
+              return np.clip(out, 0, 255).astype(np.uint8)
+
+          def make_square(side_mode):
+              center = textured(1080, 1080, 21)
+              canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+              if side_mode == "solid":
+                  canvas[:, :420] = (174, 139, 94)
+                  canvas[:, 1500:] = (162, 128, 88)
+              else:
+                  # Low-frequency blurred side fills: varied colour, little edge energy.
+                  yy = np.arange(1080, dtype=np.float32)[:, None]
+                  xx = np.arange(420, dtype=np.float32)[None, :]
+                  left = np.empty((1080, 420, 3), dtype=np.float32)
+                  right = np.empty_like(left)
+                  for channel, base in enumerate((154.0, 126.0, 91.0)):
+                      low = 6.0 * np.sin(yy * 0.018 + channel) + 2.5 * np.sin(xx * 0.008)
+                      left[..., channel] = base + low
+                      right[..., channel] = base + 5.0 + low
+                  canvas[:, :420] = np.clip(left, 0, 255).astype(np.uint8)
+                  canvas[:, 1500:] = np.clip(right, 0, 255).astype(np.uint8)
+              canvas[:, 420:1500] = center
+              return Image.fromarray(canvas, "RGB")
+
+          with tempfile.TemporaryDirectory(prefix="v871-imageqa-") as temp_dir:
+              temp_dir = Path(temp_dir)
+              # Normal full-bleed landscape includes a single tall post; its surrounding
+              # right-hand background is still textured, so it must not look like a seam.
+              normal = textured(1920, 1080, 3)
+              normal[:, 1575:1585] = (38, 42, 48)
+              normal_path = temp_dir / "normal_16x9.png"
+              Image.fromarray(normal, "RGB").save(normal_path)
+              normal_issues = qa_ns["image_quality_issues"](normal_path)
+              assert not any(key in normal_issues for key in (
+                  "solid_pillarbox", "blurred_pillarbox", "square_frame",
+                  "side_seam_left", "side_seam_right",
+              )), normal_issues
+
+              solid_path = temp_dir / "square_solid.png"
+              make_square("solid").save(solid_path)
+              solid_issues = qa_ns["image_quality_issues"](solid_path)
+              assert "solid_pillarbox" in solid_issues and "square_frame" in solid_issues, solid_issues
+
+              blurred_path = temp_dir / "square_blurred.png"
+              make_square("blurred").save(blurred_path)
+              blurred_issues = qa_ns["image_quality_issues"](blurred_path)
+              assert "blurred_pillarbox" in blurred_issues and "square_frame" in blurred_issues, blurred_issues
+
+              strip_image = textured(1920, 1080, 13)
+              strip_image[:, 1709:] = (108, 78, 124)
+              strip_path = temp_dir / "right_11_percent_strip.png"
+              Image.fromarray(strip_image, "RGB").save(strip_path)
+              strip_report = qa_ns["_image_frame_edge_report"](Image.open(strip_path))
+              assert "side_seam_right" in strip_report["issues"], strip_report
+              assert strip_report["crop_side"] == "right" and 0.09 <= strip_report["crop_fraction"] <= 0.13, strip_report
+              repair = qa_ns["repair_image_side_seam"](strip_path)
+              assert repair and repair["side"] == "right" and abs(repair["removed_percent"] - 11.0) < 1.0, repair
+              with Image.open(strip_path) as repaired:
+                  assert abs(repaired.width / repaired.height - 16.0 / 9.0) < 0.002, repaired.size
+                  assert repaired.size == (1920, 1080), repaired.size
+              post_repair_issues = qa_ns["image_quality_issues"](strip_path)
+              assert not any(key in post_repair_issues for key in ("side_seam_right", "side_seam_left")), post_repair_issues
+          print("V87.1 Image QA synthetic landscape/pillarbox/seam/crop: PASS")
+
+          # 2) Character binding: a file-backed Señor must not be attached to a mother-only shot
+          # just because CAST=SUPPORTING. Only canonical names/explicit aliases count.
+          ref_names = {
+              "_scene_reference_aliases", "_scene_reference_subject_text",
+              "_scene_character_is_explicitly_visible", "references_for_scene",
+              "_scene_cast_mode", "_scene_subject_text", "_is_detail_only_scene",
+          }
+          ref_nodes = extract_functions(ref_names)
+          def normalize_name(value):
+              return unicodedata.normalize("NFKC", str(value or "")).casefold()
+          def alias_count(text, alias):
+              return int(bool(re.search(r"(?<![\w])" + re.escape(normalize_name(alias)) + r"(?![\w])",
+                                        normalize_name(text))))
+          ref_ns = {
+              "Any": Any, "Path": Path, "re": re, "unicodedata": unicodedata,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "_normalize_character_match_text": normalize_name,
+              "_character_transliteration_aliases": lambda value: [],
+              "_alias_count": alias_count,
+              "strip_character_identity_lock_sections": lambda value: value,
+              "_strip_midas_service_and_negative_clauses": lambda value: re.sub(
+                  r"(?i)(?:no|without|do not)[^.!?\\n]*(?:people|human|person|figure|face)[^.!?\\n]*",
+                  " ", str(value or ""),
+              ),
+              "MAX_PRIMARY_CHARACTER_REFERENCES": 4,
+              "is_valid_image": lambda path: Path(path).is_file(),
+              "log": NullLog(),
+          }
+          exec(compile(ast.Module(body=ref_nodes, type_ignores=[]),
+                       "v871_character_refs.py", "exec"), ref_ns)
+          with tempfile.TemporaryDirectory(prefix="v871-character-ref-") as temp_dir:
+              reference = Path(temp_dir) / "SENOR_EN_NEGRO_2d6bf509.png"
+              Image.new("RGB", (32, 32), (120, 90, 60)).save(reference)
+              bible = {"characters": [
+                  {
+                      "id": "SENOR_EN_NEGRO", "name": "Señor en Negro",
+                      "aliases": ["Señor", "Señor en Negro"], "kind": "human",
+                      "narrative_role": "protagonist", "visual_reference_priority": "primary",
+                      "reference_image_path": str(reference),
+                  },
+                  {
+                      "id": "MATEOS_MOTHER", "name": "Madre de Mateo",
+                      "aliases": ["Mother of Mateo", "Mateo's Mother"], "kind": "human",
+                      "narrative_role": "supporting", "visual_reference_priority": "supporting",
+                  },
+              ]}
+              mother_only = "CAST=SUPPORTING\\nSHOT PLAN: woman lying on a simple cot inside a clay hut"
+              selected_supporting = ref_ns["references_for_scene"](bible, mother_only)
+              selected_both = ref_ns["references_for_scene"](
+                  bible, "CAST=BOTH\\nSHOT PLAN: woman lying on a simple cot inside a clay hut",
+              )
+              assert selected_supporting == [], [str(p) for p in selected_supporting]
+              assert selected_both == [], [str(p) for p in selected_both]
+              visible_senor = ref_ns["_scene_character_is_explicitly_visible"](
+                  bible["characters"][0], "Señor en Negro standing by the doorway", bible["characters"],
+              )
+              assert visible_senor is True
+          print("V87.1 Character Reference binding CAST=SUPPORTING/BOTH: PASS")
+
+          # 3) Whisper two-token -> one-word merge with exact range preservation; genuine
+          # separate words "с леса" stay separate.
+          whisper_names = {
+              "_normalized_narration_tokens", "_phonetic_merge_key",
+              "_merge_split_whisper_tokens", "proofread_whisper_segments",
+          }
+          whisper_nodes = extract_functions(whisper_names)
+          whisper_ns = {
+              "Any": Any, "re": re, "unicodedata": unicodedata, "difflib": difflib,
+          }
+          exec(compile(ast.Module(body=whisper_nodes, type_ignores=[]),
+                       "v871_whisper_merge.py", "exec"), whisper_ns)
+          proofread = whisper_ns["proofread_whisper_segments"]
+          broken = [{
+              "start": 10.0, "end": 11.8,
+              "text": "будто стыдилась даже с лес.",
+              "words": [
+                  {"word": "будто", "start": 10.00, "end": 10.20},
+                  {"word": " стыдилась", "start": 10.21, "end": 10.70},
+                  {"word": " даже", "start": 10.71, "end": 11.00},
+                  {"word": " с", "start": 11.01, "end": 11.15},
+                  {"word": " лес.", "start": 11.16, "end": 11.80},
+              ],
+          }]
+          merged, merge_stats = proofread(broken, "будто стыдилась даже слез.")
+          assert merged[0]["text"] == "будто стыдилась даже слез.", merged[0]["text"]
+          assert len(merged[0]["words"]) == 4, merged[0]["words"]
+          assert merged[0]["words"][-1]["word"] == " слез.", merged[0]["words"][-1]
+          assert (merged[0]["words"][-1]["start"], merged[0]["words"][-1]["end"]) == (11.01, 11.80)
+          assert (merged[0]["start"], merged[0]["end"]) == (10.0, 11.8)
+          separate = [{
+              "start": 0.0, "end": 1.0, "text": "вышел с леса",
+              "words": [
+                  {"word": "вышел", "start": 0.0, "end": 0.35},
+                  {"word": " с", "start": 0.36, "end": 0.48},
+                  {"word": " леса", "start": 0.49, "end": 1.0},
+              ],
+          }]
+          preserved, _ = proofread(separate, "вышел с леса")
+          assert len(preserved[0]["words"]) == 3, preserved[0]["words"]
+          assert preserved[0]["text"] == "вышел с леса", preserved[0]["text"]
+          print("V87.1 Whisper 2-to-1 merge and separate-word guard: PASS")
+
+          # 4 & 5) Hook headroom and final CAST=NONE/MiDaS negation cleanup on real multiline
+          # style/negative instructions, while retaining true people in the main shot description.
+          hook_and_midas_names = {
+              "_mask_negative_human_phrases", "_strip_midas_service_and_negative_clauses",
+              "_strip_prompt_boilerplate", "_find_positive_living_match",
+              "_scene_cast_mode", "_scene_subject_text", "scene_has_living_subject",
+              "build_hook_punchin_plan", "hook_punchin_crop_geometry",
+          }
+          hook_nodes = extract_functions(hook_and_midas_names)
+          hook_assignments = [
+              node for node in module.body
+              if isinstance(node, ast.Assign)
+              and any(
+                  isinstance(target, ast.Name) and target.id in {
+                      "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+                      "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+                  } for target in node.targets
+              )
+          ]
+          hook_ns = {
+              "Any": Any, "Path": Path, "re": re, "hashlib": hashlib, "math": math,
+              "unicodedata": unicodedata, "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "HOOK_START_TRIM_SECONDS": 0.4, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
+              "HOOK_WINDOW_SEC": 28.0, "HOOK_PUNCHIN_MIN_DUR": 6.8,
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-v87.1",
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "FPS": 30,
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+              "_strip_prompt_boilerplate": lambda value: value,
+              "strip_character_identity_lock_sections": lambda value: value,
+          }
+          exec(compile(ast.Module(body=hook_assignments + hook_nodes, type_ignores=[]),
+                       "v871_hook_midas.py", "exec"), hook_ns)
+          empty_cast_prompt = (
+              "CAST=NONE\\nSHOT PLAN: sunlit empty coastal pier at dawn\\n"
+              "STRICTLY ZERO PEOPLE: no human figures, no visible human presence, no human silhouettes\\n"
+              "Do not depict/show/include/add any human, people, person, figure or face in this shot.\\n"
+              "ABSOLUTE FINAL VISUAL STYLE LOCK: human proportions are irrelevant; keep the scene empty."
+          )
+          none_result = hook_ns["scene_has_living_subject"](
+              {"prompt": empty_cast_prompt}, scene_plan="CAST=NONE\\nSHOT PLAN: sunlit empty coastal pier at dawn",
+          )
+          assert none_result[0] is False, none_result
+          assert hook_ns["_find_positive_living_match"](empty_cast_prompt) is None
+          positive_result = hook_ns["scene_has_living_subject"](
+              {"prompt": "the barefoot boy walking on the road"},
+              scene_plan="CAST=NONE\\nSHOT PLAN: the barefoot boy walking on the road",
+          )
+          assert positive_result[0] is True, positive_result
+          cot_result = hook_ns["_find_positive_living_match"]("an old woman lying on a cot")
+          assert cot_result and cot_result.group(0).casefold() == "woman", cot_result
+
+          whisper_words = [{
+              "start": 0.0, "end": 8.0,
+              "words": [
+                  {"start": 3.1, "end": 3.65, "word": "The"},
+                  {"start": 3.95, "end": 4.2, "word": "story"},
+              ],
+          }]
+          person_plan = hook_ns["build_hook_punchin_plan"](
+              whisper_words, 0.0, 8.0, 8.0, 8.0,
+              cast_mode="PROTAGONIST", visual_prompt="an old woman lying on a cot",
+          )
+          assert person_plan["enabled"] and person_plan["has_visible_person"], person_plan
+          assert 1.14 <= person_plan["zoom_factor"] <= 1.16, person_plan
+          person_crop = hook_ns["hook_punchin_crop_geometry"](
+              person_plan["zoom_factor"], person_plan["focus_x"], person_plan["focus_y"],
+          )
+          assert person_crop["crop_y"] < person_crop["vertical_margin"] * 0.35, person_crop
+          landscape_plan = hook_ns["build_hook_punchin_plan"](
+              whisper_words, 0.0, 8.0, 8.0, 8.0,
+              cast_mode="NONE", visual_prompt=empty_cast_prompt,
+          )
+          assert landscape_plan["enabled"] and not landscape_plan["has_visible_person"], landscape_plan
+          assert 1.15 <= landscape_plan["zoom_factor"] <= 1.18, landscape_plan
+          assert landscape_plan["start_trim"] == 0.0
+          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"' in source
+          assert "repair_image_side_seam(image_path)" in source
+          assert "FULL_BLEED_FRAME_RULES" in source and "MULTI_REFERENCE_SINGLE_SHOT_RULE" in source
+          print("V87.1 Hook headroom and MiDaS CAST=NONE negation: PASS")
           PY
