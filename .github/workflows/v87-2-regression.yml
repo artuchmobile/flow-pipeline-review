@@ -1,4 +1,4 @@
-name: V87.2 Python 3.12 regression checks
+name: V87.3 Python 3.12 regression checks
 on:
   push:
     branches:
@@ -8,7 +8,7 @@ on:
       - tests/test_v87_2_regressions.py
       - .github/workflows/v87-2-regression.yml
 jobs:
-  v87-2:
+  v87-3:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,5 +35,5 @@ jobs:
               pending.extend(scope.get_children())
           print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
           PY
-      - name: Run isolated V87.2 tests, including a real FFmpeg overlay render
+      - name: Run V87.3 and retained V84-V87.2 isolated regressions, including real FFmpeg renders
         run: python tests/test_v87_2_regressions.py

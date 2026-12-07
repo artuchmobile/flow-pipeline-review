@@ -8,6 +8,7 @@ import math
 import os
 import pathlib
 import re
+import random
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,21 @@ MODULE = ast.parse(SOURCE, filename="flow_pipeline.py")
 
 FUNCTIONS = {
     "_flow_quic_modes_after_current",
+    "_chrome_quic_mode_arguments",
+    "_chrome_quic_mode_log_suffix",
+    "_is_audience_meta_narration",
+    "_audience_meta_visual_description",
+    "_trim_dangling_filename_words",
+    "_truncate_filename_at_word_boundary",
+    "safe_name",
+    "enforce_flow_video_reference_identity_prompt",
+    "build_hook_punchin_plan",
+    "hook_punchin_crop_geometry",
+    "build_hook_punchin_video_filter",
+    "normalize_intro_clip_duration",
+    "master_main_video_insert",
+    "_scene_cast_mode",
+    "scene_has_living_subject",
     "_flow_quic_extra_attempt_budget",
     "_contains_empty_bible_host_markers",
     "_empty_bible_topic_text",
@@ -50,6 +66,9 @@ ASSIGNMENTS = {
     "_LIVING_SUBJECT_PATTERN",
     "_LIVING_NEGATION_PATTERN",
     "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+    "_AUDIENCE_META_NARRATION_PATTERN",
+    "_DANGLING_FILENAME_WORDS",
+    "FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER",
 }
 
 
@@ -87,13 +106,32 @@ def load_helpers():
         "unicodedata": unicodedata,
         "defaultdict": defaultdict,
         "hashlib": __import__("hashlib"),
-        "log": logging.getLogger("v87.2-tests"),
+        "random": random,
+        "log": logging.getLogger("v87.3-tests"),
         "FLOW_FINAL_STYLE_LOCK_START": "[[FLOW_STYLE_LOCK_START]]",
         "FLOW_FINAL_STYLE_LOCK_END": "[[FLOW_STYLE_LOCK_END]]",
         "visual_style_description": lambda *args, **kwargs: "",
         "visual_style_rules": lambda *args, **kwargs: "",
         "normalize_visual_style": lambda value: "realistic",
         "FPS": 30,
+        "FLOW_CLIP_SECONDS": 8.0,
+        "ENABLE_DYNAMIC_HOOK_PACING": True,
+        "ENABLE_HOOK_PUNCHIN": False,
+        "HOOK_WINDOW_SEC": 28.0,
+        "HOOK_PUNCHIN_MIN_DUR": 6.8,
+        "HOOK_START_TRIM_MIN_EXTRA": 0.6,
+        "HOOK_START_TRIM_SECONDS": 0.4,
+        "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
+        "MAX_ALIGNMENT_PAD_SECONDS": 1.5,
+        "FFMPEG_BIN": shutil.which("ffmpeg") or "ffmpeg",
+        "FFMPEG_CLEAN_META_VIDEO": [],
+        "HW_ENCODER": "libx264",
+        "ENCODER_PRESET": "ultrafast",
+        "VIDEO_BITRATE_RANGE": (1200, 1200),
+        "COLOR_CONTRAST_JITTER": (0.99, 1.01),
+        "COLOR_BRIGHTNESS_JITTER": (-0.005, 0.005),
+        "COLOR_SATURATION_JITTER": (0.99, 1.01),
+        "ACTIVE_VISUAL_STYLE_ID": "realistic",
         "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 4,
         "CALLOUT_MAX_PER_MINUTE": 1.2,
         "CALLOUT_MIN_GAP_SEC": 18.0,
@@ -348,6 +386,211 @@ def test_four_quic_switches_and_image_budget(ns):
     assert "if kind != \"image\":" in SOURCE
 
 
+
+def test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir):
+    assert ns["ENABLE_DYNAMIC_HOOK_PACING"] is True
+    assert ns["ENABLE_HOOK_PUNCHIN"] is False
+    segments = [{
+        "start": 0.0, "end": 8.0,
+        "words": [
+            {"start": 0.10, "end": 0.80, "word": "The"},
+            {"start": 1.00, "end": 1.70, "word": "soldier"},
+            {"start": 3.40, "end": 4.00, "word": "moves."},
+            {"start": 4.45, "end": 5.10, "word": "forward"},
+        ],
+    }]
+    default_plan = ns["build_hook_punchin_plan"](
+        segments, 0.0, 8.0, source_duration=8.7, target_duration=8.0,
+        cast_mode="PROTAGONIST",
+    )
+    assert default_plan["enabled"] is False and default_plan["requested"] is False, default_plan
+    assert default_plan["start_trim"] == 0.4, default_plan
+
+    enabled_plan = ns["build_hook_punchin_plan"](
+        segments, 0.0, 8.0, source_duration=8.7, target_duration=8.0,
+        cast_mode="PROTAGONIST", enable_punchin=True,
+    )
+    assert enabled_plan["enabled"] is True and enabled_plan["requested"] is True, enabled_plan
+    assert 1.14 <= enabled_plan["zoom_factor"] <= 1.16
+    geometry = ns["hook_punchin_crop_geometry"](
+        enabled_plan["zoom_factor"], enabled_plan["focus_x"], enabled_plan["focus_y"]
+    )
+    assert geometry["vertical_margin"] > 0
+    assert geometry["crop_y"] < geometry["vertical_margin"] / 2, geometry
+    graph = ns["build_hook_punchin_video_filter"](
+        enabled_plan["split_seconds"], enabled_plan["zoom_factor"],
+        enabled_plan["focus_x"], enabled_plan["focus_y"],
+    )
+    assert "[hook_phase1]" in graph and "[hook_phase2]" in graph and "concat=n=2" in graph
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise AssertionError("FFmpeg/FFprobe are required for the V87.3 hook mastering regression")
+    raw_path = temp_dir / "moving_veo_8p7s.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=8.7",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-t", "8.7", str(raw_path),
+    ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def probe_duration(path):
+        try:
+            value = subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            ], text=True, stderr=subprocess.PIPE).strip()
+            return float(value)
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return None
+
+    def valid_video(path):
+        return pathlib.Path(path).is_file() and pathlib.Path(path).stat().st_size > 10_000 and probe_duration(path) is not None
+
+    def has_audio(path):
+        try:
+            value = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path),
+            ], text=True, stderr=subprocess.PIPE)
+            return bool(value.strip())
+        except subprocess.CalledProcessError:
+            return False
+
+    class RecordingSubprocess:
+        PIPE = subprocess.PIPE
+        DEVNULL = subprocess.DEVNULL
+
+        def __init__(self):
+            self.commands = []
+
+        def run(self, command, **kwargs):
+            self.commands.append([str(part) for part in command])
+            return subprocess.run(command, **kwargs)
+
+    runner = RecordingSubprocess()
+    captured = CaptureLog()
+    ns["subprocess"] = runner
+    ns["get_duration"] = probe_duration
+    ns["is_valid_video"] = valid_video
+    ns["has_audio_stream"] = has_audio
+    ns["log"] = captured
+
+    intro_path = temp_dir / "intro_clip_8s.mp4"
+    shutil.copy2(raw_path, intro_path)
+    assert ns["normalize_intro_clip_duration"](
+        intro_path, 8.0, narration_segments=segments, clip_start=0.0,
+        cast_mode="PROTAGONIST", visual_prompt="CAST=PROTAGONIST",
+    )
+    intro_duration = probe_duration(intro_path)
+    assert intro_duration is not None and abs(intro_duration - 8.0) < 0.001, intro_duration
+
+    mastered_veo = temp_dir / "veo_mastered_8s.mp4"
+    assert ns["master_main_video_insert"](
+        raw_path, mastered_veo, 8.0, narration_segments=segments, clip_start=0.0,
+        cast_mode="PROTAGONIST", visual_prompt="CAST=PROTAGONIST",
+    )
+    veo_duration = probe_duration(mastered_veo)
+    assert veo_duration is not None and abs(veo_duration - 8.0) < 0.001, veo_duration
+    assert runner.commands and all("-filter_complex" not in command for command in runner.commands)
+    assert all("-vf" in command for command in runner.commands)
+    assert any("hook_punchin=disabled" in row and "start_trim=0.400s" in row for row in captured.rows), captured.rows
+    assert any("delta=0.000s" in row for row in captured.rows), captured.rows
+    assert any("start_trim=0.400s" in row for row in captured.rows), captured.rows
+
+
+def test_quic_cli_flags_and_logs(ns):
+    expected = {
+        "disabled": (("--disable-quic",), " (--disable-quic)"),
+        "enabled": (("--enable-quic",), " (--enable-quic)"),
+        "default": ((), " (Default; без override)"),
+    }
+    for mode, (argv, log_suffix) in expected.items():
+        assert ns["_chrome_quic_mode_arguments"](mode) == argv
+        assert ns["_chrome_quic_mode_log_suffix"](mode) == log_suffix
+    modes = ns["_flow_quic_modes_after_current"]("default")
+    assert modes == ("disabled", "enabled", "default", "disabled")
+    actual_flags = [ns["_chrome_quic_mode_arguments"](mode) for mode in modes]
+    assert actual_flags == [("--disable-quic",), ("--enable-quic",), (), ("--disable-quic",)]
+    assert 'cmd.extend(_chrome_quic_mode_arguments(quic_mode))' in SOURCE
+    assert '_chrome_quic_mode_log_suffix(quic_mode)' in SOURCE
+    assert '--enable-quic' in ns["_chrome_quic_mode_log_suffix"]("enabled")
+    assert re.search(
+        r"FLOW_QUIC_RECOVERY_MODES\s*=\s*\(\s*['\"]disabled['\"]\s*,\s*['\"]enabled['\"]\s*,\s*['\"]default['\"]\s*,\s*['\"]disabled['\"]",
+        SOURCE,
+    )
+
+
+def test_video_reference_prompt_and_audience_meta_cast(ns):
+    prompt = ns["enforce_flow_video_reference_identity_prompt"](
+        "A Wilhelm clip inside a winter trench, carrying a field radio."
+    )
+    lowered = prompt.casefold()
+    for phrase in (
+        "solely", "facial identity", "exact canonical clothing", "frontal portrait pose",
+        "wall/background", "direct look into the camera", "three-quarter view",
+        "side profile", "over-the-shoulder view", "medium/wide shot",
+        "naturally performing the concrete action", "never look into the camera",
+    ):
+        assert phrase in lowered, (phrase, prompt)
+    assert prompt.count("VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY") == 1
+    assert "prompt = enforce_flow_video_reference_identity_prompt(prompt)" in SOURCE
+
+    examples = (
+        "Hello everyone, welcome back to the channel.",
+        "If you're new here, stay with us and subscribe.",
+        "Please tell us in the comments which city you are watching from.",
+        "Привет всем! Если вы новенький, оставайтесь и подпишитесь.",
+        "Напишите в комментариях, из какого города смотрите.",
+    )
+    for example in examples:
+        assert ns["_is_audience_meta_narration"](example), example
+        description = ns["_audience_meta_visual_description"](example).casefold()
+        assert "cast=none" in description and "no host" in description
+    assert not ns["_is_audience_meta_narration"](
+        "Wilhelm walks through the ruined station and studies a field map."
+    )
+    assert "if _is_audience_meta_narration(current):" in SOURCE
+    assert "if _is_audience_meta_narration(narration_excerpt):" in SOURCE
+    assert "if excerpt and _is_audience_meta_narration(excerpt):" in SOURCE
+
+
+def test_midas_full_cast_none_prompt_and_real_horse(ns):
+    ns["_scene_subject_text"] = lambda value: str(value or "")
+    service_prompt = (
+        "CAST=NONE | a wool blanket folded on empty wooden bunks\n"
+        "STRICTLY ZERO PEOPLE: no human figures, background bystanders, hands, human silhouettes or human reflections. "
+        "Animals, vehicles, machines, natural elements and objects remain allowed whenever they are the actual subject of this scene.\n"
+        "CAST MARKER IS BINDING: CAST=NONE, show strictly zero people. "
+        "Animals, machines, vehicles, natural elements and objects remain allowed when relevant to the current narration.\n"
+        "[[FLOW_STYLE_LOCK_START]]\n"
+        "VISUAL STYLE: cinematic photographic image; no readable text.\n"
+        "NEGATIVE: no animals, no people, no creatures.\n"
+        "[[FLOW_STYLE_LOCK_END]]"
+    )
+    has_living, reason = ns["scene_has_living_subject"](
+        {"prompt": service_prompt}, "CAST=NONE | folded blanket and empty bunks", {}, None,
+    )
+    assert not has_living, reason
+    assert "Animals" not in reason
+    horse_prompt = "CAST=NONE | a horse standing in snow beside a field radio"
+    has_horse, horse_reason = ns["scene_has_living_subject"](
+        {"prompt": horse_prompt}, horse_prompt, {}, None,
+    )
+    assert has_horse and "horse" in horse_reason.casefold(), horse_reason
+    assert ns["_find_positive_living_match"]("a horse standing in snow") is not None
+
+
+def test_filename_truncation_removes_hanging_connectors(ns):
+    title = "Немецкий солдат Вильгельм на Восточном фронте 1943"
+    cut = ns["safe_name"](title, max_length=29)
+    assert cut == "Немецкий солдат Вильгельм", cut
+    assert cut.casefold().split()[-1] != "на"
+    assert ns["_trim_dangling_filename_words"]("A long documentary title On") == "A long documentary title"
+    assert ns["safe_name"]("Short title") == "Short title"
+    assert ns["safe_name"]("A sufficiently long title ending on the") == "A sufficiently long title ending on the"
+
+
+
 def main():
     ns = load_helpers()
     with tempfile.TemporaryDirectory(prefix="flow-v87-2-tests-") as work:
@@ -357,7 +600,12 @@ def main():
         test_empty_character_bible_never_invents_host(ns)
         test_midas_animal_negation_and_positive_animals(ns)
         test_four_quic_switches_and_image_budget(ns)
-    print("V87.2 isolated regression suite: PASS")
+        test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir)
+        test_quic_cli_flags_and_logs(ns)
+        test_video_reference_prompt_and_audience_meta_cast(ns)
+        test_midas_full_cast_none_prompt_and_real_horse(ns)
+        test_filename_truncation_removes_hanging_connectors(ns)
+    print("V87.3 isolated regression suite (V84-V87.2 preserved): PASS")
 
 
 if __name__ == "__main__":

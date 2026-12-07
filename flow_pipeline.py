@@ -35,7 +35,7 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"
+PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"
 
 FULL_BLEED_FRAME_RULES = (
     "STRICTLY full-bleed edge-to-edge 16:9 widescreen composition; the actual scene fills the complete canvas. "
@@ -143,6 +143,31 @@ def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
         cycle[(start + offset) % len(cycle)]
         for offset in range(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)))
     )
+
+
+def _chrome_quic_mode_arguments(quic_mode: str) -> tuple[str, ...]:
+    """Return the one explicit Chrome QUIC switch for a requested recovery mode."""
+    mode = str(quic_mode or "default").strip().casefold()
+    if mode == "disabled":
+        return ("--disable-quic",)
+    if mode == "enabled":
+        return ("--enable-quic",)
+    if mode == "default":
+        return ()
+    raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
+
+
+def _chrome_quic_mode_log_suffix(quic_mode: str) -> str:
+    """Keep the startup/recovery log in sync with the actual Chrome argv."""
+    mode = str(quic_mode or "default").strip().casefold()
+    labels = {
+        "disabled": " (--disable-quic)",
+        "enabled": " (--enable-quic)",
+        "default": " (Default; без override)",
+    }
+    if mode not in labels:
+        raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
+    return labels[mode]
 
 
 def _flow_quic_extra_attempt_budget(
@@ -385,7 +410,7 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
 INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v3-contextual-cast-style-spoiler-lock"
+INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v4-audience-meta-cast-none-anti-mugshot-v87.3"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -496,11 +521,12 @@ CALLOUT_MIN_GAP_SEC = 18.0
 PROGRAMMATIC_CALLOUT_VERSION = "programmatic-png-callouts-look-overlay-ass-v87"
 
 ENABLE_DYNAMIC_HOOK_PACING = True
+ENABLE_HOOK_PUNCHIN = False  # Opt-in only: avoid a mid-shot one-frame zoom jump on Veo by default.
 HOOK_WINDOW_SEC = 28.0
 HOOK_PUNCHIN_MIN_DUR = 6.8
 HOOK_START_TRIM_MIN_EXTRA = 0.6
 HOOK_START_TRIM_SECONDS = 0.4
-HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-headroom-v87.1"
+HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-headroom-optional-v87.3"
 
 ENABLE_SLIDE_CUTIN = True
 SLIDE_CUTIN_MIN_DUR = 6.5
@@ -540,6 +566,31 @@ def enforce_flow_intro_silent_visual_policy(prompt: str) -> str:
     if marker_pos >= 0:
         base = base[:marker_pos].rstrip()
     return f"{base}\n\n{FLOW_INTRO_SILENT_VISUAL_POLICY}".strip() if base else FLOW_INTRO_SILENT_VISUAL_POLICY
+
+
+
+FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER = "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —"
+
+
+def enforce_flow_video_reference_identity_prompt(prompt: str) -> str:
+    """Make attached Veo character references identity-only, never composition/pose templates."""
+    base = str(prompt or "").strip()
+    marker_pos = base.casefold().find(FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER.casefold())
+    if marker_pos >= 0:
+        base = base[:marker_pos].rstrip()
+    instruction = (
+        FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER + " Use every attached character reference solely to preserve "
+        "the same person's recognizable facial identity, head shape, hair, age, body build, and exact canonical "
+        "clothing/wardrobe. The reference is NOT a composition, pose, background, lighting, or eyeline template. "
+        "Do NOT copy its frontal portrait pose, static wall/background, centered head-and-shoulders framing, or "
+        "direct look into the camera. Stage the character naturally performing the concrete action inside the "
+        "current scene's own environment. Deliberately vary the cinematic angle: three-quarter view, side profile, "
+        "over-the-shoulder view, or a medium/wide shot with the character integrated into the environment. "
+        "Direct the character's gaze toward the object/person/action they are interacting with or naturally off-screen; "
+        "never look into the camera. Preserve face identity and exact wardrobe while changing blocking, pose, "
+        "framing, and background to match this shot."
+    )
+    return f"{base}\n\n{instruction}".strip() if base else instruction
 
 
 def enforce_flow_silent_video_audio(prompt: str) -> str:
@@ -946,10 +997,81 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def safe_name(text: str, fallback: str = "Project") -> str:
+_DANGLING_FILENAME_WORDS = frozenset({
+    "на", "в", "с", "к", "о", "и", "а", "по", "из", "за", "от", "до", "у", "для",
+    "of", "in", "on", "at", "to", "for", "and", "the", "w", "z", "na", "do", "i", "de", "en", "y",
+})
+
+
+def _trim_dangling_filename_words(value: str) -> str:
+    """Remove a trailing preposition/conjunction left behind by a word-boundary cut."""
+    words = re.findall(r"\S+", str(value or "").strip())
+    while words:
+        token = words[-1].strip(".,;:!?()[]{}\"'«»")
+        if token.casefold() not in _DANGLING_FILENAME_WORDS:
+            break
+        words.pop()
+    return " ".join(words).rstrip(" .")
+
+
+def _truncate_filename_at_word_boundary(value: str, max_length: int = 110) -> str:
+    """Truncate a filename without splitting a word or leaving a hanging connector."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" .")
+    limit = max(1, int(max_length))
+    if len(text) <= limit:
+        return text
+    truncated = text[:limit]
+    boundary = truncated.rfind(" ")
+    if boundary > 0:
+        truncated = truncated[:boundary]
+    return _trim_dangling_filename_words(truncated)
+
+
+def safe_name(text: str, fallback: str = "Project", max_length: int = 110) -> str:
     value = re.sub(r"[\\/*?:\"<>|]", "", text or "")
     value = re.sub(r"\s+", " ", value).strip(" .")
-    return value[:110] or fallback
+    return _truncate_filename_at_word_boundary(value, max_length) or fallback
+
+_AUDIENCE_META_NARRATION_PATTERN = re.compile(
+    r"(?i)(?:"
+    r"\b(?:hello|hi|hey)\s+(?:everyone|there|friends|folks)\b|"
+    r"\bwelcome\s+(?:back|to\s+(?:my|the)\s+channel)\b|"
+    r"\bif\s+you(?:'re| are)\s+new(?:\s+here|\s+to\s+(?:the|my)\s+channel)?\b|"
+    r"\bnew\s+to\s+(?:the|my)\s+channel\b|"
+    r"\bstay\s+(?:with\s+us|tuned|here)\b|"
+    r"\bsubscribe\b|\bsubscribers?\b|\bcomment\s+below\b|"
+    r"\b(?:viewers|commenters|listeners)\b|"
+    r"\b(?:which\s+city|what\s+city|where)\s+(?:are\s+you\s+)?(?:watching|listening)\s+from\b|"
+    r"\bwatching\s+from\s+(?:which|what)\s+city\b|"
+    r"привет(?:\s+(?:всем|друзья|дорогие))?|добро\s+пожаловать|"
+    r"если\s+вы\s+(?:совсем\s+)?новеньк\w*|если\s+вы\s+здесь\s+впервые|"
+    r"оставайтесь|останьтесь|подписывайтесь|подпишитесь|подписаться|"
+    r"напишите\s+в\s+комментариях|пишите\s+в\s+комментариях|"
+    r"в\s+комментариях\s+(?:напишите|пишите)|"
+    r"из\s+какого\s+города|из\s+каких\s+городов|откуда\s+(?:вы\s+)?(?:смотрите|слушаете)|"
+    r"города\s+слушател\w*|комментатор\w*"
+    r")"
+)
+
+
+def _is_audience_meta_narration(text: str) -> bool:
+    """Detect direct-to-viewer channel language that should use an environmental cutaway."""
+    return bool(_AUDIENCE_META_NARRATION_PATTERN.search(re.sub(r"\s+", " ", str(text or ""))))
+
+
+def _audience_meta_visual_description(segment_text: str) -> str:
+    """Create a people-free environmental cutaway for a narrator's direct audience address."""
+    topic = re.sub(r"\s+", " ", str(segment_text or "")).strip()[:260]
+    context = f" Narration context: {topic}" if topic else ""
+    return (
+        "Atmospheric CAST=NONE documentary cutaway for direct-to-viewer narration. "
+        "Show only a relevant environment, location, meaningful objects, materials, textures, "
+        "or a quiet establishing detail connected to the subject. "
+        "Do not show a host, presenter, narrator, protagonist portrait, face, human figure, hands, "
+        "human reflection, or anyone looking into the camera. "
+        "Use an observational medium or wide environmental composition, not a talking-head shot."
+        + context
+    )
 
 
 _ATOMIC_WRITE_LOCKS: dict[str, Any] = {}
@@ -5996,7 +6118,7 @@ INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
 MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-v83-max9p5-transitions"
-MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-hook-punchin-headroom-v87.1"
+MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-no-default-punchin-headroom-v87.3"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
@@ -6429,6 +6551,11 @@ def master_main_video_insert(
             output_path.name, split_after_speed, float(hook_plan["zoom_factor"]),
         )
     else:
+        hook_status = "skipped" if hook_plan.get("requested") else "disabled"
+        log.info(
+            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs сохраняется.",
+            output_path.name, hook_status, start_trim,
+        )
         vf = (
             f"setpts=(PTS-STARTPTS)*{pts_factor:.6f},"
             f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
@@ -6713,7 +6840,7 @@ CAST CLASSIFICATION — required for every shot:
 - `PROTAGONIST`: the story's central narrator/main character is physically visible and necessary in this shot.
 - `SUPPORTING`: only a secondary character is visible; the channel protagonist must not appear.
 - `BOTH`: the protagonist and a specific secondary character are both visibly needed.
-First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Select CAST strictly from the people actually needed by the exact narration window; when NONE, exclude all humans but do not exclude relevant animals, technology or natural subjects.
+First-person narration or mentioning the narrator does NOT by itself mean they should appear. Do not use the protagonist as a recurring presenter and do not put them in every shot. Select CAST strictly from the people actually needed by the exact narration window; when NONE, exclude all humans but do not exclude relevant animals, technology or natural subjects. When the exact words are a direct audience address (greeting viewers, mentioning commenters/viewer cities, saying "if you're new here", asking viewers to stay or subscribe), prefer CAST=NONE and an atmospheric environmental/detail cutaway rather than a frontal presenter portrait.
 The `cast` metadata controls which reference image Python attaches to Flow before video generation; it is not text to include in the visual prompt. For every PROTAGONIST or BOTH frame, attach and obey the same canonical protagonist etalon/reference image, preserving identity and base wardrobe unless the current narration explicitly changes the outfit.
 
 RULES:
@@ -6798,18 +6925,22 @@ Example shape:
                     cast_mode = str(item.get("cast", "NONE") or "NONE").strip().upper()
                     if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
                         raise ValueError(f"Storyboard shot {index} has invalid cast value: {cast_mode!r}")
+                    window = windows[index - 1] if windows else {}
+                    narration_excerpt = str(window.get("text", "") or "")
+                    if _is_audience_meta_narration(narration_excerpt):
+                        cast_mode = "NONE"
+                        raw_prompt = _audience_meta_visual_description(narration_excerpt)
                     locked_prompt = (append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
                                                                         max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
                                      if cast_mode != "NONE" else raw_prompt)
                     locked_prompt += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
-                    window = windows[index - 1] if windows else {}
                     normalized.append({
                         "shot": index,
                         "cast": cast_mode,
                         "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
                         "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
-                        "narration_excerpt": str(window.get("text", "") or ""),
+                        "narration_excerpt": narration_excerpt,
                         "prompt": enforce_flow_intro_silent_visual_policy(
                             enforce_flow_ambience_only_audio(
                                 apply_visible_text_language_rule(
@@ -6834,7 +6965,9 @@ Example shape:
     for index in range(shot_count):
         window = windows[index] if windows else {}
         excerpt = str(window.get("text", "") or "").strip()
-        if excerpt:
+        if excerpt and _is_audience_meta_narration(excerpt):
+            shot_core = _audience_meta_visual_description(excerpt)
+        elif excerpt:
             shot_core = (
                 f"Show a visually clear, literal-but-cinematic interpretation of this exact spoken narration "
                 f"for this assigned narration interval: {excerpt}. Depict only the people, object, action, place, "
@@ -6848,7 +6981,7 @@ Example shape:
             )
         prompt_core = f"{style_prefix}; {shot_core}"
         cast_mode = "NONE"
-        if characters:
+        if characters and not _is_audience_meta_narration(excerpt):
             first_character = next(iter(characters), "")
             if first_character and re.search(rf"(?<!\w){re.escape(str(first_character))}(?!\w)", excerpt,
                                              re.IGNORECASE):
@@ -7254,7 +7387,7 @@ def generate_scene_plan(
 
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
-For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask.
+For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
 [CLIP 1] CAST=PROTAGONIST | one concise, concrete visual description
@@ -7444,7 +7577,14 @@ CLIPS:
                 mode, description = _coerce_empty_bible_scene_plan(
                     mode, description, current, clip_number, True,
                 )
-            if mode == "NONE" and not empty_character_bible and _scene_requires_visible_person(current, "", "", character_bible):
+            if _is_audience_meta_narration(current):
+                mode = "NONE"
+                description = _audience_meta_visual_description(current)
+                log.info(
+                    "[Scene Plan] Clip %s: audience-meta narration -> CAST=NONE environmental cutaway.",
+                    clip_number,
+                )
+            elif mode == "NONE" and not empty_character_bible and _scene_requires_visible_person(current, "", "", character_bible):
                 corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
                 log.warning(
                     "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
@@ -9600,12 +9740,7 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
         "--disable-session-crashed-bubble",
         "--hide-crash-restore-bubble",
     ]
-    if quic_mode == "disabled":
-        # Chromium's --disable-quic is the restart-safe equivalent of setting
-        # chrome://flags/#enable-quic to Disabled. Default is no override.
-        cmd.append("--disable-quic")
-    elif quic_mode == "enabled":
-        cmd.append("--enable-quic")
+    cmd.extend(_chrome_quic_mode_arguments(quic_mode))
     if proxy_port:
         cmd.extend([
             f"--proxy-server=http://127.0.0.1:{proxy_port}",
@@ -9625,8 +9760,7 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
     )
     log.info(
         "[Chrome QUIC] Профиль %s запускается в режиме %s%s.",
-        profile["name"], quic_mode.upper(),
-        " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
+        profile["name"], quic_mode.upper(), _chrome_quic_mode_log_suffix(quic_mode),
     )
 
     subprocess.Popen(
@@ -10483,7 +10617,7 @@ class FlowController:
         log.warning(
             "[Flow QUIC Recovery] Профиль %s: перезапуск %s/%s с QUIC=%s%s после повторной общей ошибки Flow.",
             profile_name, attempt_number, len(recovery_modes), quic_mode.upper(),
-            " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
+            _chrome_quic_mode_log_suffix(quic_mode),
         )
         try:
             cleared, preserved = await self._clear_flow_scoped_cookies()
@@ -10572,8 +10706,9 @@ class FlowController:
                 recovery_modes = getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES)
                 selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
                 log.warning(
-                    "[Flow QUIC Recovery] %s: проверяю режим %s (%s/%s).",
-                    profile_name, str(selected_mode).upper(), quic_attempt, len(recovery_modes),
+                    "[Flow QUIC Recovery] %s: проверяю режим %s%s (%s/%s).",
+                    profile_name, str(selected_mode).upper(),
+                    _chrome_quic_mode_log_suffix(selected_mode), quic_attempt, len(recovery_modes),
                 )
                 try:
                     await self._recover_with_quic_toggle(kind, quic_attempt)
@@ -12400,6 +12535,10 @@ class FlowController:
                 if intro_silent_visual:
                     # Keep this as the last intro-specific rule at the actual submit boundary.
                     prompt = enforce_flow_intro_silent_visual_policy(prompt)
+                if reference_images:
+                    # Repeat after every rewrite/retry so the final submitted Veo prompt
+                    # cannot fall back to copying the attached reference composition.
+                    prompt = enforce_flow_video_reference_identity_prompt(prompt)
             self._last_effective_prompt = prompt
             attempt += 1
             attempts_for_current_prompt += 1
@@ -14906,6 +15045,14 @@ def _strip_midas_service_and_negative_clauses(text: str) -> str:
     # Standalone animal-subject labels are service headings, not visible scene content.
     value = re.sub(
         r"(?im)^\s*(?:ANIMALS?|CREATURES?|PETS?|WILDLIFE)\s*:?\s*$",
+        " ", value,
+    )
+    # CAST=NONE service rules list animals as allowed categories; that is not a
+    # positive animal subject. Strip only this exact instructional whitelist,
+    # never ordinary scene prose such as "a horse standing in snow".
+    value = re.sub(
+        r"(?i)\banimals,\s*(?:(?:vehicles|machines),\s*){1,2}natural elements and objects remain allowed\b"
+        r"[^.!?\n]*[.!?]?",
         " ", value,
     )
 
@@ -18308,12 +18455,14 @@ def build_hook_punchin_plan(
         segments: list[dict[str, Any]], clip_start: float, clip_duration: float,
         source_duration: float | None = None, target_duration: float | None = None,
         cast_mode: str | None = None, visual_prompt: str = "",
+        enable_punchin: bool | None = None,
 ) -> dict[str, Any]:
     """Plan a Whisper-boundary punch-in with character-safe upper headroom."""
     start = max(0.0, float(clip_start or 0.0))
     duration = max(0.0, float(target_duration if target_duration is not None else clip_duration))
     source = float(source_duration if source_duration is not None else clip_duration)
     start_trim = float(HOOK_START_TRIM_SECONDS) if source - duration >= float(HOOK_START_TRIM_MIN_EXTRA) else 0.0
+    punchin_requested = ENABLE_HOOK_PUNCHIN if enable_punchin is None else bool(enable_punchin)
     mode = str(cast_mode or "").strip().upper()
     person_present = mode in {"PROTAGONIST", "SUPPORTING", "BOTH"}
     if not person_present and str(visual_prompt or "").strip():
@@ -18322,8 +18471,10 @@ def build_hook_punchin_plan(
     disabled = {
         "enabled": False, "split_seconds": None, "zoom_factor": 1.0,
         "focus_x": 0.5, "focus_y": 0.5, "start_trim": round(start_trim, 3),
-        "has_visible_person": bool(person_present),
+        "has_visible_person": bool(person_present), "requested": bool(punchin_requested),
     }
+    if not punchin_requested:
+        return disabled
     if not ENABLE_DYNAMIC_HOOK_PACING or start >= float(HOOK_WINDOW_SEC) or duration < float(HOOK_PUNCHIN_MIN_DUR):
         return disabled
 
@@ -18381,6 +18532,7 @@ def build_hook_punchin_plan(
         "focus_x": 0.38 if int(digest[8:10], 16) % 2 == 0 else 0.62,
         "focus_y": round(focus_y, 3), "start_trim": round(start_trim, 3),
         "pause_gap": round(float(selected[1]), 3), "has_visible_person": bool(person_present),
+        "requested": True,
     }
 
 
@@ -19995,6 +20147,11 @@ def normalize_intro_clip_duration(
             path.name, split_after_speed, float(hook_plan["zoom_factor"]), clip_start,
         )
     else:
+        hook_status = "skipped" if hook_plan.get("requested") else "disabled"
+        log.info(
+            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs сохраняется.",
+            path.name, hook_status, start_trim,
+        )
         vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
     log.info(
         "[Intro Master] %s start_trim=%.3fs | source=%.3fs target=%.3fs",
@@ -20076,7 +20233,7 @@ async def build_intro(
     intro["intro_end_time"] = float(intro_plan["intro_end_time"])
     intro_count = len(intro_plan["clip_durations"])
     intro_durations = [float(x) for x in intro_plan["clip_durations"]]
-    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v4-dynamic-hook-headroom-v87.1"
+    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v5-no-default-punchin-v87.3"
     state.save()
     if intro.get("master_version") != INTRO_MASTER_VERSION:
         intro["master_version"] = INTRO_MASTER_VERSION
