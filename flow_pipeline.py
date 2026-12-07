@@ -5559,7 +5559,6 @@ def _sanitize_empty_bible_generated_prompt(
         "Use a clear focal subject, coherent natural lighting and a clean documentary composition; "
         "avoid viewer-facing personalities and staged talking-head interiors."
     )
-)
 
 
 
