@@ -1,0 +1,39 @@
+name: V87.2 Python 3.12 regression checks
+on:
+  push:
+    branches:
+      - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+    paths:
+      - flow_pipeline.py
+      - tests/test_v87_2_regressions.py
+      - .github/workflows/v87-2-regression.yml
+jobs:
+  v87-2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg, Pillow and Unicode font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          python -m pip install --disable-pip-version-check pillow
+      - name: Compile and validate symbol table
+        run: |
+          python -m py_compile flow_pipeline.py
+          python - <<'PY'
+          import pathlib, symtable
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          table = symtable.symtable(source, "flow_pipeline.py", "exec")
+          pending = [table]
+          while pending:
+              scope = pending.pop()
+              for name in scope.get_identifiers():
+                  scope.lookup(name)
+              pending.extend(scope.get_children())
+          print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
+          PY
+      - name: Run isolated V87.2 tests, including a real FFmpeg overlay render
+        run: python tests/test_v87_2_regressions.py

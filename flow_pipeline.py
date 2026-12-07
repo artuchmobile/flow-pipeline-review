@@ -35,7 +35,7 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"
+PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"
 
 FULL_BLEED_FRAME_RULES = (
     "STRICTLY full-bleed edge-to-edge 16:9 widescreen composition; the actual scene fills the complete canvas. "
@@ -126,10 +126,36 @@ FLOW_WINDOW_VISIBLE_GRAB_HEIGHT = 60
 CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 ENABLE_FLOW_QUIC_TOGGLE_RECOVERY = True
 # Apply transport overrides to the dedicated Flow Chrome process, not Local State.
-# First try Disabled, then restore Default (or reverse the order when already Disabled).
-FLOW_QUIC_RECOVERY_MODES = ("disabled", "default")
-FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = len(FLOW_QUIC_RECOVERY_MODES)
+# Rotate through all three explicit Chromium transport states, including one repeat.
+FLOW_QUIC_RECOVERY_MODES = ("disabled", "enabled", "default", "disabled")
+FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 4
 FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
+
+
+def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
+    """Return four QUIC restart modes beginning after the currently active mode."""
+    cycle = ("disabled", "enabled", "default")
+    active = str(active_mode or "default").strip().casefold()
+    if active not in cycle:
+        active = "default"
+    start = (cycle.index(active) + 1) % len(cycle)
+    return tuple(
+        cycle[(start + offset) % len(cycle)]
+        for offset in range(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)))
+    )
+
+
+def _flow_quic_extra_attempt_budget(
+        kind: str, remaining_budget: int, per_profile_limit: int, target_used: int = 0,
+) -> int:
+    """Bound QUIC resubmissions by remaining target slots and media-specific policy."""
+    remaining_toggles = (
+        max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
+        if str(kind).casefold() == "image"
+        else max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - int(target_used))
+    )
+    free_slots = max(0, int(remaining_budget) - int(per_profile_limit))
+    return min(remaining_toggles, free_slots)
 FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS = 45
 
 FLOW_HOME_URL = "https://flow.google.com/"
@@ -326,7 +352,8 @@ FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session 
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
-FLOW_MAX_TOTAL_GENERATION_ATTEMPTS = 4  # technical/failover budget; explicit policy rewrites use their own 99-attempt cap
+FLOW_MAX_TOTAL_GENERATION_ATTEMPTS = 4  # existing video/legacy technical-failover budget
+FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS = 8  # base image slots; four QUIC resubmissions are reserved separately
 FLOW_SESSION_IMAGE_LIMIT = 20
 FLOW_ROTATE_AFTER_EACH_SUCCESS = False  # keep the active profile until its quota for the current media type is reached
 FLOW_QUOTA_RECHECK_INTERVAL_SECONDS = 10 * 60  # while waiting for any available profile; never before startup selection
@@ -5453,6 +5480,87 @@ def _scene_cast_mode(*texts: str) -> str | None:
     match = re.search(r"\bCAST\s*=\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\b", raw, re.I)
     return match.group(1).upper() if match else None
 
+EMPTY_CHARACTER_BIBLE_NO_HOST_RULE = (
+    "NO RECURRING CHARACTERS / NO HOST MODE: Never depict an on-screen narrator, host, presenter, "
+    "anchor, YouTuber, or person sitting in a studio/living room speaking to the viewer (even when "
+    "the script says 'today we will explore', 'join me', 'subscribe', or 'like'). "
+    "Illustrate the subject matter itself (environments, scientific macro imagery, objects, historical "
+    "locations, anonymous documentary silhouettes/hands only if directly described by the topic)."
+)
+_EMPTY_BIBLE_HOST_MARKER_PATTERN = re.compile(
+    r"(?i)\b(?:narrator|presenter|host|anchor|youtuber|podcast\s+studio|studio(?:\s+chair)?|"
+    r"speaking\s+to\s+(?:the\s+)?camera|talking\s+to\s+(?:the\s+)?camera|"
+    r"on[- ]camera\s+(?:host|presenter)|living[- ]room)\b"
+)
+
+
+def _contains_empty_bible_host_markers(text: str) -> bool:
+    return _EMPTY_BIBLE_HOST_MARKER_PATTERN.search(str(text or "")) is not None
+
+
+def _empty_bible_topic_text(segment_text: str) -> str:
+    value = re.sub(r"\s+", " ", str(segment_text or "")).strip()
+    value = re.sub(
+        r"(?i)\b(?:today\s+we\s+(?:will|are\s+going\s+to)|join\s+me|subscribe|like\s+and\s+subscribe)\b",
+        " ", value,
+    )
+    value = re.sub(
+        r"(?i)(?:сегодня\s+мы\s+(?:узнаем|поговорим|рассмотрим|изучим)|"
+        r"присоединяйтесь|подписывайтесь|ставьте\s+лайк)",
+        " ", value,
+    )
+    return re.sub(r"\s+", " ", value).strip(" .,:;—-")[:420] or "the narrated subject matter"
+
+
+def _empty_bible_documentary_scene_description(segment_text: str) -> str:
+    topic = _empty_bible_topic_text(segment_text)
+    return (
+        f"Subject-focused documentary visualization directly grounded in the narration: {topic}. "
+        "Use topic-relevant scientific macro imagery, real objects, materials, environments and processes; "
+        "no viewer-facing personality or staged talking-head composition."
+    )
+
+
+def _coerce_empty_bible_scene_plan(
+        mode: str, description: str, segment_text: str, clip_number: int,
+        empty_character_bible: bool,
+) -> tuple[str, str]:
+    mode = str(mode or "").upper()
+    description = str(description or "")
+    if not empty_character_bible:
+        return mode, description
+    coerced = mode in {"PROTAGONIST", "BOTH"}
+    if coerced:
+        log.warning(
+            "[Scene Plan] Empty character_bible -> coerced CAST=%s to CAST=NONE for clip %s",
+            mode, clip_number,
+        )
+        mode = "NONE"
+    if coerced or _contains_empty_bible_host_markers(description):
+        description = _empty_bible_documentary_scene_description(segment_text)
+    return mode, description
+
+
+def _sanitize_empty_bible_generated_prompt(
+        prompt: str, segment_text: str, media_kind: str, empty_character_bible: bool,
+) -> str:
+    value = str(prompt or "").strip()
+    if not empty_character_bible or not _contains_empty_bible_host_markers(value):
+        return value
+    topic = _empty_bible_topic_text(segment_text)
+    shot_type = (
+        "one continuous documentary video shot"
+        if str(media_kind).casefold() == "video"
+        else "one documentary still image"
+    )
+    return (
+        f"{shot_type} focused exclusively on the narrated subject: {topic}. "
+        "Show topic-grounded scientific macro details, authentic objects, materials, environments and visible processes. "
+        "Use a clear focal subject, coherent natural lighting and a clean documentary composition; "
+        "avoid viewer-facing personalities and staged talking-head interiors."
+    )
+)
+
 
 
 
@@ -7113,6 +7221,14 @@ def generate_scene_plan(
     if not all_segments_text:
         return []
     scene_contexts = scene_contexts or [{} for _ in all_segments_text]
+    character_entries = (
+        character_bible.get("characters", [])
+        if isinstance(character_bible, dict) else []
+    )
+    empty_character_bible = not isinstance(character_entries, list) or len(character_entries) == 0
+    empty_bible_instructions = (
+        "\n\n" + EMPTY_CHARACTER_BIBLE_NO_HOST_RULE if empty_character_bible else ""
+    )
     if len(scene_contexts) < len(all_segments_text):
         scene_contexts = list(scene_contexts) + [{} for _ in range(len(all_segments_text) - len(scene_contexts))]
 
@@ -7138,7 +7254,7 @@ def generate_scene_plan(
             )
 
         return f"""
-You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.
+You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
@@ -7325,7 +7441,11 @@ CLIPS:
             before = str(context.get("before", "") or "")
             after = str(context.get("after", "") or "")
             mode, description = parsed[global_index]
-            if mode == "NONE" and _scene_requires_visible_person(current, "", "", character_bible):
+            if empty_character_bible:
+                mode, description = _coerce_empty_bible_scene_plan(
+                    mode, description, current, clip_number, True,
+                )
+            if mode == "NONE" and not empty_character_bible and _scene_requires_visible_person(current, "", "", character_bible):
                 corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
                 log.warning(
                     "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
@@ -7361,14 +7481,17 @@ def generate_video_prompt(
     chars = "\n".join(
         f"- {name}: {desc}"
         for name, desc in main_characters.items()
-    ) or "Story-relevant people in authentic attire, preserving each person's exact story age."
+    ) or "No recurring characters are defined; depict the narrated subject itself without inventing a person."
 
+    empty_character_bible = not bool(main_characters)
+    empty_bible_rule = EMPTY_CHARACTER_BIBLE_NO_HOST_RULE if empty_character_bible else ""
     prompt = f"""
 You are a literal visual director writing ONE Google Flow video prompt in this selected style: {visual_style_description("video")}.
 Create one coherent 8-second cinematic shot for the CURRENT STORY SEGMENT.
 
 GLOBAL CHARACTER CONTINUITY:
 {chars}
+{empty_bible_rule}
 
 SETTING:
 {json.dumps(general_context, ensure_ascii=False)}
@@ -7413,6 +7536,9 @@ Return ONLY the final video prompt, 70-120 words.
     res = call_text_api(prompt)
     if res:
         generated = re.sub(r"^(prompt|video prompt):\s*", "", res.strip(), flags=re.I)
+        generated = _sanitize_empty_bible_generated_prompt(
+            generated, segment_text, "video", empty_character_bible,
+        )
         if _scene_cast_mode(plan_entry) != "NONE":
             generated = append_relevant_character_locks(
                 generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
@@ -7432,6 +7558,9 @@ Return ONLY the final video prompt, 70-120 words.
         f"{plan_entry}. Lighting appropriate to the supplied general_context and narration, story-accurate subjects, "
         f"subtle continuous environmental motion, slow controlled camera movement, "
         f"authentic textures and stable composition. If harm is discussed, show only calm recovery or neutral context, not the harmful act."
+    )
+    fallback = _sanitize_empty_bible_generated_prompt(
+        fallback, segment_text, "video", empty_character_bible,
     )
     if _scene_cast_mode(plan_entry) != "NONE":
         fallback = append_relevant_character_locks(
@@ -7463,8 +7592,10 @@ def generate_image_prompt(
     chars = "\n".join(
         f"- {name}: {desc}"
         for name, desc in main_characters.items()
-    ) or "Story-relevant people in authentic attire, preserving each person's exact story age."
+    ) or "No recurring characters are defined; depict the narrated subject itself without inventing a person."
 
+    empty_character_bible = not bool(main_characters)
+    empty_bible_rule = EMPTY_CHARACTER_BIBLE_NO_HOST_RULE if empty_character_bible else ""
     prompt = f"""
 ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
 You are a visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
@@ -7472,6 +7603,7 @@ Create one coherent image for the CURRENT STORY SEGMENT.
 
 GLOBAL CHARACTER CONTINUITY:
 {chars}
+{empty_bible_rule}
 
 SETTING:
 {json.dumps(general_context, ensure_ascii=False)}
@@ -7527,6 +7659,9 @@ Return ONLY the final image prompt, 40-75 words.
             f"{plan_entry}. Rich readable colours, clear focal subject, "
             f"edge-to-edge 16:9 composition, no frames or monochrome treatment."
         )
+    base_prompt = _sanitize_empty_bible_generated_prompt(
+        base_prompt, segment_text, "image", empty_character_bible,
+    )
     # Prompt prefetch runs in a worker thread. Defer the mutable, global alias-index
     # based character-lock expansion until the main scene loop has the final shot text.
     # The normal generation path retains the previous behaviour by default.
@@ -9171,6 +9306,8 @@ def get_chrome_quic_mode_for_profile(profile: dict[str, Any]) -> str:
             args = [str(arg).casefold().split("=", 1)[0] for arg in psutil.Process(pid).cmdline()]
             if "--disable-quic" in args:
                 return "disabled"
+            if "--enable-quic" in args:
+                return "enabled"
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
         except Exception:
@@ -9430,7 +9567,7 @@ def configure_chrome_suppress_prompts_policy() -> bool:
 
 def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -> None:
     quic_mode = str(quic_mode or "default").strip().casefold()
-    if quic_mode not in {"default", "disabled"}:
+    if quic_mode not in {"default", "disabled", "enabled"}:
         raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
 
     user_data_dir = Path(profile["user_data_dir"])
@@ -9468,6 +9605,8 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
         # Chromium's --disable-quic is the restart-safe equivalent of setting
         # chrome://flags/#enable-quic to Disabled. Default is no override.
         cmd.append("--disable-quic")
+    elif quic_mode == "enabled":
+        cmd.append("--enable-quic")
     if proxy_port:
         cmd.extend([
             f"--proxy-server=http://127.0.0.1:{proxy_port}",
@@ -10330,7 +10469,7 @@ class FlowController:
                 f"QUIC recovery: попытка {attempt_number} вне списка режимов {recovery_modes!r}."
             )
         quic_mode = str(recovery_modes[mode_index]).casefold()
-        if quic_mode not in {"disabled", "default"}:
+        if quic_mode not in {"disabled", "enabled", "default"}:
             raise FlowTechnicalError(f"QUIC recovery: неизвестный режим {quic_mode!r}.")
         if not AUTO_LAUNCH_CHROME:
             raise FlowTechnicalError(
@@ -10347,6 +10486,19 @@ class FlowController:
             profile_name, attempt_number, len(recovery_modes), quic_mode.upper(),
             " (--disable-quic)" if quic_mode == "disabled" else " (Default; без override)",
         )
+        try:
+            cleared, preserved = await self._clear_flow_scoped_cookies()
+            log.info(
+                "[Chrome QUIC Recovery] Перед перезапуском очищены Flow-only cookies: "
+                "removed=%s, preserved Google/other=%s.",
+                cleared, preserved,
+            )
+        except Exception as cookie_exc:
+            log.warning(
+                "[Chrome QUIC Recovery] Не удалось полностью очистить Flow-only cookies перед "
+                "перезапуском: %s. Продолжаю закрытие профиля.",
+                str(cookie_exc)[:220],
+            )
         stopped_processes = await self.disconnect(close_chrome=True)
         # Allow Windows/Chrome to finish releasing the profile before relaunch.
         await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
@@ -12223,9 +12375,7 @@ class FlowController:
         self._flow_quic_mode_active = active_quic_mode
         # Try the other mode first, then return to the original mode. This also
         # handles profiles left Disabled by a previous target or Python restart.
-        self._flow_quic_recovery_modes_for_target = tuple(
-            mode for mode in FLOW_QUIC_RECOVERY_MODES if mode != active_quic_mode
-        ) + (active_quic_mode,)
+        self._flow_quic_recovery_modes_for_target = _flow_quic_modes_after_current(active_quic_mode)
         prompt_submission_limit = standard_attempt_limit
         last_error = None
         self._last_prompt_attempts = 0
@@ -13084,15 +13234,13 @@ async def generate_flow_with_failover(
     # profiles and wait_for_quota_reset is actively waiting.
 
     target_key = str(target_file.resolve()) + _attempt_key_suffix
-    # Videos get two technical submissions per available profile before Gemini is asked
-    # to simplify. Images retain the existing smaller four-submission budget.
+    # Videos keep the existing profile-scaled base budget. Images reserve enough
+    # total slots for a complete six-submission attempt on two profiles.
     max_target_attempts = (
         max(FLOW_MAX_TOTAL_GENERATION_ATTEMPTS,
             (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)))
-        if kind == "video" else FLOW_MAX_TOTAL_GENERATION_ATTEMPTS
+        if kind == "video" else FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS
     )
-    # Reserve two additional, finite prompt submissions for the two QUIC toggles.
-    # This preserves the existing failover budget so another profile can still be tried.
     if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0:
         max_target_attempts += max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
     profile_attempts = 0
@@ -13232,9 +13380,8 @@ async def generate_flow_with_failover(
             else min(FLOW_GENERATION_RETRIES_PER_PROFILE + 1, remaining_budget)
         )
         quic_extra_attempts = (
-            min(
-                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
-                max(0, remaining_budget - per_profile_limit),
+            _flow_quic_extra_attempt_budget(
+                kind, remaining_budget, per_profile_limit, quic_toggle_attempts_used,
             )
             if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0
             else 0
@@ -13492,13 +13639,14 @@ async def generate_flow_with_failover(
             manager.active_profile_name = None
 
         finally:
-            # The two configured QUIC toggles are a target-wide reserve. Do not spend
-            # those extra slots repeatedly on every profile and accidentally reduce
-            # the ordinary cross-profile failover budget.
-            quic_toggle_attempts_used += min(
-                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
-                max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
-            )
+            # Keep the existing target-wide QUIC reserve for video. Image's four
+            # extra submissions are profile-scoped, so a second profile retains its
+            # own complete retry reserve inside the 12-submission task budget.
+            if kind != "image":
+                quic_toggle_attempts_used += min(
+                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
+                    max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
+                )
 
         await asyncio.sleep(1)
 
@@ -14703,7 +14851,7 @@ _LIVING_SUBJECT_PATTERN = re.compile(
     r"person|people|human|man|woman|men|women|boy|girl|child|children|baby|face|portrait|"
     r"warrior|soldier|knight|rider|riders|king|queen|prince|princess|father|mother|family|"
     r"peasant|farmer|villager|villagers|monk|guard|guards|hunter|fisherman|crowd|army|"
-    r"horse|horses|donkey|donkeys|mule|mules|wolf|wolves|dog|dogs|cat|cats|bird|birds|"
+    r"horse|horses|stallion|stallions|mare|mares|foal|foals|donkey|donkeys|mule|mules|wolf|wolves|dog|dogs|cat|cats|bird|birds|"
     r"eagle|deer|goat|sheep|cow|cattle|bull|pig|fox|bear|lion|tiger|camel|ox|animal|animals|"
     r"mężczyzna|mężczyźni|kobieta|kobiety|człowiek|ludzie|twarz|portret|chłopiec|dziewczyna|"
     r"dziecko|wojownik|żołnierz|rycerz|jeździec|koń|osioł|wilk|pies|kot|ptak|jeleń|koza|owca|"
@@ -14756,6 +14904,11 @@ def _strip_midas_service_and_negative_clauses(text: str) -> str:
         r"(?im)^\s*(?:MANDATORY CAST OVERRIDE\s*[—-]\s*CAST\s*=\s*NONE|STRICTLY ZERO PEOPLE)\b[^\n]*(?:\n(?!\s*(?:SHOT PLAN|SCENE DIRECTION|CAST\s*=)).*)*",
         " ", value,
     )
+    # Standalone animal-subject labels are service headings, not visible scene content.
+    value = re.sub(
+        r"(?im)^\s*(?:ANIMALS?|CREATURES?|PETS?|WILDLIFE)\s*:?\s*$",
+        " ", value,
+    )
 
     # Remove a negative directive from its negator through the end of its sentence/line.
     # A contrasting positive clause after ", but ..." remains available to the detector.
@@ -14763,7 +14916,7 @@ def _strip_midas_service_and_negative_clauses(text: str) -> str:
         r"(?i)\b(?:do\s+not|don['’]t|never|avoid|exclude|strictly\s+zero|zero|no|without|"
         r"free\s+of|absence\s+of|none\s+of|devoid\s+of|not\s+any)\b"
         r"(?:(?![.!?\n]).){0,600}\b(?:human|people|persons?|person|men|women|girls?|boys?|"
-        r"figures?|silhouettes?|faces?|characters?)\b"
+        r"figures?|silhouettes?|faces?|characters?|animals?|creatures?|pets?|wildlife)\b"
         r"(?:(?![.!?\n]).)*?(?=,\s*(?:but|however|yet|although|while)\b|[.!?]|\n|$)"
     )
     previous = None
@@ -17719,9 +17872,117 @@ def _prepare_ambient_macro_track(
 
 
 def _callout_normalized_tokens(value: str) -> list[str]:
+    """Tokenize words and decimal numbers without splitting comma-decimal notation."""
     normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
     plain = "".join(char for char in normalized if not unicodedata.combining(char))
-    return re.findall(r"[\w]+", plain, flags=re.UNICODE)
+    return re.findall(r"\d+(?:[.,]\d+)?|[\w]+", plain, flags=re.UNICODE)
+
+
+def _callout_number_word_value(token: str) -> float | None:
+    """Map common RU/EN/PL/ES cardinal and ordinal words to numeric values."""
+    word = str(token or "").casefold().replace("ё", "е")
+    values = {
+        "ноль": 0, "один": 1, "одна": 1, "одно": 1, "одного": 1, "одной": 1,
+        "одному": 1, "одну": 1, "одним": 1, "первый": 1, "первая": 1,
+        "два": 2, "две": 2, "двух": 2, "двоих": 2, "двум": 2, "двумя": 2,
+        "второй": 2, "вторая": 2, "три": 3, "трех": 3, "трем": 3, "тремя": 3,
+        "четыре": 4, "четырех": 4, "четырьмя": 4, "четвертый": 4, "четвертая": 4,
+        "пять": 5, "пяти": 5, "пятью": 5, "шесть": 6, "шести": 6, "шестью": 6,
+        "семь": 7, "семи": 7, "восемь": 8, "восьми": 8, "девять": 9, "девяти": 9,
+        "десять": 10, "десяти": 10, "одиннадцать": 11, "двенадцать": 12,
+        "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15, "двадцать": 20,
+        "тридцать": 30, "сорок": 40, "пятьдесят": 50, "сто": 100, "тысяча": 1000,
+        "zero": 0, "one": 1, "first": 1, "two": 2, "second": 2, "three": 3,
+        "third": 3, "four": 4, "fourth": 4, "five": 5, "fifth": 5, "six": 6,
+        "seven": 7, "seventh": 7, "eight": 8, "eighth": 8, "nine": 9, "ninth": 9,
+        "ten": 10, "tenth": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+        "fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+        "fifty": 50, "hundred": 100, "thousand": 1000,
+        "jeden": 1, "jedna": 1, "jedno": 1, "jednego": 1, "dwa": 2, "dwie": 2,
+        "dwoch": 2, "dwoma": 2, "trzy": 3, "trzech": 3, "cztery": 4, "czterech": 4,
+        "piec": 5, "pieciu": 5, "szesc": 6, "siedem": 7, "osiem": 8, "dziewiec": 9,
+        "dziesiec": 10, "pierwszy": 1, "pierwsza": 1, "drugi": 2, "druga": 2,
+        "cero": 0, "uno": 1, "una": 1, "un": 1, "primero": 1, "primera": 1,
+        "dos": 2, "segundo": 2, "segunda": 2, "tres": 3, "tercero": 3, "cuatro": 4,
+        "cuarto": 4, "cinco": 5, "quinto": 5, "seis": 6, "sexto": 6, "siete": 7,
+        "septimo": 7, "ocho": 8, "nueve": 9, "diez": 10, "decimo": 10,
+        "veinte": 20, "treinta": 30, "cien": 100,
+        "половина": 0.5, "половиной": 0.5, "половину": 0.5, "пол": 0.5,
+        "half": 0.5, "halves": 0.5, "pol": 0.5, "polowa": 0.5,
+        "medio": 0.5, "media": 0.5, "mitad": 0.5,
+    }
+    return float(values[word]) if word in values else None
+
+
+def _callout_numeric_value(token: str) -> float | None:
+    value = str(token or "").replace(",", ".")
+    if not re.fullmatch(r"\d+(?:\.\d+)?", value):
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+_CALLOUT_ABBREVIATION_GROUPS = (
+    {"млрд", "миллиард", "миллиарда", "миллиардов", "billion", "billions", "bn", "mld", "b"},
+    {"млн", "миллион", "миллиона", "миллионов", "million", "millions", "mln"},
+    {"тыс", "тысяча", "тысячи", "тысяч", "thousand", "thousands", "k"},
+    {"км", "километр", "километра", "километров", "km", "kilometer", "kilometre"},
+    {"м", "метр", "метра", "метров", "m", "meter", "metre", "meters", "metres"},
+    {"%", "процент", "процента", "процентов", "percent", "percentage"},
+)
+
+
+def _callout_token_matches(expected: str, spoken: str) -> bool:
+    a, b = str(expected or "").casefold(), str(spoken or "").casefold()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if any(a in group and b in group for group in _CALLOUT_ABBREVIATION_GROUPS):
+        return True
+    if min(len(a), len(b)) >= 4:
+        common = 0
+        for left, right in zip(a, b):
+            if left != right:
+                break
+            common += 1
+        if common >= max(4, min(len(a), len(b)) - 2):
+            return True
+        if difflib.SequenceMatcher(None, a, b).ratio() >= 0.78:
+            return True
+    return False
+
+
+def _callout_token_supported(token: str, spoken_tokens: list[str]) -> bool:
+    expected_number = _callout_numeric_value(token)
+    if expected_number is not None:
+        for index, word in enumerate(spoken_tokens):
+            value = _callout_number_word_value(word)
+            if value is not None and abs(value - expected_number) < 0.001:
+                return True
+            if abs(expected_number % 1.0 - 0.5) < 0.001 and value is not None:
+                if abs(value - math.floor(expected_number)) < 0.001:
+                    following = spoken_tokens[index + 1:index + 5]
+                    if any(
+                        abs((_callout_number_word_value(item) or 0.0) - 0.5) < 0.001
+                        for item in following
+                    ):
+                        return True
+        return any(
+            (value := _callout_numeric_value(word)) is not None
+            and abs(value - expected_number) < 0.001
+            for word in spoken_tokens
+        )
+    return any(_callout_token_matches(token, word) for word in spoken_tokens)
+
+
+def _callout_is_numeric_token(token: str) -> bool:
+    return (
+        _callout_numeric_value(token) is not None
+        or _callout_number_word_value(token) is not None
+    )
 
 
 def programmatic_callout_input_signature(
@@ -17745,7 +18006,7 @@ def programmatic_callout_input_signature(
 def plan_programmatic_callouts(
         segments: list[dict[str, Any]], duration: float, narration_language: str, project_name: str = "",
 ) -> list[dict[str, Any]]:
-    """Ask once for sparse cards, then verify every text token against nearby Whisper words."""
+    """Extract sparse cards and softly ground significant title facts in nearby Whisper speech."""
     total = max(0.0, float(duration or 0.0))
     if not ENABLE_PROGRAMMATIC_CALLOUTS or total < 12.0 or not segments:
         return []
@@ -17772,7 +18033,7 @@ Only use information explicitly spoken in the timestamped transcript. Never infe
 Allowed type: chapter, location, date, stat, quote_fact.
 JSON fields: type, title, subtitle (optional), start_sec, duration_sec.
 title: 1-4 short words, digits/year/location or exact spoken phrase. subtitle: optional, max 6 words, also supported by nearby spoken words.
-start_sec must point to the actual mention. duration_sec must be 3.0-4.2.
+start_sec must point to the actual mention. duration_sec is normally 3.0-4.2.
 For an artistic story without explicit numbers/dates, 1-3 restrained location/time/chapter cards are allowed only when directly supported; otherwise return zero cards.
 Return JSON only: {{"cards":[...]}}. Prefer fewer cards; an empty list is correct.
 PROJECT: {project_name}
@@ -17783,62 +18044,119 @@ TRANSCRIPT:
         response = str(call_text_api(prompt) or "").strip()
         match = re.search(r"\{.*\}", response, flags=re.DOTALL)
         if not match:
+            log.info("[Callouts] Raw LLM cards=0 | accepted=0 | dropped=0")
             return []
         parsed = json.loads(match.group(0))
         rows = parsed.get("cards") if isinstance(parsed, dict) else None
         if not isinstance(rows, list):
+            log.info("[Callouts] Raw LLM cards=0 | accepted=0 | dropped=0")
             return []
     except Exception as exc:
         log.warning("[Callouts] Planning request failed safely; no cards will be rendered: %s", exc)
+        log.info("[Callouts] Raw LLM cards=0 | accepted=0 | dropped=0")
         return []
+
+    raw_count = len(rows)
+    dropped_reasons: dict[str, int] = defaultdict(int)
     candidates = []
     for row in rows:
         if not isinstance(row, dict):
+            dropped_reasons["invalid_row"] += 1
             continue
         card_type = str(row.get("type", "") or "").casefold().strip()
         if card_type not in {"chapter", "location", "date", "stat", "quote_fact"}:
+            dropped_reasons["invalid_type"] += 1
             continue
         title = re.sub(r"\s+", " ", str(row.get("title", "") or "")).strip()
         subtitle = re.sub(r"\s+", " ", str(row.get("subtitle", "") or "")).strip()
         title_tokens = _callout_normalized_tokens(title)
         subtitle_tokens = _callout_normalized_tokens(subtitle)
         if not title_tokens or len(title_tokens) > 4 or len(subtitle_tokens) > 6:
+            dropped_reasons["invalid_title"] += 1
             continue
         try:
             start = float(row.get("start_sec"))
-            card_duration = float(row.get("duration_sec", 3.6))
+            requested_duration = float(row.get("duration_sec", 3.6))
         except (TypeError, ValueError):
+            dropped_reasons["time_bounds"] += 1
             continue
+        if not 2.0 <= requested_duration <= 5.5 or start < 1.5:
+            dropped_reasons["time_bounds"] += 1
+            continue
+        card_duration = max(3.0, min(4.2, requested_duration))
+        if 1.5 <= start < 3.0:
+            start = 3.0
         end = start + card_duration
-        if not 3.0 <= card_duration <= 4.2 or start < 3.0 or end > total - 4.0:
+        if end > total - 4.0 or start >= total:
+            dropped_reasons["time_bounds"] += 1
             continue
+
         nearby = " ".join(
             value for seg_start, seg_end, value in valid_segments
-            if seg_end >= start - 5.0 and seg_start <= end + 5.0
+            if seg_end >= start - 8.0 and seg_start <= end + 8.0
         )
-        spoken = set(_callout_normalized_tokens(nearby))
-        if not all(token in spoken for token in title_tokens):
+        spoken_tokens = _callout_normalized_tokens(nearby)
+        significant_title_tokens = [
+            token for token in title_tokens
+            if len(token) > 2 or _callout_is_numeric_token(token)
+            or token in {"м", "m", "k", "b", "km", "%"}
+        ]
+        if not significant_title_tokens:
+            significant_title_tokens = title_tokens
+        matched_title_tokens = [
+            token for token in significant_title_tokens
+            if _callout_token_supported(token, spoken_tokens)
+        ]
+        grounding_ratio = len(matched_title_tokens) / max(1, len(significant_title_tokens))
+        if grounding_ratio < 0.65:
+            dropped_reasons["title_ungrounded"] += 1
             continue
-        if subtitle_tokens and not all(token in spoken for token in subtitle_tokens):
+        numeric_title_tokens = [
+            token for token in significant_title_tokens if _callout_is_numeric_token(token)
+        ]
+        if card_type in {"date", "stat"} and numeric_title_tokens and not any(
+            _callout_token_supported(token, spoken_tokens) for token in numeric_title_tokens
+        ):
+            dropped_reasons["numeric_unconfirmed"] += 1
             continue
+        if subtitle_tokens:
+            subtitle_grounded = any(
+                _callout_token_supported(token, spoken_tokens)
+                or _callout_token_supported(token, title_tokens)
+                for token in subtitle_tokens if len(token) > 2
+            )
+            if not subtitle_grounded:
+                subtitle = ""
+                dropped_reasons["subtitle_omitted"] += 1
         candidates.append({
             "type": card_type, "title": title, "subtitle": subtitle,
             "start_sec": round(start, 3), "duration_sec": round(card_duration, 3),
             "end_sec": round(end, 3),
         })
+
     candidates.sort(key=lambda card: (card["start_sec"], card["title"].casefold()))
     accepted, seen = [], set()
     max_cards = max(0, int(math.floor(total / 60.0 * float(CALLOUT_MAX_PER_MINUTE))))
     for card in candidates:
         title_key = " ".join(_callout_normalized_tokens(card["title"]))
         if title_key in seen:
+            dropped_reasons["duplicate"] += 1
             continue
         if accepted and card["start_sec"] - accepted[-1]["start_sec"] < float(CALLOUT_MIN_GAP_SEC):
+            dropped_reasons["gap"] += 1
+            continue
+        if len(accepted) >= max_cards:
+            dropped_reasons["max_cards"] += 1
             continue
         accepted.append(card)
         seen.add(title_key)
-        if len(accepted) >= max_cards:
-            break
+
+    dropped = max(0, raw_count - len(accepted))
+    reasons = ", ".join(f"{key}={value}" for key, value in sorted(dropped_reasons.items()))
+    log.info(
+        "[Callouts] Raw LLM cards=%s | accepted=%s | dropped=%s%s",
+        raw_count, len(accepted), dropped, f" | reasons: {reasons}" if dropped else "",
+    )
     log.info("[Callouts] Planned %s cards: %s", len(accepted), " | ".join(
         f'{item["start_sec"]:.1f}s {item["type"]}:{item["title"]}' for item in accepted
     ) or "none")
@@ -17871,7 +18189,7 @@ def render_programmatic_callout_png(
         title, subtitle = str(card.get("title", "") or "").strip(), str(card.get("subtitle", "") or "").strip()
         if not title:
             return None
-        max_text_width = 568
+        max_text_width = 604
         def wrap(value: str, font) -> list[str]:
             rows, current = [], ""
             for word in value.split():
@@ -17888,7 +18206,13 @@ def render_programmatic_callout_png(
         subtitle_lines = wrap(subtitle, subtitle_font) if subtitle else []
         title_h = sum(probe_draw.textbbox((0, 0), line, font=title_font)[3] + 3 for line in title_lines)
         subtitle_h = sum(probe_draw.textbbox((0, 0), line, font=subtitle_font)[3] + 2 for line in subtitle_lines)
-        width = 650
+        line_widths = [
+            probe_draw.textbbox((0, 0), line, font=font)[2]
+            for font, lines in ((title_font, title_lines), (subtitle_font, subtitle_lines))
+            for line in lines
+        ]
+        max_line_w = max(line_widths, default=0)
+        width = max(260, min(660, max_line_w + 56))
         height = max(92, 24 + title_h + (8 + subtitle_h if subtitle_lines else 18))
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
@@ -17935,6 +18259,25 @@ def render_programmatic_callout_assets(
     return result
 
 
+def build_programmatic_callout_ffmpeg_input_args(
+        cards: list[dict[str, Any]], fps: int = FPS,
+) -> list[str]:
+    """Build looping finite-duration PNG inputs; their EOF cannot end the main video."""
+    args: list[str] = []
+    for card in cards or []:
+        png_path = str(card.get("png_path", "") or "").strip()
+        if not png_path:
+            continue
+        start = max(0.0, float(card.get("start_sec", 0.0) or 0.0))
+        end = float(card.get("end_sec", start + float(card.get("duration_sec", 0.0) or 0.0)))
+        input_duration = max(0.05, end)
+        args.extend([
+            "-loop", "1", "-framerate", str(max(1, int(fps))),
+            "-t", f"{input_duration:.6f}", "-i", png_path,
+        ])
+    return args
+
+
 def build_programmatic_callout_filter_graph(
         look_filter: str, subtitle_filter: str, cards: list[dict[str, Any]],
 ) -> str:
@@ -17953,7 +18296,8 @@ def build_programmatic_callout_filter_graph(
         )
         parts.append(
             f"[{prior}][{image_label}]overlay=x=64:y=64:"
-            f"enable='between(t\\,{start:.3f}\\,{end:.3f})':eof_action=pass[{overlay_label}]"
+            f"enable='between(t\\,{start:.3f}\\,{end:.3f})':"
+            f"eof_action=pass:repeatlast=0:shortest=0[{overlay_label}]"
         )
         prior = overlay_label
     parts.append(f"[{prior}]{subtitle_filter}[v]")
@@ -18996,10 +19340,10 @@ def add_subtitles_to_video(
             else:
                 raise RuntimeError("chapter ASS generation failed")
 
-        callout_inputs = []
-        if usable_callouts:
-            for card in usable_callouts:
-                callout_inputs.extend(["-loop", "1", "-framerate", str(FPS), "-i", str(card["png_path"])])
+        callout_inputs = (
+            build_programmatic_callout_ffmpeg_input_args(usable_callouts, FPS)
+            if usable_callouts else []
+        )
         ffmpeg_inputs = [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path)]
         ffmpeg_inputs.extend(callout_inputs)
         output_mapping = (
