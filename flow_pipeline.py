@@ -35,7 +35,16 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"
+PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.5"
+
+SETTING_ERA_PROMPT_RULES = (
+    "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
+    "Never replace an identifiable subject with vague placeholders such as 'the animal', 'the creature', 'someone', or 'a figure'. "
+    "For example, say 'large filthy brown trench rat' or 'muddy WWI soldier' when those are the subjects. "
+    "COMPARISON AND METAPHOR LOCK: when narration uses a comparison or metaphor (for example, 'the size of a cat', "
+    "'like a train', or 'as vast as an ocean'), depict only the real subject being narrated; never draw the comparison target "
+    "as a literal second subject. A rat compared to a cat remains a rat, not a cat."
+)
 
 FULL_BLEED_FRAME_RULES = (
     "STRICTLY full-bleed edge-to-edge 16:9 widescreen composition; the actual scene fills the complete canvas. "
@@ -72,7 +81,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v8-universal-context-cast-wardrobe-text"
+SCENE_PLAN_VERSION = "contextual-action-priority-v9-setting-era-lock-concrete-subjects-anti-metaphor"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -181,6 +190,48 @@ def _flow_quic_extra_attempt_budget(
     )
     free_slots = max(0, int(remaining_budget) - int(per_profile_limit))
     return min(remaining_toggles, free_slots)
+
+
+def _flow_select_verified_card_index(
+        cards: list[dict[str, Any]], target: dict[str, Any], baseline: set[str] | list[str],
+) -> int | None:
+    """Return one unique card matching this generation and absent from the pre-submit baseline."""
+    if not isinstance(target, dict):
+        return None
+    target_src = str(target.get("src", "") or "").strip()
+    target_asset_id = str(target.get("asset_id", "") or "").strip()
+    old = {str(value).strip() for value in (baseline or []) if str(value).strip()}
+    if not target_src and not target_asset_id:
+        return None
+    if target_asset_id:
+        if f"asset:{target_asset_id}" in old or target_asset_id in old:
+            return None
+        if target_src and (target_src in old or f"src:{target_src}" in old):
+            return None
+    elif target_src in old or f"src:{target_src}" in old:
+        return None
+    matches = []
+    for index, card in enumerate(cards or []):
+        if not isinstance(card, dict):
+            continue
+        card_src = str(card.get("src", "") or "").strip()
+        card_asset_id = str(card.get("asset_id", "") or "").strip()
+        matched = (
+            card_asset_id == target_asset_id and (not target_src or card_src == target_src)
+            if target_asset_id else card_src == target_src
+        )
+        if matched:
+            matches.append(index)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _flow_profile_quic_toggle_count(profile_attempts: dict[str, int], profile_name: str) -> int:
+    """Return only this profile's QUIC-restart count; never consume another profile's reserve."""
+    try:
+        return max(0, min(int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS), int((profile_attempts or {}).get(profile_name, 0) or 0)))
+    except (TypeError, ValueError):
+        return 0
+
 FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS = 45
 
 FLOW_HOME_URL = "https://flow.google.com/"
@@ -377,8 +428,10 @@ FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session 
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
-FLOW_MAX_TOTAL_GENERATION_ATTEMPTS = 4  # existing video/legacy technical-failover budget
-FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS = 8  # base image slots; four QUIC resubmissions are reserved separately
+FLOW_MAX_TOTAL_GENERATION_ATTEMPTS = 4  # base video/legacy technical-failover budget
+FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS = 8  # base image slots; QUIC resubmissions are reserved separately
+FLOW_TASK_VIDEO_ATTEMPT_BUDGET = 68  # includes all profile-local QUIC resubmissions
+FLOW_TASK_IMAGE_ATTEMPT_BUDGET = 12  # includes all profile-local QUIC resubmissions
 FLOW_SESSION_IMAGE_LIMIT = 20
 FLOW_ROTATE_AFTER_EACH_SUCCESS = False  # keep the active profile until its quota for the current media type is reached
 FLOW_QUOTA_RECHECK_INTERVAL_SECONDS = 10 * 60  # while waiting for any available profile; never before startup selection
@@ -414,7 +467,7 @@ INTRO_CLIP_TARGET_SECONDS = 7.0
 INTRO_CLIP_MIN_SECONDS = 6.5
 INTRO_CLIP_MAX_SECONDS = 7.3
 INTRO_PLAN_VERSION = "floating-intro-6p5-7p3-target7-no-freeze-v87.4"
-INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v5-audience-meta-cast-none-v87.4"
+INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v6-era-lock-concrete-subjects-v87.5"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -4608,7 +4661,8 @@ Return ONLY valid JSON with these keys:
   "setting": "specific place and environmental details",
   "time_period": "historical era, year, or season when stated",
   "mood": "restrained documentary atmosphere",
-  "color_palette": "natural, consistent dominant colours"
+  "color_palette": "natural, consistent dominant colours",
+  "wardrobe_environment": "story-grounded period clothing, materials and environmental details; do not invent if unstated"
 }}
 
 Do not invent facts that contradict the story. Use concise values.
@@ -4629,11 +4683,60 @@ STORY:
         data = json.loads(match.group(0))
         if not isinstance(data, dict):
             return {}
-        allowed = {"setting", "time_period", "mood", "color_palette"}
+        allowed = {"setting", "time_period", "mood", "color_palette", "wardrobe_environment"}
         return {key: str(value).strip() for key, value in data.items() if key in allowed and value is not None}
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         log.warning("[Context Analysis] Could not parse setting context: %s", exc)
         return {}
+
+
+def build_setting_era_lock(context: Any, story_text: str = "") -> str:
+    """Build one compact, source-grounded era/location/wardrobe anchor for every scene prompt."""
+    data = context if isinstance(context, dict) else {}
+    stored = re.sub(r"\s+", " ", str(data.get("setting_era_lock", "") or "")).strip()
+    if stored:
+        return stored[:360]
+    ordered_fields = ("time_period", "setting", "wardrobe_environment")
+    parts = []
+    for field in ordered_fields:
+        value = re.sub(r"\s+", " ", str(data.get(field, "") or "")).strip(" ;,")
+        if value and value.casefold() not in {part.casefold() for part in parts}:
+            parts.append(value)
+    if parts:
+        lock = "; ".join(parts)
+    else:
+        narrated_years = list(dict.fromkeys(re.findall(
+            r"\b(?:1[5-9]\d{2}|20\d{2})\b", str(story_text or "")
+        )))
+        if narrated_years:
+            lock = (
+                f"Explicitly narrated year(s): {', '.join(narrated_years[:4])}; "
+                "preserve only the region, clothing, materials and technology stated in the current narration; "
+                "do not invent a location or wardrobe."
+            )
+        else:
+            lock = (
+                "No specific historical era or region is established in the source; "
+                "preserve only explicitly narrated setting, clothing and materials, and do not invent a date or location."
+            )
+    return re.sub(r"\s+", " ", lock).strip()[:360]
+
+
+def apply_setting_era_prompt_lock(prompt: str, setting_era_lock: str = "") -> str:
+    """Replace any model-supplied era marker with the canonical project anchor."""
+    value = str(prompt or "").strip()
+    lock = re.sub(r"\s+", " ", str(setting_era_lock or "")).strip()
+    if not lock:
+        return value
+    marker = "SETTING ERA LOCK:"
+    # A rewritten model prompt may echo or invent a stale era marker. Remove it and
+    # the exact policy block before appending the canonical lock for this project.
+    value = value.replace(SETTING_ERA_PROMPT_RULES, " ")
+    value = re.sub(r"(?im)^\s*SETTING ERA LOCK:\s*.*$", " ", value)
+    value = re.sub(r"\n{3,}", "\n\n", value).strip()
+    return (
+        value + "\n\n" + marker + " " + lock + "\n\n" + SETTING_ERA_PROMPT_RULES
+    ).strip()
 
 
 def _repair_character_bible_json(raw: str) -> dict[str, Any]:
@@ -6822,6 +6925,7 @@ def generate_intro_storyboard_gemini(
         context: dict[str, Any] | None = None,
         target_lang: str = "ru",
         timed_windows: list[dict[str, Any]] | None = None,
+        setting_era_lock: str = "",
 ) -> list[dict[str, Any]]:
     """Create linked opening shots matching the persisted floating-intro windows."""
     chars = "\n".join(
@@ -6866,6 +6970,9 @@ All clips must progress chronologically with the narration. Vary camera angles w
 
 ERA & SETTING:
 {setting}
+SETTING ERA LOCK (must be obeyed by every shot):
+{setting_era_lock or build_setting_era_lock(context, opening_text)}
+{SETTING_ERA_PROMPT_RULES}
 
 CHARACTERS & VISUAL IDENTITY:
 {chars}
@@ -6884,7 +6991,8 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 RULES:
 {visual_style_rules("video")}
 {universal_visual_guardrails(target_lang, "ANY")}
-- Match the exact period, location, environment, wardrobe and atmosphere established by general_context and the opening narration; do not assume a historical setting.
+- Match the exact period, location, environment, wardrobe and atmosphere established by the setting_era_lock and opening narration; do not assume a historical setting.
+- {SETTING_ERA_PROMPT_RULES}
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light; do not contradict explicit day/night or lighting cues.
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
@@ -7417,6 +7525,7 @@ def generate_scene_plan(
         all_segments_text: list[str],
         scene_contexts: list[dict[str, str]] | None = None,
         character_bible: dict[str, Any] | None = None,
+        setting_era_lock: str = "",
 ) -> list[str]:
     """Create a complete storyboard; rotate models and split malformed batches, never guess scenes.
 
@@ -7462,6 +7571,8 @@ def generate_scene_plan(
 
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
+SETTING ERA LOCK — applies to every clip: {setting_era_lock or "Use only the era, region, clothing and environment explicitly established by the narration; invent no date or location."}
+{SETTING_ERA_PROMPT_RULES}
 NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
@@ -7691,6 +7802,7 @@ def generate_video_prompt(
         main_characters: dict[str, Any],
         general_context: dict[str, Any],
         target_lang: str = "ru",
+        setting_era_lock: str = "",
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -7711,6 +7823,9 @@ GLOBAL CHARACTER CONTINUITY:
 
 SETTING:
 {json.dumps(general_context, ensure_ascii=False)}
+SETTING ERA LOCK:
+{setting_era_lock or build_setting_era_lock(general_context, segment_text)}
+{SETTING_ERA_PROMPT_RULES}
 
 SHOT PLAN:
 {plan_entry}
@@ -7763,6 +7878,9 @@ Return ONLY the final video prompt, 70-120 words.
         generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
         generated += "\n\n" + FULL_BLEED_FRAME_RULES
         generated = append_selected_visual_style(generated, "video")
+        generated = apply_setting_era_prompt_lock(
+            generated, setting_era_lock or build_setting_era_lock(general_context, segment_text)
+        )
         return enforce_flow_ambience_only_audio(
             apply_visible_text_language_rule(
                 apply_youtube_content_safety_rules(generated, "video"), target_lang
@@ -7786,6 +7904,9 @@ Return ONLY the final video prompt, 70-120 words.
     fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     fallback += "\n\n" + FULL_BLEED_FRAME_RULES
     fallback = append_selected_visual_style(fallback, "video")
+    fallback = apply_setting_era_prompt_lock(
+        fallback, setting_era_lock or build_setting_era_lock(general_context, segment_text)
+    )
     return enforce_flow_ambience_only_audio(
         apply_visible_text_language_rule(
             apply_youtube_content_safety_rules(fallback, "video"), target_lang
@@ -7803,6 +7924,7 @@ def generate_image_prompt(
         general_context: dict[str, Any],
         target_lang: str = "ru",
         defer_character_locks: bool = False,
+        setting_era_lock: str = "",
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -7824,6 +7946,9 @@ GLOBAL CHARACTER CONTINUITY:
 
 SETTING:
 {json.dumps(general_context, ensure_ascii=False)}
+SETTING ERA LOCK:
+{setting_era_lock or build_setting_era_lock(general_context, segment_text)}
+{SETTING_ERA_PROMPT_RULES}
 
 SHOT PLAN:
 {plan_entry}
@@ -7888,6 +8013,9 @@ Return ONLY the final image prompt, 40-75 words.
         )
     base_prompt += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     base_prompt += "\n\n" + FULL_BLEED_FRAME_RULES
+    base_prompt = apply_setting_era_prompt_lock(
+        base_prompt, setting_era_lock or build_setting_era_lock(general_context, segment_text)
+    )
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
     return apply_visible_text_language_rule(
         apply_youtube_content_safety_rules(formatted, "image"), target_lang
@@ -10023,6 +10151,7 @@ class FlowController:
         self._flow_quic_extra_attempts_granted = 0
         self._flow_quic_mode_active = "default"
         self._flow_quic_recovery_modes_for_target = FLOW_QUIC_RECOVERY_MODES
+        self._flow_download_target: dict[str, Any] | None = None
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -11815,9 +11944,23 @@ class FlowController:
             for i in range(count):
                 item = loc.nth(i)
                 try:
-                    src = await item.get_attribute("src")
-                    if src and src.strip():
-                        result.add(src.strip())
+                    state = await item.evaluate("""el => {
+                        const src = String(el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+                        let node = el, assetId = '';
+                        for (let depth = 0; node && depth < 8 && !assetId; depth++, node = node.parentElement) {
+                            for (const attr of ['data-asset-id','data-media-id','data-video-id','data-id','data-node-id']) {
+                                const value = String(node.getAttribute?.(attr) || '').trim();
+                                if (value) { assetId = value; break; }
+                            }
+                        }
+                        return {src, assetId};
+                    }""")
+                    src = str((state or {}).get("src", "") or "").strip()
+                    asset_id = str((state or {}).get("assetId", "") or "").strip()
+                    if src:
+                        result.add(src)
+                    if asset_id:
+                        result.add("asset:" + asset_id)
                 except Exception:
                     pass
         return result
@@ -12179,9 +12322,17 @@ class FlowController:
                         /generated video|video thumbnail|значок сгенерированного видео|миниатюр.*видео/i.test(alt + ' ' + className);
                     const attrs = ['data-testid','data-id','data-node-id','aria-label','role','id']
                         .map(k => k + '=' + (card.getAttribute(k) || '')).join('|');
+                    let assetId = '';
+                    for (const node of [el, card, card.parentElement, card.parentElement?.parentElement]) {
+                        if (!node || assetId) continue;
+                        for (const attr of ['data-asset-id','data-media-id','data-video-id','data-id','data-node-id']) {
+                            const value = String(node.getAttribute?.(attr) || '').trim();
+                            if (value) { assetId = value; break; }
+                        }
+                    }
                     const sig = 'sig:' + [attrs, text, alt, Math.round(rect.width), Math.round(rect.height)].join('|');
                     const observed = !!(state && ((state.nodes && state.nodes.has(el)) || (state.changed && state.changed.has(el))));
-                    out.push({ index, src, sig, alt, className, card_text: text, is_video_thumbnail: isVideoThumbnail,
+                    out.push({ index, src, asset_id: assetId, sig, alt, className, card_text: text, is_video_thumbnail: isVideoThumbnail,
                         observed, loaded: !!(el.complete && el.naturalWidth > 0),
                         x: rect.x, y: rect.y, width: rect.width, height: rect.height });
                 }
@@ -12255,6 +12406,9 @@ class FlowController:
             sig = str(item.get("sig", "")).strip()
             if src:
                 result.add(src)
+            asset_id = str(item.get("asset_id", "")).strip()
+            if asset_id:
+                result.add("asset:" + asset_id)
             if sig:
                 result.add(sig)
         try:
@@ -12358,6 +12512,145 @@ class FlowController:
                 pass
         return None
 
+
+
+    async def _flow_card_identity(self, locator, anchor_token: str | None = None) -> dict[str, Any]:
+        """Read a media card's stable src/asset-id and optionally pin its exact card node."""
+        return await locator.evaluate("""(el, token) => {
+            let card = el, cursor = el;
+            for (let depth = 0; cursor && depth < 8; depth++, cursor = cursor.parentElement) {
+                const clue = [
+                    cursor.getAttribute?.('data-testid') || '', cursor.getAttribute?.('data-id') || '',
+                    cursor.getAttribute?.('role') || '', cursor.getAttribute?.('aria-label') || '',
+                    typeof cursor.className === 'string' ? cursor.className : ''
+                ].join(' ');
+                if (/card|tile|media|generation|result|asset/i.test(clue) || cursor.tagName === 'ARTICLE') {
+                    card = cursor; break;
+                }
+            }
+            let media = el;
+            if (!media.matches?.('video[src], img[src], source[src]')) {
+                media = card.querySelector?.('video[src], img.thumbnail[src], img[src], source[src]') || el;
+            }
+            const src = String(media.currentSrc || media.src || media.getAttribute?.('src') ||
+                media.getAttribute?.('data-src') || '').trim();
+            let assetId = '';
+            for (let node = media; node; node = node.parentElement) {
+                for (const attr of ['data-asset-id','data-media-id','data-video-id','data-id','data-node-id']) {
+                    const value = String(node.getAttribute?.(attr) || '').trim();
+                    if (value) { assetId = value; break; }
+                }
+                if (assetId || node === card) break;
+            }
+            if (token) card.setAttribute('data-flow-v875-target-anchor', token);
+            return {src, asset_id: assetId, tag: String(card.tagName || '').toLowerCase()};
+        }""", anchor_token)
+
+    async def _flow_scan_download_media_candidates(self) -> tuple[list[dict[str, Any]], list[Any]]:
+        """Re-scan visible media nodes and retain locators only for unique src/asset identities."""
+        locators = self.page.locator('video[src], img.thumbnail[src], img[src]')
+        try:
+            count = await locators.count()
+        except Exception:
+            return [], []
+        cards: list[dict[str, Any]] = []
+        items: list[Any] = []
+        seen: set[str] = set()
+        for index in range(count):
+            item = locators.nth(index)
+            try:
+                if not await item.is_visible():
+                    continue
+                identity = await self._flow_card_identity(item)
+                src = str(identity.get("src", "") or "").strip()
+                asset_id = str(identity.get("asset_id", "") or "").strip()
+                if not src and not asset_id:
+                    continue
+                key = ("asset:" + asset_id + "|src:" + src) if asset_id else ("src:" + src)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cards.append({"src": src, "asset_id": asset_id})
+                items.append(item)
+            except Exception:
+                continue
+        return cards, items
+
+    async def _capture_flow_download_target(self, tile, baseline: set[str], kind: str):
+        """Pin the exact newly-generated media card before opening any download controls."""
+        token = uuid.uuid4().hex
+        baseline_values = {str(value).strip() for value in (baseline or set()) if str(value).strip()}
+        try:
+            identity = await self._flow_card_identity(tile, token)
+        except Exception as exc:
+            raise FlowTechnicalError(
+                f"[Flow Download] Не удалось зафиксировать карточку нового {kind}: {exc}"
+            ) from exc
+        target = {
+            "token": token,
+            "src": str(identity.get("src", "") or "").strip(),
+            "asset_id": str(identity.get("asset_id", "") or "").strip(),
+            "baseline": sorted(baseline_values),
+            "kind": str(kind),
+        }
+        if _flow_select_verified_card_index([identity], target, baseline_values) is None:
+            try:
+                await self.page.locator(f'[data-flow-v875-target-anchor="{token}"]').evaluate(
+                    "el => el.removeAttribute('data-flow-v875-target-anchor')"
+                )
+            except Exception:
+                pass
+            raise FlowTechnicalError(
+                f"[Flow Download] New {kind} card could not be proven absent from the pre-submit baseline; refusing download."
+            )
+        self._flow_download_target = target
+        log.info(
+            "[Flow Download] Anchored fresh %s card: asset_id=%s src=%s… baseline_items=%s",
+            kind, target["asset_id"] or "(none)", target["src"][:90], len(baseline_values),
+        )
+        return self.page.locator(f'[data-flow-v875-target-anchor="{token}"]')
+
+    async def _resolve_verified_flow_download_target(self, fallback: bool = True):
+        """Resolve only the pinned current-turn card; re-anchor only after unique identity proof."""
+        target = getattr(self, "_flow_download_target", None)
+        if not isinstance(target, dict) or not target.get("token"):
+            raise FlowTechnicalError("[Flow Download] No verified current-turn media card is anchored.")
+        token = str(target["token"])
+        anchor = self.page.locator(f'[data-flow-v875-target-anchor="{token}"]')
+        baseline = set(str(value) for value in (target.get("baseline") or []))
+        try:
+            if await anchor.count() == 1 and await anchor.is_visible():
+                identity = await self._flow_card_identity(anchor)
+                if _flow_select_verified_card_index([identity], target, baseline) == 0:
+                    return anchor
+        except Exception:
+            pass
+        cards, items = await self._flow_scan_download_media_candidates()
+        selected = _flow_select_verified_card_index(cards, target, baseline)
+        if selected is not None and selected < len(items):
+            try:
+                refreshed = await self._capture_flow_download_target(
+                    items[selected], baseline, target.get("kind", "media")
+                )
+                refreshed_identity = await self._flow_card_identity(refreshed)
+                if _flow_select_verified_card_index([refreshed_identity], target, baseline) == 0:
+                    target["token"] = self._flow_download_target["token"]
+                    return refreshed
+            except Exception as exc:
+                log.debug("[Flow Download] Не удалось безопасно перевязать anchor текущей карточки: %s", exc)
+        if fallback:
+            log.error(
+                "[Flow Download] Target card anchor lost on fallback; refusing to download unverified/stale media"
+            )
+        raise FlowTechnicalError(
+            "[Flow Download] Target card anchor lost on fallback; refusing to download unverified/stale media"
+        )
+
+    async def _click_verified_download_item(self, item):
+        """Revalidate the pinned media card immediately before a quality/menu click."""
+        await self._resolve_verified_flow_download_target(fallback=True)
+        await item.click(timeout=10_000)
+
     async def _right_click_exact_tile(self, tile) -> Any | None:
         """Open Flow's download menu on the result or its nearby card wrapper.
 
@@ -12365,6 +12658,8 @@ class FlowController:
         child itself opens the browser/player menu rather than Flow's menu. Try
         the exact result first, then only a few visible, sensibly-sized ancestors.
         """
+        if getattr(self, "_flow_download_target", None):
+            tile = await self._resolve_verified_flow_download_target(fallback=True)
         try:
             await self.page.keyboard.press("Escape")
         except Exception:
@@ -12421,6 +12716,8 @@ class FlowController:
                 await asyncio.sleep(0.45)
                 download = await self.find_download_label()
                 if download is not None:
+                    if getattr(self, "_flow_download_target", None):
+                        await self._resolve_verified_flow_download_target(fallback=True)
                     if index:
                         log.info("[Flow Download] Меню «Скачать» открыто через контейнер результата (ancestor=%s).",
                                  index)
@@ -12527,15 +12824,38 @@ class FlowController:
         return None
 
     async def wait_download_from_click(self, action, timeout: int = FLOW_DOWNLOAD_TIMEOUT):
-        """Ожидает загрузку файла Playwright при клике на элемент."""
-        async with self.page.expect_download(timeout=timeout * 1000) as download_info:
-            if callable(action):
-                res = action()
-                if asyncio.iscoroutine(res):
-                    await res
-            elif asyncio.iscoroutine(action):
-                await action
-        return await download_info.value
+        """Wait only for a download event that starts after this exact menu click."""
+        event_times: list[float] = []
+        click_started_at: float | None = None
+
+        def remember_download(_download):
+            event_times.append(time.monotonic())
+
+        self.page.on("download", remember_download)
+        try:
+            async with self.page.expect_download(timeout=timeout * 1000) as download_info:
+                click_started_at = time.monotonic()
+                if callable(action):
+                    res = action()
+                    if asyncio.iscoroutine(res):
+                        await res
+                elif asyncio.iscoroutine(action):
+                    await action
+            download = await download_info.value
+            event_started_at = event_times[-1] if event_times else None
+            if (
+                click_started_at is None or event_started_at is None
+                or event_started_at < click_started_at
+            ):
+                raise FlowTechnicalError(
+                    "[Flow Download] Download event did not begin after the selected quality click; stale event rejected."
+                )
+            return download
+        finally:
+            try:
+                self.page.remove_listener("download", remember_download)
+            except Exception:
+                pass
 
     async def _generate_ready_tile_with_retry(
             self, kind: str, prompt: str, attempt_limit: int | None = None,
@@ -12622,6 +12942,7 @@ class FlowController:
             attempt += 1
             attempts_for_current_prompt += 1
             candidate_tile = None
+            self._flow_download_target = None
             try:
                 await self.check_for_block_or_quota()
                 await self.ensure_mode(mode)
@@ -12710,6 +13031,9 @@ class FlowController:
                         old_image_srcs=old_image_srcs,
                         submission_started_at=attempt_started,
                     )
+                tile = await self._capture_flow_download_target(
+                    tile, old_srcs | old_image_srcs, kind,
+                )
                 candidate_tile = tile
                 # Generation and output readiness share the original timeout budget.
                 remaining_budget = max_generate_wait - (time.monotonic() - attempt_started)
@@ -12943,6 +13267,7 @@ class FlowController:
                 await self.page.keyboard.press("Escape")
             except Exception:
                 pass
+            await self._resolve_verified_flow_download_target(fallback=True)
             menu_button = await self._right_click_exact_tile(tile)
             if menu_button is None:
                 raise FlowTechnicalError("Не удалось повторно открыть меню скачивания готового видео в Flow")
@@ -12988,7 +13313,7 @@ class FlowController:
             )
             try:
                 dl = await self.wait_download_from_click(
-                    lambda: chosen.click(timeout=10_000), timeout=high_res_timeout,
+                    lambda: self._click_verified_download_item(chosen), timeout=high_res_timeout,
                 )
                 await dl.save_as(str(raw_tmp))
                 if not is_valid_video(raw_tmp):
@@ -13011,6 +13336,7 @@ class FlowController:
 
         # Priority 2: native/original download if upscale is missing or timed out.
         download = await reopen_menu()
+        await self._resolve_verified_flow_download_target(fallback=True)
         native_options = (
             ("720p", None),
             ("Оригинальный размер", None),
@@ -13043,11 +13369,13 @@ class FlowController:
             )
 
         raw_tmp = final_path.with_suffix(".raw.part.mp4")
+        raw_tmp.unlink(missing_ok=True)
+        await self._resolve_verified_flow_download_target(fallback=True)
         log.info("[Flow Download] Запасной вариант после апскейла: '%s' (timeout=%ss).", chosen_label,
                  FLOW_DOWNLOAD_TIMEOUT)
         try:
             dl = await self.wait_download_from_click(
-                lambda: chosen.click(timeout=10_000), timeout=FLOW_DOWNLOAD_TIMEOUT,
+                lambda: self._click_verified_download_item(chosen), timeout=FLOW_DOWNLOAD_TIMEOUT,
             )
         except PlaywrightTimeoutError as exc:
             body = re.sub(r"\s+", " ", await self.body_text()).strip()[-700:]
@@ -13090,6 +13418,7 @@ class FlowController:
                 await self.page.keyboard.press("Escape")
             except Exception:
                 pass
+            await self._resolve_verified_flow_download_target(fallback=True)
             menu_button = await self._right_click_exact_tile(tile)
             if menu_button is None:
                 raise FlowTechnicalError(
@@ -13153,7 +13482,7 @@ class FlowController:
             )
             try:
                 dl = await self.wait_download_from_click(
-                    lambda: upscaled.click(timeout=10_000),
+                    lambda: self._click_verified_download_item(upscaled),
                     timeout=FLOW_UPSCALE_DOWNLOAD_TIMEOUT,
                 )
                 return await save_image_download(dl, upscale_label)
@@ -13167,6 +13496,7 @@ class FlowController:
 
         # Priority 2: the same image at native/original resolution.
         download = await reopen_menu()
+        await self._resolve_verified_flow_download_target(fallback=True)
         native_options = (
             ("720p", None),
             ("Оригинальный размер", None),
@@ -13191,7 +13521,7 @@ class FlowController:
             )
             try:
                 dl = await self.wait_download_from_click(
-                    lambda: download.click(timeout=10_000), timeout=12,
+                    lambda: self._click_verified_download_item(download), timeout=12,
                 )
                 return await save_image_download(dl, "Original (прямая загрузка)")
             except PlaywrightTimeoutError:
@@ -13228,7 +13558,7 @@ class FlowController:
         )
         try:
             dl = await self.wait_download_from_click(
-                lambda: native.click(timeout=10_000), timeout=FLOW_DOWNLOAD_TIMEOUT,
+                lambda: self._click_verified_download_item(native), timeout=FLOW_DOWNLOAD_TIMEOUT,
             )
         except PlaywrightTimeoutError as exc:
             body = re.sub(r"\s+", " ", await self.body_text()).strip()[-700:]
@@ -13427,6 +13757,7 @@ async def generate_flow_with_failover(
         _rewrite_round: int = 0,
         _attempt_key_suffix: str = "",
         _audio_rewrite_round: int = 0,
+        setting_era_lock: str = "",
 ) -> tuple[Path, str]:
     """Generate with bounded retries, one general simplification pass, and one audio-silent fallback.
 
@@ -13442,6 +13773,7 @@ async def generate_flow_with_failover(
     is_intro_video_target = kind == "video" and target_file.name.casefold().startswith("intro_raw_")
     if is_intro_video_target:
         prompt = enforce_flow_intro_silent_visual_policy(prompt)
+    prompt = apply_setting_era_prompt_lock(prompt, setting_era_lock)
 
     manager.last_quota_kind = kind
     # Do not open quota-limited browsers before the user's selected startup profile gets
@@ -13451,17 +13783,27 @@ async def generate_flow_with_failover(
     # profiles and wait_for_quota_reset is actively waiting.
 
     target_key = str(target_file.resolve()) + _attempt_key_suffix
-    # Videos keep the existing profile-scaled base budget. Images reserve enough
-    # total slots for a complete six-submission attempt on two profiles.
-    max_target_attempts = (
-        max(FLOW_MAX_TOTAL_GENERATION_ATTEMPTS,
-            (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)))
-        if kind == "video" else FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS
-    )
-    if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0:
-        max_target_attempts += max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
+    # The task budget is global (68 video / 12 image), including all QUIC retries.
+    # QUIC reserves themselves are tracked separately for each browser profile.
+    if kind == "video":
+        scaled_video_budget = max(
+            FLOW_MAX_TOTAL_GENERATION_ATTEMPTS,
+            (FLOW_GENERATION_RETRIES_PER_PROFILE + 1) * max(1, len(manager.profiles)),
+        )
+        max_target_attempts = min(
+            FLOW_TASK_VIDEO_ATTEMPT_BUDGET,
+            scaled_video_budget + (max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
+                                   if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0 else 0),
+        )
+    else:
+        max_target_attempts = min(
+            FLOW_TASK_IMAGE_ATTEMPT_BUDGET,
+            FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS
+            + (max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
+               if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0 else 0),
+        )
     profile_attempts = 0
-    quic_toggle_attempts_used = 0
+    profile_quic_toggle_attempts_used: dict[str, int] = {}
     tried: set[str] = set()
     last_error: Exception | None = None
 
@@ -13596,9 +13938,12 @@ async def generate_flow_with_failover(
             min(2, remaining_budget) if _audio_rewrite_round > 0
             else min(FLOW_GENERATION_RETRIES_PER_PROFILE + 1, remaining_budget)
         )
+        profile_quic_used = _flow_profile_quic_toggle_count(
+            profile_quic_toggle_attempts_used, str(profile["name"])
+        )
         quic_extra_attempts = (
             _flow_quic_extra_attempt_budget(
-                kind, remaining_budget, per_profile_limit, quic_toggle_attempts_used,
+                kind, remaining_budget, per_profile_limit, profile_quic_used,
             )
             if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0
             else 0
@@ -13800,6 +14145,7 @@ async def generate_flow_with_failover(
                     _rewrite_round=_rewrite_round,
                     _attempt_key_suffix=f"{_attempt_key_suffix}|audio-silent-fallback",
                     _audio_rewrite_round=1,
+                    setting_era_lock=setting_era_lock,
                 )
 
             # The silent prompt already failed on this profile. Allow only the
@@ -13856,14 +14202,14 @@ async def generate_flow_with_failover(
             manager.active_profile_name = None
 
         finally:
-            # Keep the existing target-wide QUIC reserve for video. Image's four
-            # extra submissions are profile-scoped, so a second profile retains its
-            # own complete retry reserve inside the 12-submission task budget.
-            if kind != "image":
-                quic_toggle_attempts_used += min(
-                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS) - quic_toggle_attempts_used),
-                    max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
-                )
+            # Preserve the QUIC count by profile. A new profile receives its own
+            # complete DISABLED -> ENABLED -> DEFAULT -> DISABLED cycle.
+            profile_name_for_quic = str(profile.get("name", "unknown"))
+            profile_quic_toggle_attempts_used[profile_name_for_quic] = min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                _flow_profile_quic_toggle_count(profile_quic_toggle_attempts_used, profile_name_for_quic)
+                + max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
+            )
 
         await asyncio.sleep(1)
 
@@ -13918,6 +14264,7 @@ async def generate_flow_with_failover(
                 reference_images=reference_images,
                 _rewrite_round=_rewrite_round + 1,
                 _attempt_key_suffix=f"|gemini-rewrite-{_rewrite_round + 1}",
+                setting_era_lock=setting_era_lock,
             )
         log.warning("[Flow Technical Rewrite] Упрощённый промпт не отличается; продолжаю с резервом на уровне проекта.")
 
@@ -15214,22 +15561,27 @@ def scene_has_living_subject(
         image_path: Path | None = None,
 ) -> tuple[bool, str]:
     """Classify visible subjects from the active shot, never from global or negative prompt boilerplate."""
-    prompt_parts = [
-        str(record.get("prompt", "")), str(record.get("visual_prompt", "")),
-        str(record.get("scene_description", "")),
-    ]
-    combined_prompt = " ".join(part for part in prompt_parts if part)
     plan_text = str(scene_plan or record.get("plan", ""))
-    cast_mode = _scene_cast_mode(plan_text, combined_prompt)
+    plan_description = _scene_subject_text(plan_text)
+    if "|" in plan_description:
+        plan_description = plan_description.split("|", 1)[1].strip()
+    # This field is populated from the bare Scene Plan before style, CAST, anti-artifact,
+    # camera and reference locks are appended to the Flow prompt.
+    scene_description = str(
+        record.get("scene_description") or record.get("midas_scene_description") or plan_description or ""
+    )
+    scene_description = _scene_subject_text(scene_description)
+    scene_description = re.split(
+        r"(?i)\bSETTING[\s_-]+ERA[\s_-]+LOCK\s*:", scene_description, maxsplit=1
+    )[0].strip()
+    scene_description = re.sub(r"\s+", " ", scene_description).strip()
+    cast_mode = _scene_cast_mode(plan_text, scene_description)
 
     if cast_mode == "NONE":
-        plan_description = _scene_subject_text(plan_text)
-        if "|" in plan_description:
-            plan_description = plan_description.split("|", 1)[1].strip()
-        prompt_description = _scene_subject_text(combined_prompt)
-        description = " ".join(value for value in (plan_description, prompt_description) if value)
+        # Deliberately do not inspect record.prompt/visual_prompt here: they contain
+        # global service locks (including FACE rules) which are not scene subjects.
         cleaned_description = _strip_midas_service_and_negative_clauses(
-            _strip_prompt_boilerplate(description)
+            _strip_prompt_boilerplate(scene_description)
         )
         cleaned_description = re.sub(
             r"(?i)\bCAST\s*=\s*NONE\b|\bSTRICTLY ZERO PEOPLE\b",
@@ -15238,18 +15590,13 @@ def scene_has_living_subject(
         match = _find_positive_living_match(cleaned_description)
         if match:
             return True, f"CAST=NONE positive visual subject '{match.group(0)}'"
-        return False, "CAST=NONE; no positive living subject after negative/service cleanup"
+        return False, "CAST=NONE; no positive living subject in clean scene description"
 
-    visual_prompt = _strip_prompt_boilerplate(_scene_subject_text(combined_prompt)).strip()
+    visual_prompt = _strip_prompt_boilerplate(scene_description).strip()
     if visual_prompt:
         match = _find_positive_living_match(visual_prompt)
         if match:
-            return True, f"visual prompt marker '{match.group(0)}'"
-    else:
-        scene_description = _strip_prompt_boilerplate(_scene_subject_text(plan_text))
-        match = _find_positive_living_match(scene_description)
-        if match:
-            return True, f"scene plan marker '{match.group(0)}'"
+            return True, f"scene description marker '{match.group(0)}'"
 
     if visual_prompt and isinstance(characters, dict):
         names: list[str] = []
@@ -20440,6 +20787,10 @@ async def build_intro(
         return 0.0
 
     prompts = intro.get("prompts", [])
+    intro_setting_era_lock = str(
+        state.data.get("analysis", {}).get("setting_era_lock", "") or
+        build_setting_era_lock(state.data.get("analysis", {}).get("context", {}), text_content)
+    )
     storyboard_needs_refresh = (
             not isinstance(prompts, list)
             or len(prompts) != intro_count
@@ -20497,7 +20848,8 @@ async def build_intro(
                 "каждый клип привязан к своему сохранённому временному окну озвучки.", intro_count
             )
         new_prompts = generate_intro_storyboard_gemini(
-            timed_opening_text, chars, ctx, target_lang=target_lang, timed_windows=timed_windows
+            timed_opening_text, chars, ctx, target_lang=target_lang, timed_windows=timed_windows,
+            setting_era_lock=intro_setting_era_lock,
         )
         if len(new_prompts) != intro_count:
             raise FlowTechnicalError(
@@ -20694,6 +21046,7 @@ async def build_intro(
                     generation_prompt,
                     raw_path,
                     reference_images=shot_references,
+                    setting_era_lock=intro_setting_era_lock,
                 )
                 if not is_valid_video(raw_path):
                     raise FlowTechnicalError(
@@ -20732,6 +21085,7 @@ async def build_intro(
                     await generate_flow_with_failover(
                         manager, playwright, "image", still_prompt, fallback_image_path,
                         reference_images=shot_references,
+                        setting_era_lock=intro_setting_era_lock,
                         _attempt_key_suffix=f"|intro-matched-still-{idx}",
                     )
                 except Exception as image_exc:
@@ -22153,6 +22507,10 @@ async def process_project(
             analysis["channel_hero_reference_path"] = str(hero_reference_path)
         else:
             analysis.pop("channel_hero_reference_path", None)
+        setting_era_lock = str(analysis.get("setting_era_lock", "") or "").strip()
+        if not setting_era_lock:
+            setting_era_lock = build_setting_era_lock(analysis.get("context", {}), text_content)
+        analysis["setting_era_lock"] = setting_era_lock
         state.data["analysis"] = analysis
         state.save()
 
@@ -22590,9 +22948,11 @@ async def process_project(
             log.info("[SFX Assets] No usable local SFX assets; existing synthetic pulse fallback remains available.")
         state.save()
 
+        scene_plan_version_changed = state.data.get("scene_plan_version") != SCENE_PLAN_VERSION
         if (
                 intro_timing_changed
                 or timeline_shifted
+                or scene_plan_version_changed
                 or not state.data.get("scene_plan")
                 or len(state.data["scene_plan"]) != len(segment_texts)
                 or state.data.get("scene_plan_version") != SCENE_PLAN_VERSION
@@ -22610,6 +22970,7 @@ async def process_project(
                 segment_texts,
                 scene_contexts=storyboard_contexts,
                 character_bible=analysis.get("character_bible", {}),
+                setting_era_lock=setting_era_lock,
             )
             state.data["scene_plan"] = new_scene_plan
             state.data["scene_plan_version"] = SCENE_PLAN_VERSION
@@ -22648,6 +23009,9 @@ async def process_project(
                     scene_record["done"] = False
                     scene_record["needs_regeneration"] = True
                     scene_record["render_effect_version"] = ""
+                    scene_record["prompt"] = ""
+                elif scene_plan_version_changed:
+                    # Rebuild prompts under the new era lock; keep valid rendered assets resumable.
                     scene_record["prompt"] = ""
                 elif scene_record.get("needs_regeneration") or not is_valid_image(scene_image):
                     scene_record["prompt"] = ""
@@ -22777,6 +23141,7 @@ async def process_project(
                 ctx,
                 project_lang,
                 defer_character_locks=True,
+                setting_era_lock=setting_era_lock,
             )
 
         planned_zoom_dirs: list[str | None] = []
@@ -22956,6 +23321,7 @@ async def process_project(
                     state.data.get("scene_plan", [""])[idx] if idx < len(state.data.get("scene_plan", [])) else ""))
                 style_lead = visual_style_description("video")
                 video_prompt = (
+                        f"SETTING ERA LOCK: {setting_era_lock}\n{SETTING_ERA_PROMPT_RULES}\n\n"
                         f"VISUAL MEDIUM FIRST: {style_lead}. "
                         "Keep this exact visual style strictly from the first frame to the last. "
                         "No talking head, no lip motion, no dialogue. "
@@ -22986,6 +23352,7 @@ async def process_project(
                     await generate_flow_with_failover(
                         manager, playwright, "video", video_prompt, raw_video,
                         reference_images=video_references,
+                        setting_era_lock=setting_era_lock,
                     )
                     if not master_main_video_insert(
                         raw_video, output_path, target_duration,
@@ -23020,6 +23387,10 @@ async def process_project(
                 state.data.get("scene_plan", [])[idx]
                 if idx < len(state.data.get("scene_plan", [])) else ""
             )
+            raw_scene_description = str(scene_plan_for_effect or "")
+            if "|" in raw_scene_description:
+                raw_scene_description = raw_scene_description.split("|", 1)[1].strip()
+            record["scene_description"] = _scene_subject_text(raw_scene_description)
             # Every still slide uses 2.5D when the backend is available. Subject
             # strength is classified later, once this slide's actual visual prompt
             # and final JPG are available; narration is never used for this choice.
@@ -23179,7 +23550,7 @@ async def process_project(
                         record["prompt"] = generate_image_prompt(
                             idx, record["text"], before, after,
                             state.data["scene_plan"][idx], chars, ctx,
-                            target_lang=project_lang,
+                            target_lang=project_lang, setting_era_lock=setting_era_lock,
                         )
                 else:
                     record["prompt"] = generate_image_prompt(
@@ -23191,6 +23562,7 @@ async def process_project(
                         chars,
                         ctx,
                         target_lang=project_lang,
+                        setting_era_lock=setting_era_lock,
                     )
                 state.save()
 
@@ -23276,6 +23648,7 @@ async def process_project(
                         image_path,
                         preferred_account=record.get("account") or None,
                         reference_images=scene_reference_images,
+                        setting_era_lock=setting_era_lock,
                     )
 
                     generated_issues = image_quality_issues(image_path, project_style)
@@ -23312,6 +23685,7 @@ async def process_project(
                             image_path,
                             preferred_account=record.get("account") or None,
                             reference_images=scene_reference_images,
+                            setting_era_lock=setting_era_lock,
                         )
                         generated_issues = image_quality_issues(image_path, project_style)
                         if generated_issues and _only_side_seam_issues(generated_issues):
@@ -23367,6 +23741,7 @@ async def process_project(
                             safe_retry_generation_prompt,
                             image_path, preferred_account=record.get("account") or None,
                             reference_images=scene_reference_images,
+                            setting_era_lock=setting_era_lock,
                         )
                         if not is_valid_image(image_path):
                             raise FlowContentSafetyReviewError(
