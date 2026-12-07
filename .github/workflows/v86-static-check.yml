@@ -768,25 +768,41 @@ jobs:
 
           # Programmatic callout selection, spacing/rate gates, Unicode PNGs and final filter order.
           callout_names = {
-              "_callout_normalized_tokens", "plan_programmatic_callouts",
-              "render_programmatic_callout_png", "build_programmatic_callout_filter_graph",
+              "_callout_normalized_tokens", "_callout_number_word_value",
+              "_callout_numeric_value", "_callout_token_matches",
+              "_callout_token_supported", "_callout_is_numeric_token",
+              "plan_programmatic_callouts", "render_programmatic_callout_png",
+              "build_programmatic_callout_ffmpeg_input_args",
+              "build_programmatic_callout_filter_graph",
           }
+          callout_pattern_names = {"_CALLOUT_ABBREVIATION_GROUPS"}
           callout_nodes = [
               node for node in module.body
-              if isinstance(node, ast.FunctionDef) and node.name in callout_names
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in callout_names
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(
+                      isinstance(target, ast.Name) and target.id in callout_pattern_names
+                      for target in node.targets
+                  )
+              )
           ]
-          assert callout_names == {node.name for node in callout_nodes}
+          assert callout_names == {
+              node.name for node in callout_nodes if isinstance(node, ast.FunctionDef)
+          }
           callout_ns = {
               "Any": Any, "Path": Path, "re": re, "unicodedata": unicodedata,
               "hashlib": hashlib, "json": json, "math": math, "os": os,
+              "difflib": difflib, "defaultdict": __import__("collections").defaultdict,
               "log": NullLog(), "normalize_visual_style": lambda value: value or "realistic",
               "ENABLE_PROGRAMMATIC_CALLOUTS": True, "CALLOUT_MAX_PER_MINUTE": 1.2,
               "CALLOUT_MIN_GAP_SEC": 18.0,
               "PROGRAMMATIC_CALLOUT_VERSION": "programmatic-png-callouts-look-overlay-ass-v87",
           }
           candidates = [
-              {"type": "date", "title": "Mexico coast", "subtitle": "", "start_sec": 2.5, "duration_sec": 3.5},
-              {"type": "date", "title": "1894 Mexico", "subtitle": "", "start_sec": 4.0, "duration_sec": 3.5},
+              {"type": "date", "title": "1894 Mexico", "subtitle": "", "start_sec": 2.5, "duration_sec": 3.5},
+              {"type": "date", "title": "Mexico coast", "subtitle": "", "start_sec": 4.0, "duration_sec": 3.5},
               {"type": "location", "title": "old harbor", "subtitle": "", "start_sec": 12.0, "duration_sec": 3.5},
               {"type": "date", "title": "Jastarnia 1938", "subtitle": "", "start_sec": 28.0, "duration_sec": 3.5},
               {"type": "location", "title": "coastal road", "subtitle": "", "start_sec": 44.0, "duration_sec": 3.5},
