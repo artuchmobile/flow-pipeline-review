@@ -613,6 +613,7 @@ jobs:
         run: |
           python - <<'PY'
           import ast
+          import difflib
           import hashlib
           import json
           import math
@@ -623,6 +624,7 @@ jobs:
           import subprocess
           import tempfile
           import unicodedata
+          from collections import defaultdict
           from pathlib import Path
           from typing import Any
           from PIL import Image
@@ -798,6 +800,7 @@ jobs:
               "log": NullLog(), "normalize_visual_style": lambda value: value or "realistic",
               "ENABLE_PROGRAMMATIC_CALLOUTS": True, "CALLOUT_MAX_PER_MINUTE": 1.2,
               "CALLOUT_MIN_GAP_SEC": 18.0,
+              "FPS": 30,
               "PROGRAMMATIC_CALLOUT_VERSION": "programmatic-png-callouts-look-overlay-ass-v87",
           }
           candidates = [

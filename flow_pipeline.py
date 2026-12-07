@@ -17874,7 +17874,7 @@ def _callout_normalized_tokens(value: str) -> list[str]:
     """Tokenize words and decimal numbers without splitting comma-decimal notation."""
     normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
     plain = "".join(char for char in normalized if not unicodedata.combining(char))
-    return re.findall(r"\d+(?:[.,]\d+)?|[\w]+", plain, flags=re.UNICODE)
+    return re.findall(r"\d+(?:[.,]\d+)?|%|[\w]+", plain, flags=re.UNICODE)
 
 
 def _callout_number_word_value(token: str) -> float | None:
@@ -18122,11 +18122,11 @@ TRANSCRIPT:
             subtitle_grounded = any(
                 _callout_token_supported(token, spoken_tokens)
                 or _callout_token_supported(token, title_tokens)
-                for token in subtitle_tokens if len(token) > 2
+                for token in subtitle_tokens if len(token) > 2 or _callout_is_numeric_token(token) or token in {"m", "k", "b", "km", "%"}
             )
             if not subtitle_grounded:
                 subtitle = ""
-                dropped_reasons["subtitle_omitted"] += 1
+                # Subtitle omission is not a dropped-card reason.
         candidates.append({
             "type": card_type, "title": title, "subtitle": subtitle,
             "start_sec": round(start, 3), "duration_sec": round(card_duration, 3),
