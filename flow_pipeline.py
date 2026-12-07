@@ -17906,7 +17906,7 @@ def _callout_number_word_value(token: str) -> float | None:
         "cuarto": 4, "cinco": 5, "quinto": 5, "seis": 6, "sexto": 6, "siete": 7,
         "septimo": 7, "ocho": 8, "nueve": 9, "diez": 10, "decimo": 10,
         "veinte": 20, "treinta": 30, "cien": 100,
-        "половина": 0.5, "половиной": 0.5, "половину": 0.5, "пол": 0.5,
+        "половина": 0.5, "половиной": 0.5, "половинои": 0.5, "половину": 0.5, "пол": 0.5,
         "half": 0.5, "halves": 0.5, "pol": 0.5, "polowa": 0.5,
         "medio": 0.5, "media": 0.5, "mitad": 0.5,
     }
@@ -21792,10 +21792,27 @@ async def process_project(
         state.data["analysis"] = analysis
         state.save()
 
-        canonical_map = character_bible_prompt_map(
-            analysis["character_bible"],
-            analysis.get("characters", {}) if isinstance(analysis.get("characters", {}), dict) else {},
+        active_character_bible = analysis.get("character_bible", {})
+        active_character_entries = (
+            active_character_bible.get("characters", [])
+            if isinstance(active_character_bible, dict) else []
         )
+        empty_character_bible = (
+            not isinstance(active_character_entries, list) or not active_character_entries
+        )
+        canonical_map = (
+            {}
+            if empty_character_bible
+            else character_bible_prompt_map(
+                active_character_bible,
+                analysis.get("characters", {}) if isinstance(analysis.get("characters", {}), dict) else {},
+            )
+        )
+        if empty_character_bible:
+            log.info(
+                "[Character Bible] Empty character_bible is authoritative; discarding any stale "
+                "analysis.characters fallback to prevent invented host/presenter scenes."
+            )
         if canonical_map:
             analysis["characters"] = canonical_map
         else:

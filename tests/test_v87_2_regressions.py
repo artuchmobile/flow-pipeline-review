@@ -297,6 +297,7 @@ def test_empty_character_bible_never_invents_host(ns):
     assert "if empty_character_bible:" in SOURCE
     assert "generated, segment_text, \"video\", empty_character_bible" in SOURCE
     assert "base_prompt, segment_text, \"image\", empty_character_bible" in SOURCE
+    assert "Empty character_bible is authoritative" in SOURCE
 
 
 def test_midas_animal_negation_and_positive_animals(ns):

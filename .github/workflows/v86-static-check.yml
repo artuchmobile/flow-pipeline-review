@@ -126,7 +126,10 @@ jobs:
           corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
           assert corrected == "Матео Сан-Херонимо", corrected
 
-          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"' in source
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+          ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
                          "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
@@ -1215,7 +1218,10 @@ jobs:
           assert landscape_plan["enabled"] and not landscape_plan["has_visible_person"], landscape_plan
           assert 1.15 <= landscape_plan["zoom_factor"] <= 1.18, landscape_plan
           assert landscape_plan["start_trim"] == 0.0
-          assert 'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"' in source
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+          ))
           assert "repair_image_side_seam(image_path)" in source
           assert "FULL_BLEED_FRAME_RULES" in source and "MULTI_REFERENCE_SINGLE_SHOT_RULE" in source
           print("V87.1 Hook headroom and MiDaS CAST=NONE negation: PASS")
