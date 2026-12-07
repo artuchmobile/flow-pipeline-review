@@ -129,6 +129,7 @@ jobs:
           assert any(version in source for version in (
               'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
           ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
@@ -865,10 +866,10 @@ jobs:
           assert hook_names == {node.name for node in hook_nodes}
           hook_ns = {
               "Any": Any, "re": re, "hashlib": hashlib, "FPS": 30,
-              "ENABLE_DYNAMIC_HOOK_PACING": True, "HOOK_WINDOW_SEC": 28.0,
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "ENABLE_HOOK_PUNCHIN": True, "HOOK_WINDOW_SEC": 28.0,
               "HOOK_PUNCHIN_MIN_DUR": 6.8, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
               "HOOK_START_TRIM_SECONDS": 0.4,
-              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-punchin-v87",
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
           }
           exec(compile(ast.Module(body=hook_nodes, type_ignores=[]),
                        "v87_hook_tests.py", "exec"), hook_ns)
@@ -1185,8 +1186,8 @@ jobs:
               "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
               "HOOK_START_TRIM_SECONDS": 0.4, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
               "HOOK_WINDOW_SEC": 28.0, "HOOK_PUNCHIN_MIN_DUR": 6.8,
-              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-v87.1",
-              "ENABLE_DYNAMIC_HOOK_PACING": True, "FPS": 30,
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "ENABLE_HOOK_PUNCHIN": True, "FPS": 30,
               "visual_style_description": lambda *args, **kwargs: "",
               "visual_style_rules": lambda *args, **kwargs: "",
               "_strip_prompt_boilerplate": lambda value: value,
@@ -1240,6 +1241,7 @@ jobs:
           assert any(version in source for version in (
               'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
           ))
           assert "repair_image_side_seam(image_path)" in source
           assert "FULL_BLEED_FRAME_RULES" in source and "MULTI_REFERENCE_SINGLE_SHOT_RULE" in source

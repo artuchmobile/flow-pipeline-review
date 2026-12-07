@@ -1067,7 +1067,7 @@ def _audience_meta_visual_description(segment_text: str) -> str:
         "Atmospheric CAST=NONE documentary cutaway for direct-to-viewer narration. "
         "Show only a relevant environment, location, meaningful objects, materials, textures, "
         "or a quiet establishing detail connected to the subject. "
-        "Do not show a host, presenter, narrator, protagonist portrait, face, human figure, hands, "
+        "No host, presenter, narrator, protagonist portrait, face, human figure, hands, "
         "human reflection, or anyone looking into the camera. "
         "Use an observational medium or wide environmental composition, not a talking-head shot."
         + context
