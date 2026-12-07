@@ -35,7 +35,7 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"
+PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"
 
 FULL_BLEED_FRAME_RULES = (
     "STRICTLY full-bleed edge-to-edge 16:9 widescreen composition; the actual scene fills the complete canvas. "
@@ -409,8 +409,12 @@ PROXY_CONNECT_COOLDOWN_SECONDS = 60
 
 FLOW_CLIP_SECONDS = 8.0
 INTRO_SHOT_COUNT = 8
-INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # about 64 seconds at 8s per Flow clip
-INTRO_STORYBOARD_VERSION = "floating-intro-8-11-v4-audience-meta-cast-none-anti-mugshot-v87.3"
+INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # legacy display estimate; main clip duration remains 8s
+INTRO_CLIP_TARGET_SECONDS = 7.0
+INTRO_CLIP_MIN_SECONDS = 6.5
+INTRO_CLIP_MAX_SECONDS = 7.3
+INTRO_PLAN_VERSION = "floating-intro-6p5-7p3-target7-no-freeze-v87.4"
+INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v5-audience-meta-cast-none-v87.4"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -525,8 +529,8 @@ ENABLE_HOOK_PUNCHIN = False  # Opt-in only: avoid a mid-shot one-frame zoom jump
 HOOK_WINDOW_SEC = 28.0
 HOOK_PUNCHIN_MIN_DUR = 6.8
 HOOK_START_TRIM_MIN_EXTRA = 0.6
-HOOK_START_TRIM_SECONDS = 0.4
-HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-headroom-optional-v87.3"
+HOOK_START_TRIM_SECONDS = 0.30
+HOOK_PUNCHIN_VERSION = "whisper-boundary-two-phase-headroom-optional-v87.4"
 
 ENABLE_SLIDE_CUTIN = True
 SLIDE_CUTIN_MIN_DUR = 6.5
@@ -2123,7 +2127,6 @@ GEMINI_TEXT_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
 ]
 # Keep the user's preferred ranking visible above, but do not call deprecated IDs
 # whose current API endpoints redirect to another configured model: that would
@@ -6118,7 +6121,7 @@ INTRO_SHORT_MIN_CLIPS = 5
 ENABLE_MAIN_VIDEO_INSERTS = True
 MAIN_VIDEO_INSERT_SHARE = 0.35
 MAIN_VIDEO_INSERTS_VERSION = "v87-narrative-hybrid-0.35-v83-max9p5-transitions"
-MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-no-default-punchin-headroom-v87.3"
+MAIN_VIDEO_INSERT_MASTER_VERSION = "veo-start-trim-no-freeze-setpts-v87.4"
 MAIN_VIDEO_INSERT_MIN_CLIPS = 3
 MAIN_VIDEO_INSERT_MAX_CLIPS = 45
 MAIN_VIDEO_INSERT_MIN_DUR = 6.8
@@ -6128,26 +6131,45 @@ MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
 
 
 def plan_floating_intro(segments, audio_duration):
-    """Choose N and the exact opening endpoint from Whisper sentence/pause boundaries."""
+    """Plan versioned ~7s intro windows around Whisper pauses without 8s freeze tails."""
     duration = max(0.0, float(audio_duration or 0.0))
+    if duration <= 0.0:
+        return {
+            "version": INTRO_PLAN_VERSION,
+            "clip_count": 0,
+            "clip_durations": [],
+            "intro_end_time": 0.0,
+        }
+
+    target = float(INTRO_CLIP_TARGET_SECONDS)
+    minimum = float(INTRO_CLIP_MIN_SECONDS)
+    maximum = float(INTRO_CLIP_MAX_SECONDS)
     if duration < INTRO_SHORT_VIDEO_THRESHOLD_SEC:
-        upper = max(INTRO_SHORT_MIN_CLIPS, min(INTRO_MIN_CLIPS, int((duration * INTRO_SHORT_VIDEO_MAX_SHARE) // 8.0)))
-        lower = INTRO_SHORT_MIN_CLIPS
+        upper = max(
+            INTRO_SHORT_MIN_CLIPS,
+            min(8, int((duration * INTRO_SHORT_VIDEO_MAX_SHARE) // target)),
+        )
+        lower = min(INTRO_SHORT_MIN_CLIPS, upper)
     else:
         lower, upper = INTRO_MIN_CLIPS, INTRO_MAX_CLIPS
-    # Five clips need at least four 8s windows plus a 6.8s final window.
-    physically_possible = max(1, int(max(0.0, duration - 6.8) // 8.0) + 1)
+
+    # Every shot gets a real-motion window; never assume that the 8s main-scene
+    # duration also applies to the floating intro.
+    physically_possible = max(1, int(max(0.0, duration - minimum) // minimum) + 1)
     upper = min(upper, physically_possible)
     lower = min(lower, upper)
+
     words = []
     for segment in segments or []:
-        if not isinstance(segment, dict): continue
+        if not isinstance(segment, dict):
+            continue
         for word in (segment.get("words") or [segment]):
             try:
                 start = float(word.get("start", segment.get("start", 0.0)))
                 end = float(word.get("end", segment.get("end", 0.0)))
                 token = str(word.get("word", word.get("text", "")))
-                if end > start: words.append((start, end, token))
+                if end > start:
+                    words.append((start, end, token))
             except Exception:
                 pass
     words.sort()
@@ -6157,31 +6179,46 @@ def plan_floating_intro(segments, audio_duration):
         pause = max(0.0, next_start - end)
         if re.search(r"[.!?…][\"'”’»)]*$", token) or pause >= 0.35:
             boundaries.append(min(duration, end + pause * 0.5))
+
+    # Prefer a Whisper pause nearest N * 7.0s, provided each equal window remains
+    # inside the 6.5–7.3s production window.
     options = []
     for count in range(lower, upper + 1):
-        low = 8.0 * (count - 1) + 6.8
-        high = min(duration, 8.0 * (count - 1) + 9.0)
-        valid = [x for x in boundaries if low <= x <= high]
+        low = count * minimum
+        high = min(duration, count * maximum)
+        valid = [point for point in boundaries if low <= point <= high]
         if valid:
-            best = min(valid, key=lambda x: abs(x - count * 8.0))
-            options.append((abs(best - count * 8.0), count, best))
+            best = min(valid, key=lambda point: abs(point - count * target))
+            options.append((abs(best - count * target), count, best))
     if options:
-        _, count, intro_end = min(options, key=lambda x: (x[0], x[1]))
+        _, count, intro_end = min(options, key=lambda item: (item[0], item[1]))
     else:
-        count = max(1, min(upper, round(duration / 64.0 * 8.0)))
-        intro_end = min(duration, 8.0 * count)
-        if intro_end < 8.0 * (count - 1) + 6.8 and count > 1:
-            count = max(1, min(count, int((duration - 6.8) // 8.0) + 1))
-            intro_end = min(duration, 8.0 * count)
-    intro_end = round(max(0.0, intro_end), 3)
-    durations = [8.0] * max(0, count - 1)
-    durations.append(round(intro_end - sum(durations), 3))
-    if durations[-1] < 6.8 and count > 1:
-        shift = round(6.8 - durations[-1], 3)
-        durations[-2] = round(durations[-2] - shift, 3)
-        durations[-1] = 6.8
-    durations[-1] = round(intro_end - sum(durations[:-1]), 3)
-    return {"clip_count": len(durations), "clip_durations": durations, "intro_end_time": round(sum(durations), 3)}
+        count = max(lower, min(upper, int(round(min(duration, upper * target) / target))))
+        intro_end = min(duration, count * target)
+
+    if count > 1 and intro_end / count < minimum:
+        count = max(1, min(count, int(duration // minimum)))
+        intro_end = min(duration, count * target)
+    if count <= 0:
+        count, intro_end = 1, min(duration, target)
+
+    per_shot = float(intro_end) / count
+    if per_shot > maximum:
+        count = min(upper, max(count, int(math.ceil(intro_end / maximum))))
+        per_shot = float(intro_end) / count
+    if per_shot < minimum and count > 1:
+        count = max(1, int(math.floor(intro_end / minimum)))
+        per_shot = float(intro_end) / count
+    durations = [round(per_shot, 3)] * count
+    durations[-1] = round(float(intro_end) - sum(durations[:-1]), 3)
+    durations[-1] = max(0.0, durations[-1])
+    return {
+        "version": INTRO_PLAN_VERSION,
+        "clip_count": len(durations),
+        "clip_durations": durations,
+        "intro_end_time": round(sum(durations), 3),
+    }
+
 
 
 def _nearest_whisper_cut(segments, target, lo, hi):
@@ -6515,22 +6552,21 @@ def master_main_video_insert(
         return False
     temp = output_path.with_name(output_path.stem + ".master_tmp.mp4")
     temp.unlink(missing_ok=True)
-    target = float(target_duration)
+    target = max(0.1, float(target_duration))
     hook_plan = build_hook_punchin_plan(
         narration_segments or [], clip_start, target, current, target,
         cast_mode=cast_mode, visual_prompt=visual_prompt,
     )
     start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
     available_duration = max(0.1, current - start_trim)
-    pts_factor = max(0.85, min(1.22, target / available_duration))
-    pad_seconds = max(0.0, target - available_duration * pts_factor + 0.25)
-    if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
+    pts_factor = max(1.0, target / available_duration) if available_duration < target else 1.0
+    if pts_factor > 1.18:
         log.warning(
-            "[Veo Inserts] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs; "
-            "the scene will fall back to its still-image path.",
-            output_path.name, pad_seconds, MAX_ALIGNMENT_PAD_SECONDS,
+            "[Veo Inserts] Refusing >1.18x PTS stretch for %s: source_after_trim=%.3fs target=%.3fs factor=%.3fx; still-image fallback.",
+            output_path.name, available_duration, target, pts_factor,
         )
         return False
+
     angle = math.radians(random.choice((-1, 1)) * random.uniform(0.30, 0.45))
     crop = random.uniform(0.950, 0.962)
     contrast = random.uniform(*COLOR_CONTRAST_JITTER)
@@ -6544,7 +6580,7 @@ def master_main_video_insert(
             hook_plan["focus_x"], hook_plan["focus_y"],
             speed_factor=1.0 / pts_factor, rotation=angle, crop_ratio=crop,
             contrast=contrast, brightness=brightness, saturation=saturation,
-            grain=grain, pad_seconds=pad_seconds, fps=FPS,
+            grain=grain, pad_seconds=0.0, fps=FPS,
         )
         log.info(
             "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx)",
@@ -6553,23 +6589,23 @@ def master_main_video_insert(
     else:
         hook_status = "skipped" if hook_plan.get("requested") else "disabled"
         log.info(
-            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs сохраняется.",
-            output_path.name, hook_status, start_trim,
+            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs; pts_stretch=%.3fx; excess tail is trimmed.",
+            output_path.name, hook_status, start_trim, pts_factor,
         )
+        pts_filter = f",setpts=PTS*{pts_factor:.6f}" if pts_factor > 1.000001 else ""
         vf = (
-            f"setpts=(PTS-STARTPTS)*{pts_factor:.6f},"
+            f"setpts=PTS-STARTPTS{pts_filter},"
             f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
             f"crop=iw*{crop:.6f}:ih*{crop:.6f},"
             f"scale=1920:1080:flags=lanczos,"
             f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
-            f"noise=alls={grain}:allf=t+u,"
-            f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+            f"noise=alls={grain}:allf=t+u,fps={FPS},setsar=1,format=yuv420p"
         )
     log.info(
-        "[Veo Inserts] start_trim=%.3fs | source=%.3fs target=%.3fs | clip_start=%.3fs",
-        start_trim, current, target, clip_start,
+        "[Veo Inserts] start_trim=%.3fs | source=%.3fs target=%.3fs | clip_start=%.3fs | pts_stretch=%.3fx",
+        start_trim, current, target, clip_start, pts_factor,
     )
-    duration_tolerance = 0.0005 if hook_plan.get("enabled") else 0.12
+    duration_tolerance = max(0.04, 1.0 / max(1, int(FPS)))
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
@@ -6600,7 +6636,7 @@ def master_main_video_insert(
             if is_valid_video(temp) and not has_audio_stream(temp) and actual is not None and abs(
                     actual - target) <= duration_tolerance:
                 temp.replace(output_path)
-                delta = abs(float(actual) - float(target))
+                delta = abs(float(actual) - target)
                 log.info(
                     "[Veo Inserts] Mastered %s: %.3fs -> %.3fs (pts=%.4f); delta=%.3fs; silent output",
                     output_path.name, current, actual, pts_factor, delta,
@@ -6612,6 +6648,7 @@ def master_main_video_insert(
             log.warning("[Veo Inserts] Mastering failed: %s", exc)
     temp.unlink(missing_ok=True)
     return False
+
 
 
 def build_intro_narration_windows(
@@ -6811,10 +6848,11 @@ def generate_intro_storyboard_gemini(
     prompt = f"""
 You are an elite visual director working in this selected style: {visual_style_description("video")}.
 Create EXACTLY {shot_count} consecutive cinematic video prompts for Google Flow.
-Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows.
+Each generated clip must match its supplied Whisper time window; the complete intro duration is the sum of those windows. Target each clip at approximately 7.0 seconds within its exact planned time window.
+NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 
 OPENING HOOK AND STRICT FIRST-FRAME SPOILER LOCK:
-SHOT 1 covers only its own exact 00:00–00:08 narration window. Show only the subjects, people, animals, objects, places and actions actually established by those exact words. Do not reveal a character, animal, object, location detail or event whose first narration occurs in SHOT 2–8; do not add later-story information as a background hint or silhouette. Do not impose a preferred subject category: use whatever the current opening words genuinely describe. If SHOT 1 is classified CAST=NONE, apply the strict zero-people rule below while keeping narration-relevant animals, machines, vehicles, natural elements and objects available. Keep every visible mouth closed and still.
+SHOT 1 covers only its own exact planned narration window. Show only the subjects, people, animals, objects, places and actions actually established by those exact words. Do not reveal a character, animal, object, location detail or event whose first narration occurs in SHOT 2–8; do not add later-story information as a background hint or silhouette. Do not impose a preferred subject category: use whatever the current opening words genuinely describe. If SHOT 1 is classified CAST=NONE, apply the strict zero-people rule below while keeping narration-relevant animals, machines, vehicles, natural elements and objects available. Keep every visible mouth closed and still.
 
 CRITICAL NARRATION-TO-IMAGE SYNCHRONIZATION:
 Each numbered shot corresponds ONLY to its own fixed time window and exact spoken words below.
@@ -6823,7 +6861,7 @@ Do not insert generic establishing shots, stock scenes, random characters, or sy
 Identify the concrete subject/action/place/object/relationship conveyed by that exact excerpt and show it clearly during that shot.
 If the excerpt is abstract, use a restrained visual metaphor that preserves its exact meaning; do not invent a separate event.
 If no words are spoken in a window, create only a quiet continuity shot consistent with the already established scene and do not introduce a new plot event.
-The eight clips must progress chronologically with the narration. Different compositions are welcome, but semantic accuracy is more important than visual variety.
+All clips must progress chronologically with the narration. Vary camera angles while keeping every shot a single continuous unified camera frame; semantic accuracy is more important than visual variety.
 {contextual_visual_integrity_rules(context, None, target_lang, reference_attached=False)}
 
 ERA & SETTING:
@@ -7338,6 +7376,43 @@ def universal_visual_guardrails(target_lang: str = "ru", cast_mode: str = "NONE"
     )
 
 
+def _sanitize_flow_prompt_composition(prompt: str) -> str:
+    """Rewrite scene-body split/multi-panel language before the prompt reaches Flow."""
+    value = str(prompt or "")
+    if not value.strip():
+        return value
+    boundary_patterns = (
+        r"(?im)(?=\n\s*STRICTLY full-bleed edge-to-edge)",
+        r"(?im)(?=\n\s*NO SPLIT SCREEN RULE)",
+        r"(?im)(?=\n\s*ABSOLUTE FINAL VISUAL STYLE LOCK)",
+    )
+    split_at = len(value)
+    for pattern in boundary_patterns:
+        match = re.search(pattern, value)
+        if match:
+            split_at = min(split_at, match.start())
+    body, suffix = value[:split_at], value[split_at:]
+    forbidden = re.compile(
+        r"\b(?:split[\s-]*screen|side[\s-]*by[\s-]*side|diptych|triptych|collage|two\s+panels)\b",
+        re.IGNORECASE,
+    )
+    if forbidden.search(body):
+        body = forbidden.sub(" ", body)
+        body = re.sub(
+            r"\b(?:contrasting|contrast|comparing|comparison|juxtaposing|juxtaposition)\b",
+            "showing together",
+            body,
+            flags=re.IGNORECASE,
+        )
+        body = re.sub(r"\s+", " ", body).strip()
+        body = "ONE SINGLE CONTINUOUS UNIFIED CAMERA FRAME. " + body
+        log.info(
+            "[Prompt Sanitizer] Rewrote multi-panel scene description as one unified camera frame."
+        )
+    return body + suffix
+
+
+
 def generate_scene_plan(
         all_segments_text: list[str],
         scene_contexts: list[dict[str, str]] | None = None,
@@ -7387,6 +7462,7 @@ def generate_scene_plan(
 
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
+NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
@@ -7627,6 +7703,7 @@ def generate_video_prompt(
     prompt = f"""
 You are a literal visual director writing ONE Google Flow video prompt in this selected style: {visual_style_description("video")}.
 Create one coherent 8-second cinematic shot for the CURRENT STORY SEGMENT.
+NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 
 GLOBAL CHARACTER CONTINUITY:
 {chars}
@@ -7739,6 +7816,7 @@ def generate_image_prompt(
 ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
 You are a visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
 Create one coherent image for the CURRENT STORY SEGMENT.
+NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 
 GLOBAL CHARACTER CONTINUITY:
 {chars}
@@ -12539,6 +12617,7 @@ class FlowController:
                     # Repeat after every rewrite/retry so the final submitted Veo prompt
                     # cannot fall back to copying the attached reference composition.
                     prompt = enforce_flow_video_reference_identity_prompt(prompt)
+            prompt = _sanitize_flow_prompt_composition(prompt)
             self._last_effective_prompt = prompt
             attempt += 1
             attempts_for_current_prompt += 1
@@ -15040,6 +15119,12 @@ def _strip_midas_service_and_negative_clauses(text: str) -> str:
     )
     value = re.sub(
         r"(?im)^\s*(?:MANDATORY CAST OVERRIDE\s*[—-]\s*CAST\s*=\s*NONE|STRICTLY ZERO PEOPLE)\b[^\n]*(?:\n(?!\s*(?:SHOT PLAN|SCENE DIRECTION|CAST\s*=)).*)*",
+        " ", value,
+    )
+    # Uppercase camera/negative directives are service text, not positive shot subjects.
+    value = re.sub(
+        r"(?im)^\s*(?:NO\s+FACES?|NEVER\s+SHOW\s+FACES?|DO\s+NOT\s+SHOW\s+FACES?|"
+        r"FACE\s+RULES|CAMERA\s+RULES|NEGATIVE(?:\s+PROMPT)?|CAST\s+MARKER\s+IS\s+BINDING)\b[^\n]*$",
         " ", value,
     )
     # Standalone animal-subject labels are service headings, not visible scene content.
@@ -18171,16 +18256,52 @@ def plan_programmatic_callouts(
             transcript_rows.append(f"[{start:.2f}-{end:.2f}] {text_value}")
     if not transcript_rows:
         return []
+
+    def confirmed_geographic_name(title: str) -> bool:
+        title_tokens = _callout_normalized_tokens(title)
+        if not title_tokens:
+            return False
+        known_geography = {
+            "сталинград", "волгоград", "москва", "киев", "берлин", "варшава", "jastarnia",
+            "мексика", "mexico", "méxico", "россия", "германия", "швеция", "польша",
+            "марианская", "сахара", "амазонка", "атлантический", "тихий", "восточный",
+        }
+        geo_prepositions = {
+            "в", "во", "из", "на", "к", "ко", "от", "около", "над", "под", "между",
+            "через", "за", "по", "у", "from", "in", "into", "near", "at", "around",
+            "across", "off", "to", "on", "over", "under", "w", "we", "na", "do", "z",
+        }
+        for _, _, spoken_text in valid_segments:
+            for match in re.finditer(r"[^\W_]+(?:[-'][^\W_]+)*", spoken_text, flags=re.UNICODE):
+                raw_token = match.group(0)
+                normalized = _callout_normalized_tokens(raw_token)
+                if not normalized or not _callout_token_supported(title_tokens[0], normalized):
+                    continue
+                prefix = spoken_text[:match.start()].rstrip()
+                previous = re.search(r"([^\W_]+)\s*$", prefix, flags=re.UNICODE)
+                previous_token = previous.group(1).casefold() if previous else ""
+                sentence_initial = not prefix or prefix.endswith((".", "!", "?", ";"))
+                if (
+                    raw_token[0].isupper()
+                    and (
+                        previous_token in geo_prepositions
+                        or not sentence_initial
+                        or normalized[0] in known_geography
+                    )
+                ):
+                    return True
+        return False
+
     language = str(narration_language or "en").upper()
     prompt = f"""
 Extract sparse, useful on-screen fact/chapter cards from the Whisper transcript below.
 Output language MUST be {language}; do not translate names, dates, places, figures or quotes.
 Only use information explicitly spoken in the timestamped transcript. Never infer, calculate, embellish or invent a fact. Do not duplicate normal subtitles.
-Allowed type: chapter, location, date, stat, quote_fact.
+Allowed type: date, stat, location ONLY. Never emit chapter, quote_fact, slogan, theme, ordinary narration, description or a reworded subtitle.
 JSON fields: type, title, subtitle (optional), start_sec, duration_sec.
-title: 1-4 short words, digits/year/location or exact spoken phrase. subtitle: optional, max 6 words, also supported by nearby spoken words.
+title: 1-4 concise words. A stat MUST contain an explicit Arabic digit; a date MUST contain a specific year or century; a location MUST be a proper geographic name actually spoken in Whisper with proper-name capitalization or a geographic preposition. subtitle: optional, 2-4 words maximum, only a complete concise factual fragment supported by nearby speech.
 start_sec must point to the actual mention. duration_sec is normally 3.0-4.2.
-For an artistic story without explicit numbers/dates, 1-3 restrained location/time/chapter cards are allowed only when directly supported; otherwise return zero cards.
+For descriptive, philosophical, nature/science or explanatory narration with no explicit digits, specific year/century or verified geographic proper name, the correct expected result is STRICTLY {{"cards": []}} (zero cards). Never turn a poetic phrase or normal subtitle into a card.
 Return JSON only: {{"cards":[...]}}. Prefer fewer cards; an empty list is correct.
 PROJECT: {project_name}
 TRANSCRIPT:
@@ -18210,10 +18331,23 @@ TRANSCRIPT:
             dropped_reasons["invalid_row"] += 1
             continue
         card_type = str(row.get("type", "") or "").casefold().strip()
-        if card_type not in {"chapter", "location", "date", "stat", "quote_fact"}:
+        if card_type not in {"location", "date", "stat"}:
             dropped_reasons["invalid_type"] += 1
             continue
         title = re.sub(r"\s+", " ", str(row.get("title", "") or "")).strip()
+        if card_type == "stat" and not re.search(r"\d", title):
+            dropped_reasons["stat_no_digit"] += 1
+            continue
+        if card_type == "date" and not (
+            re.search(r"(?<!\d)\d{3,4}(?!\d)", title)
+            or re.search(r"\b[IVX]{1,4}\s*век\b", title, re.IGNORECASE)
+            or re.search(r"\b\d+\s*(?:век|century|wiek|siglo)\b", title, re.IGNORECASE)
+        ):
+            dropped_reasons["date_no_anchor"] += 1
+            continue
+        if card_type == "location" and not confirmed_geographic_name(title):
+            dropped_reasons["location_not_proper_name"] += 1
+            continue
         subtitle = re.sub(r"\s+", " ", str(row.get("subtitle", "") or "")).strip()
         title_tokens = _callout_normalized_tokens(title)
         subtitle_tokens = _callout_normalized_tokens(subtitle)
@@ -18242,6 +18376,26 @@ TRANSCRIPT:
             if seg_end >= start - 8.0 and seg_start <= end + 8.0
         )
         spoken_tokens = _callout_normalized_tokens(nearby)
+        has_numeric_date_anchor = bool(
+            re.search(r"\d", title)
+            or re.search(r"\b[IVX]{1,4}\s*век\b", title, re.IGNORECASE)
+            or re.search(r"\b\d+\s*(?:век|century|wiek|siglo)\b", title, re.IGNORECASE)
+        )
+        if not has_numeric_date_anchor:
+            active_tokens = [
+                token
+                for seg_start, seg_end, value in valid_segments
+                if seg_end > start and seg_start < end
+                for token in _callout_normalized_tokens(value)
+            ]
+            if active_tokens:
+                duplicated_words = sum(
+                    1 for token in title_tokens
+                    if _callout_token_supported(token, active_tokens)
+                )
+                if duplicated_words / max(1, len(active_tokens)) > 0.70:
+                    dropped_reasons["subtitle_duplicate"] += 1
+                    continue
         significant_title_tokens = [
             token for token in title_tokens
             if len(token) > 2 or _callout_is_numeric_token(token)
@@ -18266,14 +18420,33 @@ TRANSCRIPT:
             dropped_reasons["numeric_unconfirmed"] += 1
             continue
         if subtitle_tokens:
-            subtitle_grounded = any(
-                _callout_token_supported(token, spoken_tokens)
-                or _callout_token_supported(token, title_tokens)
-                for token in subtitle_tokens if len(token) > 2 or _callout_is_numeric_token(token) or token in {"m", "k", "b", "km", "%"}
-            )
-            if not subtitle_grounded:
+            subtitle_words = [word.strip(".,!?;:()[]{}\"'“”‘’") for word in subtitle.split()]
+            subtitle_words = [word for word in subtitle_words if word]
+            dangling_words = {
+                "и", "а", "но", "или", "либо", "в", "во", "на", "с", "со", "к", "ко",
+                "от", "до", "из", "у", "по", "за", "над", "под", "для", "при", "без",
+                "the", "and", "or", "but", "of", "to", "in", "on", "at", "by", "with",
+                "from", "as", "into", "over", "under", "after", "before", "w", "z", "na",
+                "do", "od", "i", "a", "ale",
+            }
+            if (
+                len(subtitle_words) < 2
+                or len(subtitle_words) > 4
+                or subtitle_words[0].casefold() in dangling_words
+                or subtitle_words[-1].casefold() in dangling_words
+            ):
                 subtitle = ""
-                # Subtitle omission is not a dropped-card reason.
+                subtitle_tokens = []
+            if subtitle_tokens:
+                subtitle_grounded = any(
+                    _callout_token_supported(token, spoken_tokens)
+                    or _callout_token_supported(token, title_tokens)
+                    for token in subtitle_tokens
+                    if len(token) > 2 or _callout_is_numeric_token(token) or token in {"m", "k", "b", "km", "%"}
+                )
+                if not subtitle_grounded:
+                    subtitle = ""
+                    # Subtitle omission is not a dropped-card reason.
         candidates.append({
             "type": card_type, "title": title, "subtitle": subtitle,
             "start_sec": round(start, 3), "duration_sec": round(card_duration, 3),
@@ -20106,41 +20279,42 @@ def normalize_intro_clip_duration(
         cast_mode: str | None = None,
         visual_prompt: str = "",
 ) -> bool:
-    """Silently master an intro clip, adding a Whisper-safe hook punch-in with character headroom."""
+    """Master an intro clip without a frozen tail; trim excess and speed up short input."""
     if not is_valid_video(path):
         return False
     current = get_duration(path)
     if current is None or current <= 0.0:
         return False
+    target = max(0.1, float(target_duration))
     temp = path.with_name(path.stem + ".time_aligned.tmp.mp4")
     temp.unlink(missing_ok=True)
     hook_plan = build_hook_punchin_plan(
-        narration_segments or [], clip_start, target_duration, current, target_duration,
+        narration_segments or [], clip_start, target, current, target,
         cast_mode=cast_mode, visual_prompt=visual_prompt,
     )
     start_trim = float(hook_plan.get("start_trim", 0.0) or 0.0)
     available_duration = max(0.1, current - start_trim)
-    speed_pts = random.uniform(0.985, 1.015)
-    pad_seconds = max(0.0, target_duration - available_duration * speed_pts + 0.25)
-    if pad_seconds > MAX_ALIGNMENT_PAD_SECONDS:
+    speed_factor = max(1.0, target / available_duration) if available_duration < target else 1.0
+    if speed_factor > 1.18:
         log.warning(
-            "[Intro Master] Refusing frozen-tail padding for %s: required=%.3fs limit=%.3fs.",
-            path.name, pad_seconds, MAX_ALIGNMENT_PAD_SECONDS,
+            "[Intro Master] Refusing >1.18x PTS stretch for %s: source_after_trim=%.3fs target=%.3fs factor=%.3fx.",
+            path.name, available_duration, target, speed_factor,
         )
         return False
+
     angle = math.radians(random.choice((-1, 1)) * random.uniform(0.30, 0.45))
     crop = random.uniform(0.950, 0.962)
     contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
         *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
     grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
-        split_after_speed = float(hook_plan["split_seconds"]) / speed_pts
+        split_after_speed = float(hook_plan["split_seconds"]) * speed_factor
         vf = build_hook_punchin_video_filter(
             split_after_speed, hook_plan["zoom_factor"],
             hook_plan["focus_x"], hook_plan["focus_y"],
-            speed_factor=speed_pts, rotation=angle, crop_ratio=crop,
+            speed_factor=1.0 / speed_factor, rotation=angle, crop_ratio=crop,
             contrast=contrast, brightness=brightness, saturation=saturation,
-            grain=grain, pad_seconds=pad_seconds, fps=FPS,
+            grain=grain, pad_seconds=0.0, fps=FPS,
         )
         log.info(
             "[Hook Pacing] %s hook_punchin=yes (split=%.3fs, zoom=%.2fx, clip_start=%.3fs)",
@@ -20149,15 +20323,23 @@ def normalize_intro_clip_duration(
     else:
         hook_status = "skipped" if hook_plan.get("requested") else "disabled"
         log.info(
-            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs сохраняется.",
-            path.name, hook_status, start_trim,
+            "[Hook Pacing] %s hook_punchin=%s; start_trim=%.3fs; pts_stretch=%.3fx; excess tail is trimmed.",
+            path.name, hook_status, start_trim, speed_factor,
         )
-        vf = f"setpts=PTS-STARTPTS,setpts=PTS/{speed_pts:.6f},rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,crop=iw*{crop:.6f}:ih*{crop:.6f},scale=1920:1080:flags=lanczos,eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},noise=alls={grain}:allf=t+u,fps={FPS},tpad=stop_mode=clone:stop_duration={pad_seconds:.3f},setsar=1"
+        pts_filter = f",setpts=PTS*{speed_factor:.6f}" if speed_factor > 1.000001 else ""
+        vf = (
+            f"setpts=PTS-STARTPTS{pts_filter},"
+            f"rotate={angle:.9f}:ow=iw:oh=ih:bilinear=1,"
+            f"crop=iw*{crop:.6f}:ih*{crop:.6f},"
+            f"scale=1920:1080:flags=lanczos,"
+            f"eq=contrast={contrast:.4f}:brightness={brightness:.4f}:saturation={saturation:.4f},"
+            f"noise=alls={grain}:allf=t+u,fps={FPS},setsar=1,format=yuv420p"
+        )
     log.info(
-        "[Intro Master] %s start_trim=%.3fs | source=%.3fs target=%.3fs",
-        path.name, start_trim, current, target_duration,
+        "[Intro Master] %s start_trim=%.3fs | source=%.3fs target=%.3fs | pts_stretch=%.3fx",
+        path.name, start_trim, current, target, speed_factor,
     )
-    duration_tolerance = 0.0005 if hook_plan.get("enabled") else 0.10
+    duration_tolerance = max(0.04, 1.0 / max(1, int(FPS)))
     bitrate = f"{random.randint(*VIDEO_BITRATE_RANGE)}k"
     attempts = [
         [FFMPEG_BIN, "-y", *(["-ss", f"{start_trim:.3f}"] if start_trim > 0 else []),
@@ -20166,7 +20348,7 @@ def normalize_intro_clip_duration(
              ["-filter_complex", vf, "-map", "[v]"]
              if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
          ),
-         "-an", "-t", f"{target_duration:.3f}", "-r",
+         "-an", "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", HW_ENCODER, "-preset", ENCODER_PRESET, "-rc", "vbr", "-b:v", bitrate, "-maxrate", "12000k",
          "-pix_fmt", "yuv420p", "-profile:v", "high", "-video_track_timescale", "15360", "-movflags", "+faststart",
          *FFMPEG_CLEAN_META_VIDEO, str(temp)],
@@ -20176,7 +20358,7 @@ def normalize_intro_clip_duration(
              ["-filter_complex", vf, "-map", "[v]"]
              if hook_plan.get("enabled") else ["-vf", vf, "-map", "0:v:0"]
          ),
-         "-an", "-t", f"{target_duration:.3f}", "-r",
+         "-an", "-t", f"{target:.3f}", "-r",
          str(FPS), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
          "-video_track_timescale", "15360", "-movflags", "+faststart", *FFMPEG_CLEAN_META_VIDEO, str(temp)],
     ]
@@ -20188,12 +20370,12 @@ def normalize_intro_clip_duration(
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
                 actual = get_duration(temp)
                 if is_valid_video(temp) and actual is not None and abs(
-                        actual - target_duration) <= duration_tolerance and not has_audio_stream(temp):
+                        actual - target) <= duration_tolerance and not has_audio_stream(temp):
                     temp.replace(path)
-                    delta = abs(float(actual) - float(target_duration))
+                    delta = abs(float(actual) - target)
                     log.info(
                         "[Intro Master] %s: %.3fs -> %.3fs; delta=%.3fs; silent output",
-                        path.name, current, target_duration, delta,
+                        path.name, current, target, delta,
                     )
                     if hook_plan.get("enabled"):
                         log.info(
@@ -20211,6 +20393,8 @@ def normalize_intro_clip_duration(
         temp.unlink(missing_ok=True)
 
 
+
+
 async def build_intro(
         state: ProjectState,
         text_content: str,
@@ -20225,15 +20409,24 @@ async def build_intro(
     if narration_duration <= 0.0:
         narration_duration = float(state.data.get("timing", {}).get("audio_duration", 0.0) or 0.0)
     saved_plan = intro.get("plan") if isinstance(intro.get("plan"), dict) else None
-    intro_plan = saved_plan if saved_plan and isinstance(saved_plan.get("clip_durations"),
-                                                         list) else plan_floating_intro(narration_segments or [],
-                                                                                        narration_duration)
+    saved_plan_is_current = bool(
+        saved_plan
+        and saved_plan.get("version") == INTRO_PLAN_VERSION
+        and isinstance(saved_plan.get("clip_durations"), list)
+        and all(
+            INTRO_CLIP_MIN_SECONDS <= float(value) <= INTRO_CLIP_MAX_SECONDS
+            for value in saved_plan.get("clip_durations", [])
+        )
+    )
+    intro_plan = saved_plan if saved_plan_is_current else plan_floating_intro(
+        narration_segments or [], narration_duration
+    )
     intro["plan"] = intro_plan
     intro["clip_durations"] = list(intro_plan["clip_durations"])
     intro["intro_end_time"] = float(intro_plan["intro_end_time"])
     intro_count = len(intro_plan["clip_durations"])
     intro_durations = [float(x) for x in intro_plan["clip_durations"]]
-    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v5-no-default-punchin-v87.3"
+    INTRO_MASTER_VERSION = "intro-silent-fhd-floating-v6-7s-no-freeze-v87.4"
     state.save()
     if intro.get("master_version") != INTRO_MASTER_VERSION:
         intro["master_version"] = INTRO_MASTER_VERSION
@@ -20591,7 +20784,7 @@ async def build_intro(
             intro["mastered_clips"] = sorted(mastered_clips)
             state.save()
         duration = get_duration(clip_path)
-        if duration is None or duration <= 0.05 or abs(duration - shot_target_duration) > 0.10:
+        if duration is None or duration <= 0.05 or abs(duration - shot_target_duration) > 0.04:
             raise FlowTechnicalError(
                 f"Intro {idx}: длительность {duration!r}s не совпадает с окном {shot_target_duration:.3f}s"
             )
@@ -20641,6 +20834,7 @@ async def build_intro(
             temp,
             state.work_dir,
             preserve_audio=False,
+            expected_total=float(intro_plan["intro_end_time"]),
         )
     except Exception as exc:
         concat_error = exc
@@ -20676,6 +20870,19 @@ async def build_intro(
     actual = get_duration(temp) or 0.0
     if actual <= 0.05:
         raise RuntimeError("Получилось пустое intro")
+
+    expected_intro_duration = float(intro_plan["intro_end_time"])
+    final_intro_delta = abs(float(actual) - expected_intro_duration)
+    frame_tolerance = 1.0 / max(1, int(FPS))
+    if final_intro_delta > frame_tolerance + 0.001:
+        raise RuntimeError(
+            f"intro_concat_full duration mismatch: target={expected_intro_duration:.3f}s "
+            f"actual={actual:.3f}s delta={final_intro_delta:.3f}s"
+        )
+    log.info(
+        "[Intro Master] intro_concat_full.mp4 target=%.3fs actual=%.3fs delta=%.3fs",
+        expected_intro_duration, actual, final_intro_delta,
+    )
 
     # Intro clips are silent-mastered before assembly; detect the actual final stream.
     shutil.copy2(temp, Path(intro["output"]))

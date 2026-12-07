@@ -52,6 +52,8 @@ FUNCTIONS = {
     "_callout_token_supported",
     "_callout_is_numeric_token",
     "plan_programmatic_callouts",
+    "plan_floating_intro",
+    "_sanitize_flow_prompt_composition",
     "render_programmatic_callout_png",
     "build_programmatic_callout_ffmpeg_input_args",
     "build_programmatic_callout_filter_graph",
@@ -107,7 +109,7 @@ def load_helpers():
         "defaultdict": defaultdict,
         "hashlib": __import__("hashlib"),
         "random": random,
-        "log": logging.getLogger("v87.3-tests"),
+        "log": logging.getLogger("v87.4-tests"),
         "FLOW_FINAL_STYLE_LOCK_START": "[[FLOW_STYLE_LOCK_START]]",
         "FLOW_FINAL_STYLE_LOCK_END": "[[FLOW_STYLE_LOCK_END]]",
         "visual_style_description": lambda *args, **kwargs: "",
@@ -120,8 +122,17 @@ def load_helpers():
         "HOOK_WINDOW_SEC": 28.0,
         "HOOK_PUNCHIN_MIN_DUR": 6.8,
         "HOOK_START_TRIM_MIN_EXTRA": 0.6,
-        "HOOK_START_TRIM_SECONDS": 0.4,
-        "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
+        "HOOK_START_TRIM_SECONDS": 0.30,
+        "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.4",
+        "INTRO_PLAN_VERSION": "floating-intro-6p5-7p3-target7-no-freeze-v87.4",
+        "INTRO_CLIP_TARGET_SECONDS": 7.0,
+        "INTRO_CLIP_MIN_SECONDS": 6.5,
+        "INTRO_CLIP_MAX_SECONDS": 7.3,
+        "INTRO_SHORT_VIDEO_THRESHOLD_SEC": 420.0,
+        "INTRO_SHORT_VIDEO_MAX_SHARE": 0.38,
+        "INTRO_SHORT_MIN_CLIPS": 5,
+        "INTRO_MIN_CLIPS": 8,
+        "INTRO_MAX_CLIPS": 11,
         "MAX_ALIGNMENT_PAD_SECONDS": 1.5,
         "FFMPEG_BIN": shutil.which("ffmpeg") or "ffmpeg",
         "FFMPEG_CLEAN_META_VIDEO": [],
@@ -404,7 +415,7 @@ def test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir):
         cast_mode="PROTAGONIST",
     )
     assert default_plan["enabled"] is False and default_plan["requested"] is False, default_plan
-    assert default_plan["start_trim"] == 0.4, default_plan
+    assert default_plan["start_trim"] == 0.3, default_plan
 
     enabled_plan = ns["build_hook_punchin_plan"](
         segments, 0.0, 8.0, source_duration=8.7, target_duration=8.0,
@@ -493,9 +504,9 @@ def test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir):
     assert veo_duration is not None and abs(veo_duration - 8.0) < 0.001, veo_duration
     assert runner.commands and all("-filter_complex" not in command for command in runner.commands)
     assert all("-vf" in command for command in runner.commands)
-    assert any("hook_punchin=disabled" in row and "start_trim=0.400s" in row for row in captured.rows), captured.rows
+    assert any("hook_punchin=disabled" in row and "start_trim=0.300s" in row for row in captured.rows), captured.rows
     assert any("delta=0.000s" in row for row in captured.rows), captured.rows
-    assert any("start_trim=0.400s" in row for row in captured.rows), captured.rows
+    assert any("start_trim=0.300s" in row for row in captured.rows), captured.rows
 
 
 def test_quic_cli_flags_and_logs(ns):
@@ -591,9 +602,187 @@ def test_filename_truncation_removes_hanging_connectors(ns):
 
 
 
+
+def test_v874_intro_7s_planner_and_no_freeze_real_ffmpeg(ns, temp_dir):
+    plan = ns["plan_floating_intro"]([], 40.0)
+    durations = plan["clip_durations"]
+    assert plan["version"] == ns["INTRO_PLAN_VERSION"]
+    assert len(durations) >= 5
+    assert all(6.5 <= float(value) <= 7.3 for value in durations), durations
+    assert all(abs(float(value) - 7.0) <= 0.3 for value in durations), durations
+    assert abs(sum(durations) - plan["intro_end_time"]) <= 0.001
+
+    segments = [{
+        "start": 0.0, "end": 7.7,
+        "words": [
+            {"start": 0.10, "end": 0.60, "word": "The"},
+            {"start": 0.80, "end": 1.50, "word": "soldier"},
+            {"start": 2.80, "end": 3.40, "word": "moves"},
+            {"start": 4.00, "end": 4.80, "word": "forward."},
+        ],
+    }]
+    hook_trim = ns["build_hook_punchin_plan"](
+        segments, 0.0, 7.0, source_duration=7.85, target_duration=7.0,
+        cast_mode="PROTAGONIST",
+    )
+    assert hook_trim["start_trim"] == 0.3, hook_trim
+    short_source = ns["build_hook_punchin_plan"](
+        segments, 0.0, 8.0, source_duration=7.85, target_duration=8.0,
+        cast_mode="PROTAGONIST",
+    )
+    assert short_source["start_trim"] == 0.0, short_source
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise AssertionError("FFmpeg/FFprobe are required for V87.4 no-freeze regression")
+
+    raw_intro = temp_dir / "veo_raw_7p85_intro.mp4"
+    raw_insert = temp_dir / "veo_raw_7p85_insert.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=7.85",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-t", "7.85", str(raw_intro),
+    ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    shutil.copy2(raw_intro, raw_insert)
+
+    def probe_duration(path):
+        value = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        ], text=True, stderr=subprocess.PIPE).strip()
+        return float(value)
+
+    def valid_video(path):
+        return pathlib.Path(path).is_file() and pathlib.Path(path).stat().st_size > 10000 and probe_duration(path) > 0
+
+    class RecordingSubprocess:
+        PIPE = subprocess.PIPE
+        DEVNULL = subprocess.DEVNULL
+        def __init__(self):
+            self.commands = []
+        def run(self, command, **kwargs):
+            self.commands.append([str(part) for part in command])
+            return subprocess.run(command, **kwargs)
+
+    runner = RecordingSubprocess()
+    captured = CaptureLog()
+    ns["subprocess"] = runner
+    ns["get_duration"] = probe_duration
+    ns["is_valid_video"] = valid_video
+    ns["has_audio_stream"] = lambda path: False
+    ns["log"] = captured
+
+    assert ns["normalize_intro_clip_duration"](
+        raw_intro, 8.0, narration_segments=segments, clip_start=0.0,
+        cast_mode="PROTAGONIST", visual_prompt="CAST=PROTAGONIST",
+    )
+    intro_actual = probe_duration(raw_intro)
+    assert abs(intro_actual - 8.0) <= 0.04, intro_actual
+    assert runner.commands
+    intro_filter = " ".join(runner.commands[0])
+    assert "tpad=stop_mode=clone" not in intro_filter, intro_filter
+    assert "setpts=PTS*" in intro_filter, intro_filter
+
+    output_insert = temp_dir / "veo_mastered_8p0_insert.mp4"
+    assert ns["master_main_video_insert"](
+        raw_insert, output_insert, 8.0, narration_segments=segments,
+        clip_start=0.0, cast_mode="PROTAGONIST", visual_prompt="CAST=PROTAGONIST",
+    )
+    insert_actual = probe_duration(output_insert)
+    assert abs(insert_actual - 8.0) <= 0.04, insert_actual
+    insert_commands = runner.commands[1:]
+    assert insert_commands
+    insert_filter = " ".join(insert_commands[0])
+    assert "tpad=stop_mode=clone" not in insert_filter, insert_filter
+    assert "setpts=PTS*" in insert_filter, insert_filter
+    assert all("tpad=stop_mode=clone" not in " ".join(command) for command in runner.commands)
+    assert any("pts_stretch=1.0" in row or "pts_stretch=1.01" in row or "pts_stretch=1.02" in row for row in captured.rows), captured.rows
+
+
+def test_v874_callouts_require_hard_fact_anchors(ns):
+    segments = [
+        {"start": 10.0, "end": 16.0, "text": "Февраль 1943 года стал переломным моментом."},
+        {"start": 42.0, "end": 48.0, "text": "91 тысяча солдат участвовала в операции."},
+        {"start": 78.0, "end": 84.0, "text": "Сталинград стал важным местом сражения."},
+    ]
+    accepted_rows = [
+        {"type": "date", "title": "Февраль 1943 года", "subtitle": "в глубокой древности", "start_sec": 11.0, "duration_sec": 3.5},
+        {"type": "stat", "title": "91 тысяча солдат", "subtitle": "участники операции", "start_sec": 43.0, "duration_sec": 3.5},
+        {"type": "location", "title": "Сталинград", "subtitle": "на восточном фронте", "start_sec": 79.0, "duration_sec": 3.5},
+    ]
+    captured = CaptureLog()
+    ns["log"] = captured
+    ns["call_text_api"] = lambda prompt: json.dumps({"cards": accepted_rows}, ensure_ascii=False)
+    result = ns["plan_programmatic_callouts"](segments, 180.0, "ru", "hard-anchor accepted")
+    assert [row["type"] for row in result] == ["date", "stat", "location"], result
+    assert result[0]["subtitle"] == "", "A dangling preposition must not survive as a card subtitle"
+
+    descriptive_rows = [
+        {"type": "stat", "title": "Муравьи — инженеры", "subtitle": "", "start_sec": 10.0, "duration_sec": 3.5},
+        {"type": "stat", "title": "Существа меньше рисового зерна", "subtitle": "", "start_sec": 40.0, "duration_sec": 3.5},
+        {"type": "stat", "title": "Несколько метров ниже поверхности", "subtitle": "", "start_sec": 70.0, "duration_sec": 3.5},
+        {"type": "chapter", "title": "Первые города", "subtitle": "", "start_sec": 100.0, "duration_sec": 3.5},
+        {"type": "date", "title": "Давно, в начале истории", "subtitle": "", "start_sec": 130.0, "duration_sec": 3.5},
+        {"type": "location", "title": "Подземные гнёзда", "subtitle": "", "start_sec": 150.0, "duration_sec": 3.5},
+    ]
+    ns["call_text_api"] = lambda prompt: json.dumps({"cards": descriptive_rows}, ensure_ascii=False)
+    dropped = ns["plan_programmatic_callouts"](
+        [
+            {"start": 10.0, "end": 15.0, "text": "Муравьи — инженеры."},
+            {"start": 40.0, "end": 45.0, "text": "Существа меньше рисового зерна."},
+            {"start": 70.0, "end": 75.0, "text": "Несколько метров ниже поверхности."},
+            {"start": 100.0, "end": 105.0, "text": "Первые города возникли давно."},
+            {"start": 130.0, "end": 135.0, "text": "Давно, в начале истории."},
+            {"start": 150.0, "end": 155.0, "text": "Подземные гнёзда уходят вглубь."},
+        ],
+        200.0, "ru", "descriptive should have zero callouts",
+    )
+    assert dropped == [], dropped
+    assert any("stat_no_digit=3" in row for row in captured.rows), captured.rows
+    assert any("date_no_anchor=1" in row for row in captured.rows), captured.rows
+    assert any("invalid_type=1" in row for row in captured.rows), captured.rows
+
+    ns["call_text_api"] = lambda prompt: json.dumps({"cards": [
+        {"type": "location", "title": "Сталинград", "subtitle": "в", "start_sec": 10.0, "duration_sec": 3.5}
+    ]}, ensure_ascii=False)
+    duplicate = ns["plan_programmatic_callouts"](
+        [{"start": 10.0, "end": 14.0, "text": "Сталинград"}],
+        60.0, "ru", "subtitle duplicate",
+    )
+    assert duplicate == [], duplicate
+    assert any("subtitle_duplicate=1" in row for row in captured.rows), captured.rows
+
+
+def test_v874_prompt_sanitizer_midas_and_gemini(ns):
+    source_prompt = "16:9 split-screen video contrasting neural nodes with an ant colony"
+    cleaned = ns["_sanitize_flow_prompt_composition"](source_prompt)
+    lowered = cleaned.casefold()
+    for forbidden in ("split-screen", "split screen", "side-by-side", "diptych", "triptych", "collage", "two panels"):
+        assert forbidden not in lowered, (forbidden, cleaned)
+    assert "one single continuous unified camera frame" in lowered
+    assert "[Prompt Sanitizer]" in SOURCE
+    assert "_sanitize_flow_prompt_composition(prompt)" in SOURCE
+    assert "NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage" in SOURCE
+
+    none_prompt = "CAST=NONE | soil surface and subsurface ant tunnels\nNO FACE\nSURFACE\nNEGATIVE PROMPT: no people, no faces"
+    assert ns["_find_positive_living_match"](none_prompt) is None
+    ns["_scene_subject_text"] = lambda value: str(value or "")
+    has_subject, reason = ns["scene_has_living_subject"](
+        {"prompt": none_prompt}, none_prompt, {}, None,
+    )
+    assert not has_subject and "FACE" not in reason.upper(), reason
+    portrait = ns["_find_positive_living_match"]("weathered face of a soldier")
+    assert portrait is not None and portrait.group(0).casefold() == "face", portrait
+    assert ns["_find_positive_living_match"]("close-up of a soldier's face") is not None
+    assert "gemini-2.5-flash-lite" not in SOURCE
+    model_match = re.search(r"GEMINI_TEXT_MODELS\s*=\s*\[([\s\S]*?)\]", SOURCE)
+    assert model_match and "gemini-2.5-flash-lite" not in model_match.group(1)
+
+
+
 def main():
     ns = load_helpers()
-    with tempfile.TemporaryDirectory(prefix="flow-v87-2-tests-") as work:
+    with tempfile.TemporaryDirectory(prefix="flow-v87-4-tests-") as work:
         temp_dir = pathlib.Path(work)
         test_callout_grounding_and_number_flexions(ns)
         test_dynamic_width_and_real_ffmpeg_overlay(ns, temp_dir)
@@ -605,7 +794,10 @@ def main():
         test_video_reference_prompt_and_audience_meta_cast(ns)
         test_midas_full_cast_none_prompt_and_real_horse(ns)
         test_filename_truncation_removes_hanging_connectors(ns)
-    print("V87.3 isolated regression suite (V84-V87.2 preserved): PASS")
+        test_v874_intro_7s_planner_and_no_freeze_real_ffmpeg(ns, temp_dir)
+        test_v874_callouts_require_hard_fact_anchors(ns)
+        test_v874_prompt_sanitizer_midas_and_gemini(ns)
+    print("V87.4 isolated regression suite (V84-V87.3 preserved): PASS")
 
 
 if __name__ == "__main__":
