@@ -1041,7 +1041,7 @@ _AUDIENCE_META_NARRATION_PATTERN = re.compile(
     r"\bstay\s+(?:with\s+us|tuned|here)\b|"
     r"\bsubscribe\b|\bsubscribers?\b|\bcomment\s+below\b|"
     r"\b(?:viewers|commenters|listeners)\b|"
-    r"\b(?:which\s+city|what\s+city|where)\s+(?:are\s+you\s+)?(?:watching|listening)\s+from\b|"
+    r"\b(?:(?:which|what)\s+city\s+(?:(?:are\s+you|you(?:'re| are))\s+)?(?:watching|listening)\s+from|where\s+(?:are\s+you\s+)?(?:watching|listening)\s+from)\b|"
     r"\bwatching\s+from\s+(?:which|what)\s+city\b|"
     r"привет(?:\s+(?:всем|друзья|дорогие))?|добро\s+пожаловать|"
     r"если\s+вы\s+(?:совсем\s+)?новеньк\w*|если\s+вы\s+здесь\s+впервые|"
