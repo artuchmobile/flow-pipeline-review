@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import pathlib
 import re
+import uuid
 from typing import Any
 from pathlib import Path
 
@@ -182,6 +184,135 @@ def test_flow_fallback_download_card_anchor(ns):
     assert "remember_download" in {n.id for n in ast.walk(wait_download) if isinstance(n, ast.Name)}
     assert "click_started_at" in {n.id for n in ast.walk(wait_download) if isinstance(n, ast.Name)}
     assert "Target card anchor lost on fallback; refusing to download unverified/stale media" in SOURCE
+
+    # Exercise the actual resolver/click guard against a mock Playwright page.
+    controller_ast = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.ClassDef) and node.name == "FlowController"
+    )
+    required_methods = {
+        "_flow_scan_download_media_candidates",
+        "_capture_flow_download_target",
+        "_resolve_verified_flow_download_target",
+        "_click_verified_download_item",
+    }
+    extracted_methods = [
+        node for node in controller_ast.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in required_methods
+    ]
+    assert {node.name for node in extracted_methods} == required_methods
+    mock_controller_ast = ast.ClassDef(
+        name="MockFlowController",
+        bases=[],
+        keywords=[],
+        body=extracted_methods,
+        decorator_list=[],
+    )
+    mock_ns = dict(ns)
+    mock_ns.update({
+        "uuid": uuid,
+        "FlowTechnicalError": RuntimeError,
+        "log": type("MockLog", (), {
+            "debug": staticmethod(lambda *_a, **_k: None),
+            "error": staticmethod(lambda *_a, **_k: None),
+            "info": staticmethod(lambda *_a, **_k: None),
+        })(),
+    })
+    exec(
+        compile(ast.Module(body=[mock_controller_ast], type_ignores=[]), "mock_flow_controller.py", "exec"),
+        mock_ns,
+    )
+    MockFlowController = mock_ns["MockFlowController"]
+
+    class MockCard:
+        def __init__(self, src, asset_id):
+            self.src = src
+            self.asset_id = asset_id
+            self.token = None
+            self.visible = True
+
+    class MockLocator:
+        def __init__(self, page, cards):
+            self.page = page
+            self.cards = list(cards)
+
+        async def count(self):
+            return len(self.cards)
+
+        async def is_visible(self):
+            return len(self.cards) == 1 and self.cards[0].visible
+
+        def nth(self, index):
+            return MockLocator(self.page, [self.cards[index]])
+
+        async def evaluate(self, *_args, **_kwargs):
+            raise AssertionError("Unexpected DOM evaluation in isolated resolver test")
+
+    class MockPage:
+        MEDIA_SELECTOR = "video[src], img.thumbnail[src], img[src]"
+
+        def __init__(self, cards):
+            self.cards = list(cards)
+
+        def locator(self, selector):
+            if selector == self.MEDIA_SELECTOR:
+                return MockLocator(self, [card for card in self.cards if card.visible])
+            match = re.fullmatch(r'\[data-flow-v875-target-anchor="([^"]+)"\]', selector)
+            if match:
+                token = match.group(1)
+                return MockLocator(self, [
+                    card for card in self.cards if card.visible and card.token == token
+                ])
+            raise AssertionError(f"Unexpected selector in isolated resolver test: {selector}")
+
+    class MockMenuItem:
+        def __init__(self):
+            self.clicked = False
+
+        async def click(self, timeout=None):
+            self.clicked = True
+
+    async def exercise_mock_dom():
+        old_card = MockCard("old_ants_clip", "old_ants_asset")
+        new_card = MockCard("new_trench_clip", "new_trench_asset")
+        page = MockPage([old_card, new_card])
+        controller = MockFlowController()
+        controller.page = page
+        controller._flow_download_target = None
+        baseline = {"old_ants_clip", "src:old_ants_clip", "asset:old_ants_asset"}
+
+        # Pin the new generation, then simulate Flow rebuilding the DOM and dropping
+        # its token. The resolver must locate the same unique new src+asset pair.
+        await controller._capture_flow_download_target(
+            MockLocator(page, [new_card]), baseline, "video"
+        )
+        new_card.token = None
+        menu_item = MockMenuItem()
+        await controller._click_verified_download_item(menu_item)
+        assert menu_item.clicked, "720p/original click was not routed through the verified target"
+        assert old_card.token is None
+        assert new_card.token is not None
+
+        # If the new card disappears and only the old project's baseline card remains,
+        # the same click guard must throw before the menu item is clicked.
+        page.cards = [old_card]
+        stale_menu_item = MockMenuItem()
+        try:
+            await controller._click_verified_download_item(stale_menu_item)
+        except RuntimeError as exc:
+            assert "Target card anchor lost on fallback" in str(exc)
+        else:
+            raise AssertionError("A stale baseline card was accepted after target anchor loss")
+        assert stale_menu_item.clicked is False
+
+    async def async_card_identity(self, locator, anchor_token=None):
+        card = locator.cards[0]
+        if anchor_token:
+            card.token = anchor_token
+        return {"src": card.src, "asset_id": card.asset_id}
+
+    MockFlowController._flow_card_identity = async_card_identity
+    asyncio.run(exercise_mock_dom())
 
 
 def test_per_profile_quic_counter_and_task_budget(ns):
