@@ -233,12 +233,12 @@ def test_callout_grounding_and_number_flexions(ns):
     # Small timing deviations are clamped/shifted rather than discarded.
     ns["call_text_api"] = lambda prompt: json.dumps({
         "cards": [{
-            "type": "chapter", "title": "сердце", "subtitle": "",
+            "type": "stat", "title": "4 камеры", "subtitle": "",
             "start_sec": 2.5, "duration_sec": 2.5,
         }]
     }, ensure_ascii=False)
     shifted = ns["plan_programmatic_callouts"](
-        [{"start": 0.0, "end": 6.0, "text": "Работа сердца начинается с первого сокращения."}],
+        [{"start": 0.0, "end": 6.0, "text": "У сердца есть четыре камеры, которые работают согласованно."}],
         60.0, "ru", "time clamp",
     )
     assert len(shifted) == 1 and shifted[0]["start_sec"] == 3.0
