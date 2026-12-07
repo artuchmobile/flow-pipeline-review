@@ -14205,11 +14205,25 @@ async def generate_flow_with_failover(
             # Preserve the QUIC count by profile. A new profile receives its own
             # complete DISABLED -> ENABLED -> DEFAULT -> DISABLED cycle.
             profile_name_for_quic = str(profile.get("name", "unknown"))
-            profile_quic_toggle_attempts_used[profile_name_for_quic] = min(
-                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
-                _flow_profile_quic_toggle_count(profile_quic_toggle_attempts_used, profile_name_for_quic)
-                + max(0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)),
+            previous_profile_quic_count = _flow_profile_quic_toggle_count(
+                profile_quic_toggle_attempts_used, profile_name_for_quic
             )
+            controller_quic_count = max(
+                0, int(getattr(controller, "_flow_quic_toggle_attempts_used", 0) or 0)
+            )
+            if kind != "image":
+                # Video counters accumulate across retry/controller instances for this profile.
+                profile_quic_toggle_attempts_used[profile_name_for_quic] = min(
+                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                    previous_profile_quic_count + controller_quic_count,
+                )
+            else:
+                # Image's QUIC reserve is restarted per profile inside the global 12-attempt cap;
+                # retain the greatest observed local toggle index without borrowing another profile's count.
+                profile_quic_toggle_attempts_used[profile_name_for_quic] = max(
+                    previous_profile_quic_count,
+                    min(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)), controller_quic_count),
+                )
 
         await asyncio.sleep(1)
 
