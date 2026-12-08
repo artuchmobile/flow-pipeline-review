@@ -11918,46 +11918,54 @@ class FlowController:
         return f"modal_buttons={buttons!r}; sidebar_footer_btn_text={footer!r}"
 
     async def _flow_upload_file_via_button(self, target, file_path: Path, input_scope=None) -> None:
-        """Click a verified upload action and feed its file chooser without leaving Windows dialogs open."""
+        """Serialize only the Windows chooser interaction; file transfer resumes outside the lock."""
+        chooser_info = None
+        chooser_error = None
+        closed_dialog = False
         async with FLOW_FILE_DIALOG_LOCK:
             try:
                 async with self.page.expect_file_chooser(timeout=8_000) as chooser_info:
                     await target.click(timeout=5_000)
             except PlaywrightTimeoutError as exc:
+                chooser_error = exc
+                # This is the only fallback that touches a native Windows dialog.
+                # Close it while holding the lock, then let the other worker proceed.
                 closed_dialog = self._close_native_file_dialog_if_open()
-                upload_input = await self._find_image_upload_input(
-                    scope=input_scope if input_scope is not None else self.page
-                )
-                if closed_dialog and upload_input is not None:
-                    try:
-                        await upload_input.set_input_files(str(file_path), timeout=10_000)
-                        log.warning(
-                            "[Flow Reference] Системное окно закрыто; файл передан через input: %s",
-                            file_path.name,
-                        )
-                        return
-                    except Exception as fallback_exc:
-                        raise FlowTechnicalError(
-                            f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
-                        ) from fallback_exc
-                raise FlowTechnicalError(
-                    "Кнопка загрузки обнаружена и нажата, но Playwright не перехватил file chooser; "
-                    "резервный input недоступен."
-                ) from exc
             except Exception as exc:
                 raise FlowTechnicalError(
                     f"Не удалось открыть выбор файла Flow для {file_path.name}: {exc}"
                 ) from exc
-    
-            try:
-                chooser = await chooser_info.value
-                await chooser.set_files(str(file_path), timeout=10_000)
-                await asyncio.sleep(0.45)
-                log.info("[Flow Reference] Файл передан через Upload media: %s", file_path.name)
-            except Exception as exc:
-                raise FlowTechnicalError(
-                    f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
-                ) from exc
+
+        if chooser_error is not None:
+            upload_input = await self._find_image_upload_input(
+                scope=input_scope if input_scope is not None else self.page
+            )
+            if closed_dialog and upload_input is not None:
+                try:
+                    await upload_input.set_input_files(str(file_path), timeout=10_000)
+                    log.warning(
+                        "[Flow Reference] Системное окно закрыто; файл передан через input: %s",
+                        file_path.name,
+                    )
+                    return
+                except Exception as fallback_exc:
+                    raise FlowTechnicalError(
+                        f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
+                    ) from fallback_exc
+            raise FlowTechnicalError(
+                "Кнопка загрузки обнаружена и нажата, но Playwright не перехватил file chooser; "
+                "резервный input недоступен."
+            ) from chooser_error
+
+        try:
+            chooser = await chooser_info.value
+            await chooser.set_files(str(file_path), timeout=10_000)
+            await asyncio.sleep(0.45)
+            log.info("[Flow Reference] Файл передан через Upload media: %s", file_path.name)
+        except Exception as exc:
+            raise FlowTechnicalError(
+                f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
+            ) from exc
 
     async def _click_upload_action(self, file_path: Path) -> None:
         """Upload a reference through the Insert dialog or the page-level sidebar footer."""
