@@ -90,7 +90,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"
+PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -136,7 +136,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v9-setting-era-lock-concrete-subjects-anti-metaphor"
+SCENE_PLAN_VERSION = "contextual-action-priority-v10-cast-none-environment-guard-location-lock-literal-visuals"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -936,7 +936,7 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
     Do not trust a generic style marker that may belong to stale/conflicting text.
     Replace only our own bounded lock and preserve scene/safety/language/audio content.
     """
-    base = str(prompt or "").strip()
+    base = enforce_story_literal_visual_rules(str(prompt or "").strip())
     base = re.sub(
         rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
         "\n\n", base, flags=re.IGNORECASE | re.DOTALL,
@@ -4810,6 +4810,278 @@ def apply_setting_era_prompt_lock(prompt: str, setting_era_lock: str = "") -> st
     ).strip()
 
 
+LOCATION_REFERENCE_DIR_NAME = "location_references"
+LOCATION_BIBLE_VERSION = 1
+LOCATION_REFERENCE_MIN_SCENES = 4
+LOCATION_REFERENCE_MAX_COUNT = 2
+STORY_LITERAL_VISUAL_RULE_MARKER = "V88.2 LITERAL VISUAL SEMANTICS:"
+LOCATION_PROMPT_LOCK_MARKER = "V88.2 LOCATION LOCK:"
+SETTING_TEXT_LANGUAGE_MARKER = "SETTING-BASED VISIBLE TEXT LANGUAGE:"
+
+
+def enforce_story_literal_visual_rules(prompt: str, scene_text: str = "") -> str:
+    """Prevent figurative narration from becoming unrelated literal objects or pitch-black faces."""
+    base = str(prompt or "").strip()
+    if STORY_LITERAL_VISUAL_RULE_MARKER.casefold() in base.casefold():
+        return base
+    scene = re.sub(r"\s+", " ", str(scene_text or "")).strip()
+    rules = (
+        f"{STORY_LITERAL_VISUAL_RULE_MARKER}\n"
+        "- Interpret comparisons/metaphors as narration about the real subject, not instructions to add a second literal object. "
+        "Phrases such as 'thin as a thread', 'like a beast', 'like a bird on a bone', or 'a tall figure grew' must resolve to the actual "
+        "person, animal, emotion, physical action or event. Never substitute a hanging thread, unrelated animal, bird, stone monolith, "
+        "statue or abstract black shape for a real character.\n"
+        "- When a person is the subject, depict a recognizable real human body and face with the narrated age, posture, emotion and action; "
+        "do not turn a person into a vague floating silhouette or inanimate object.\n"
+        "- NATURAL FACE SHADOW: a hat brim, hood, doorway or dim light may cast a natural soft half-shadow, but a visible face must retain "
+        "readable contours: forehead, eye sockets/eyes, nose, cheeks, mouth, jaw and chin, with realistic ambient shadow detail. NEVER replace "
+        "the face with a flat pitch-black fill, opaque black patch, featureless oval, #000000 mask or black void. Complete darkness is allowed "
+        "only when the story explicitly requires the face to be fully obscured."
+    )
+    if scene:
+        rules += f"\n- CURRENT SCENE SUBJECT (resolve figurative wording literally): {scene[:500]}"
+    return f"{base}\n\n{rules}".strip()
+
+
+def resolve_setting_text_language(setting_context: Any, story_text: str = "") -> str | None:
+    """Infer diegetic writing language from the story setting, never from narration language."""
+    context = setting_context if isinstance(setting_context, dict) else {}
+    keys = ("country", "country_name", "nation", "setting_country", "region", "setting",
+            "location", "place", "geography", "historical_context")
+    setting_blob = " ".join(str(context.get(key, "") or "") for key in keys)
+    story_blob = str(story_text or "")
+    mappings = (
+        ("es", r"\b(?:mexic(?:o|an|ana)|méxico|mexicano|mexicana|oaxaca|yucat[aá]n|guadalajara|ciudad de m[eé]xico|spain|spanish|españa|español|argentina|chile|colombia|per[uú]|cuba)\b"),
+        ("pl", r"\b(?:poland|polish|polska|polski|warsaw|warszawa|krak[oó]w|wroc[lł]aw|gda[nń]sk|poznan|pozna[nń])\b"),
+        ("en", r"\b(?:united states|u\.?s\.?a?\.?|america|american|new york|california|texas|arizona|montana|wyoming|alaska|chicago|los angeles|united kingdom|england|scotland|wales|ireland|canada|australia)\b"),
+        ("fr", r"\b(?:france|french|paris|lyon|marseille|québec|quebec)\b"),
+        ("de", r"\b(?:germany|german|deutschland|berlin|munich|münchen|hamburg|austria|österreich)\b"),
+        ("it", r"\b(?:italy|italian|italia|rome|roma|sicily|sicilia)\b"),
+        ("pt", r"\b(?:portugal|portuguese|brazil|brazilian|brasil|s[aã]o paulo|rio de janeiro)\b"),
+        ("ja", r"\b(?:japan|japanese|tokyo|kyoto|osaka|nihon|nippon)\b"),
+    )
+    for source in (setting_blob, story_blob):
+        for language, pattern in mappings:
+            if re.search(pattern, source, flags=re.IGNORECASE):
+                return language
+    return None
+
+
+def apply_setting_text_language_rule(prompt: str, setting_context: Any, story_text: str = "") -> str:
+    """Use country-specific visible writing when known; otherwise require no readable in-scene text."""
+    base = str(prompt or "").strip()
+    for marker in (SETTING_TEXT_LANGUAGE_MARKER, "VISIBLE SCENE TEXT LANGUAGE:"):
+        match = re.search(re.escape(marker), base, flags=re.IGNORECASE)
+        if match:
+            base = base[:match.start()].rstrip()
+    language = resolve_setting_text_language(setting_context, story_text)
+    names = {"es": "Spanish", "pl": "Polish", "en": "English", "fr": "French",
+             "de": "German", "it": "Italian", "pt": "Portuguese", "ja": "Japanese"}
+    if language:
+        name = names[language]
+        rule = (
+            f"{SETTING_TEXT_LANGUAGE_MARKER} {name}\n"
+            f"- Determine physical writing from the story's country/setting: use natural {name} only when readable wording is essential. "
+            "Never force the narration language onto the depicted world. Do not add Cyrillic/Russian writing to a non-Russian setting "
+            "unless the story explicitly establishes it. If lettering is not essential or exact spelling is uncertain, leave the surface "
+            "blank or non-legible. No invented words, pseudo-letters, captions, subtitles, logos or graphic overlays."
+        )
+    else:
+        rule = (
+            f"{SETTING_TEXT_LANGUAGE_MARKER} UNRESOLVED — NO READABLE WRITING\n"
+            "- Do not guess and do not use the narration language as a substitute. Keep signs, labels, documents, screens and all physical "
+            "writing blank, turned away, out of frame or non-legible."
+        )
+    return f"{base}\n\n{rule}".strip()
+
+
+def _location_alias_values(location: dict[str, Any]) -> list[str]:
+    raw = [str(location.get("name", "") or "")]
+    aliases = location.get("aliases", [])
+    if isinstance(aliases, str):
+        aliases = re.split(r"[;,|]", aliases)
+    if isinstance(aliases, list):
+        raw.extend(str(value or "") for value in aliases)
+    result, seen = [], set()
+    for value in raw:
+        clean = re.sub(r"\s+", " ", value).strip(" .,:;")
+        if clean and len(clean) >= 3 and clean.casefold() not in seen:
+            seen.add(clean.casefold())
+            result.append(clean)
+    return result
+
+
+def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> str:
+    """Find a canonical location only when its specific name/alias occurs in this scene."""
+    bible = location_bible if isinstance(location_bible, dict) else {}
+    entries = bible.get("locations", []) if isinstance(bible.get("locations", []), list) else []
+    scene = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
+    normalized = re.sub(r"\s+", " ", scene).casefold()
+    for entry in entries[:LOCATION_REFERENCE_MAX_COUNT]:
+        if not isinstance(entry, dict):
+            continue
+        matched = False
+        for alias in _location_alias_values(entry):
+            try:
+                matched = _alias_count(scene, alias) > 0
+            except Exception:
+                matched = re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", normalized, re.I) is not None
+            if matched:
+                break
+        if not matched:
+            continue
+        lock = str(entry.get("location_lock", "") or "").strip()
+        if not lock:
+            lock = "; ".join(str(entry.get(key, "") or "").strip() for key in
+                             ("architecture", "materials", "lighting", "palette", "environment_details")
+                             if str(entry.get(key, "") or "").strip())
+        if lock:
+            return f"{str(entry.get('name', 'Recurring location')).strip()}: {lock[:850]}"
+    return ""
+
+
+def apply_location_prompt_lock(prompt: str, location_bible: dict[str, Any] | None, *context_texts: str) -> str:
+    base = str(prompt or "").strip()
+    if LOCATION_PROMPT_LOCK_MARKER.casefold() in base.casefold():
+        return base
+    lock = location_lock_for_scene(location_bible, *context_texts)
+    if not lock:
+        return base
+    return (f"{base}\n\n{LOCATION_PROMPT_LOCK_MARKER}\n"
+            f"- Preserve this exact recurring place across scenes: {lock}. Keep its architecture, materials, fixed landmarks, "
+            "lighting logic and colour palette consistent; vary only weather/time/light when narration requires it.").strip()
+
+
+def analyze_location_bible(story_text: str, setting_context: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract no more than two source-grounded, recurring physical locations."""
+    story = str(story_text or "").strip()
+    if not story:
+        return {"version": LOCATION_BIBLE_VERSION, "locations": []}
+    prompt = f'''
+Analyze this complete story only for recurring physical locations that materially affect visual continuity.
+Return JSON only: {{"locations":[{{"id":"short_stable_id","name":"canonical place name","aliases":["explicit alternate names"],"architecture":"specific architecture","materials":"surfaces and construction materials","lighting":"characteristic light","palette":"stable colour palette","environment_details":"fixed landmarks and layout","location_lock":"one compact 45-80 word visual continuity lock","reference_prompt":"empty establishing-shot prompt for this exact location, no characters and no writing","country":"country if explicitly established"}}]}}.
+Rules:
+- Return zero, one or two locations only. A location qualifies when it recurs in at least 4 distinct story beats or is an unmistakable key setting revisited repeatedly.
+- Never invent country, architecture, materials, era, lighting or palette. Use only evidence in the story and setting context.
+- Prefer stable physical place identity. Do not include passing streets, rooms or generic nouns as aliases.
+SETTING CONTEXT: {json.dumps(setting_context or {}, ensure_ascii=False)[:2200]}
+STORY:
+{story[:22000]}
+'''.strip()
+    response = call_text_api(prompt)
+    if not response:
+        return {"version": LOCATION_BIBLE_VERSION, "locations": []}
+    match = re.search(r"\{.*\}", str(response), flags=re.DOTALL)
+    try:
+        payload = json.loads(match.group(0) if match else str(response))
+    except Exception:
+        log.warning("[Location Bible] Не удалось разобрать JSON; продолжаю без неподтверждённых локаций.")
+        return {"version": LOCATION_BIBLE_VERSION, "locations": []}
+    raw_locations = payload.get("locations", []) if isinstance(payload, dict) else []
+    cleaned, seen = [], set()
+    if not isinstance(raw_locations, list):
+        raw_locations = []
+    for index, item in enumerate(raw_locations):
+        if not isinstance(item, dict):
+            continue
+        name = re.sub(r"\s+", " ", str(item.get("name", "") or "")).strip()[:100]
+        if not name or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        aliases = item.get("aliases", []) if isinstance(item.get("aliases", []), list) else []
+        entry = {
+            "id": re.sub(r"[^a-z0-9]+", "-", str(item.get("id") or name).casefold()).strip("-")[:48] or f"location-{index + 1}",
+            "name": name, "aliases": [str(v).strip()[:100] for v in aliases if str(v).strip()][:10],
+            "architecture": str(item.get("architecture", "") or "")[:360],
+            "materials": str(item.get("materials", "") or "")[:300],
+            "lighting": str(item.get("lighting", "") or "")[:260],
+            "palette": str(item.get("palette", "") or "")[:220],
+            "environment_details": str(item.get("environment_details", "") or "")[:300],
+            "location_lock": str(item.get("location_lock", "") or "")[:850],
+            "reference_prompt": str(item.get("reference_prompt", "") or "")[:1000],
+            "country": str(item.get("country", "") or "")[:100],
+        }
+        if not entry["location_lock"]:
+            entry["location_lock"] = "; ".join(v for v in
+                (entry["architecture"], entry["materials"], entry["lighting"], entry["palette"],
+                 entry["environment_details"]) if v)[:850]
+        cleaned.append(entry)
+        if len(cleaned) >= LOCATION_REFERENCE_MAX_COUNT:
+            break
+    return {"version": LOCATION_BIBLE_VERSION, "locations": cleaned}
+
+
+def location_reference_filename(location: dict[str, Any]) -> str:
+    payload = {key: location.get(key, "") for key in
+               ("id", "name", "aliases", "architecture", "materials", "lighting", "palette",
+                "environment_details", "location_lock", "reference_prompt", "country")}
+    payload["visual_style_id"] = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    stem = safe_name(str(location.get("id") or location.get("name") or "LOCATION"), "LOCATION", 64)
+    return f"{stem}_{digest[:8]}.jpg"
+
+
+async def ensure_location_reference_images(
+        state: "ProjectState", analysis: dict[str, Any], scene_texts: list[str],
+        manager: FlowAccountManager, playwright,
+) -> list[dict[str, Any]]:
+    """Create/reuse up to two empty establishing references for locations present in four or more scenes."""
+    bible = analysis.get("location_bible", {}) if isinstance(analysis, dict) else {}
+    locations = bible.get("locations", []) if isinstance(bible, dict) else []
+    if not isinstance(locations, list) or not locations:
+        return []
+    references_dir = ensure_directory(state.project_folder / LOCATION_REFERENCE_DIR_NAME)
+    changed, ready = False, []
+    for location in locations[:LOCATION_REFERENCE_MAX_COUNT]:
+        if not isinstance(location, dict):
+            continue
+        aliases = _location_alias_values(location)
+        occurrence_count = sum(1 for scene in (scene_texts or [])
+                               if any(_alias_count(str(scene or ""), alias) > 0 for alias in aliases))
+        location["scene_occurrences"] = occurrence_count
+        if occurrence_count < LOCATION_REFERENCE_MIN_SCENES:
+            log.info("[Location Reference] %s встречается в %s сценах; эталон не создаю.",
+                     location.get("name", "location"), occurrence_count)
+            continue
+        target = references_dir / location_reference_filename(location)
+        raw_existing = str(location.get("reference_image_path", "") or "")
+        existing = Path(raw_existing) if raw_existing else None
+        if existing and is_valid_image(existing):
+            target = existing
+        elif not is_valid_image(target):
+            prompt = str(location.get("reference_prompt", "") or "").strip()
+            if not prompt:
+                prompt = (f"Empty establishing view of {location.get('name', 'the recurring location')}. "
+                          f"{location.get('location_lock', '')} No people and no readable text.")
+            prompt = (f"{visual_style_description('image')}. {prompt}\n\n"
+                      f"CANONICAL LOCATION REFERENCE: {location.get('location_lock', '')}\n"
+                      "Keep exact architecture, materials, fixed layout, lighting character and palette. Empty establishing shot only; "
+                      "no people, no character portraits, no text, logo or watermark.")
+            prompt = enforce_selected_visual_style(apply_youtube_content_safety_rules(prompt, "image"), "image")
+            try:
+                await generate_flow_with_failover(manager, playwright, "image", prompt, target)
+            except Exception:
+                target.unlink(missing_ok=True)
+                log.exception("[Location Reference] Не удалось создать эталон локации %s.", location.get("name"))
+                raise
+            if not is_valid_image(target):
+                raise FlowTechnicalError(f"Flow не создал валидный location reference: {target}")
+        resolved = str(target.resolve())
+        if location.get("reference_image_path") != resolved:
+            location["reference_image_path"] = resolved
+            changed = True
+        location["reference_sha8"] = target.stem.rsplit("_", 1)[-1][:8]
+        ready.append(location)
+    if changed:
+        analysis["location_bible"] = bible
+        state.data["analysis"] = analysis
+        state.save()
+        (state.work_dir / "location_bible.json").write_text(json.dumps(bible, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ready
+
+
+
+
 def _repair_character_bible_json(raw: str) -> dict[str, Any]:
     """Repair common JSON formatting defects and salvage complete character objects."""
     source = str(raw or "").strip().lstrip("\ufeff")
@@ -5934,15 +6206,34 @@ def _scene_character_is_explicitly_visible(
                for alias in _scene_reference_aliases(entry, all_entries))
 
 
-def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Path]:
+
+def location_reference_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> Path | None:
+    bible = location_bible if isinstance(location_bible, dict) else {}
+    locations = bible.get("locations", []) if isinstance(bible.get("locations", []), list) else []
+    scene = _scene_reference_subject_text(*context_texts)
+    for entry in locations[:LOCATION_REFERENCE_MAX_COUNT]:
+        if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
+            continue
+        if not any(_alias_count(scene, alias) > 0 for alias in _location_alias_values(entry)):
+            continue
+        raw = str(entry.get("reference_image_path", "") or "").strip()
+        path = Path(raw) if raw else None
+        if path and is_valid_image(path):
+            return path
+    return None
+
+
+def references_for_scene(bible: dict[str, Any], *context_texts: str, location_bible: dict[str, Any] | None = None) -> list[Path]:
     """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
     entries = bible.get("characters", []) if isinstance(bible, dict) else []
     if not isinstance(entries, list):
         return []
     if cast_mode == "NONE":
-        log.info("[Flow Reference] CAST=NONE; все character refs пропущены.")
-        return []
+        location_path = location_reference_for_scene(location_bible, *context_texts)
+        log.info("[Flow Reference] CAST=NONE; character refs skipped | location=%s",
+                 location_path.name if location_path else "none")
+        return [location_path] if location_path else []
 
     combined = _scene_reference_subject_text(*context_texts)
     detail_only = _is_detail_only_scene(combined)
@@ -6039,7 +6330,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
         hero_is_visible = visible(protagonist_for_scene)
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
-        if path and is_valid_image(path) and (hero_is_visible or cast_mode == "PROTAGONIST"):
+        if path and is_valid_image(path) and hero_is_visible:
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
         elif path and cast_mode == "BOTH" and not hero_is_visible:
@@ -6064,7 +6355,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str) -> list[Pat
     if cast_mode in {"PROTAGONIST", "BOTH"} and not selected:
         omitted.append("no visible protagonist reference found")
 
-    if cast_mode in {"SUPPORTING", "BOTH"}:
+    if cast_mode in {"SUPPORTING", "BOTH", "PROTAGONIST"}:
         for entry in pool:
             name = str(entry.get("name", "unnamed"))
             if entry is protagonist_entry or entry.get("channel_reference_locked"):
@@ -7322,6 +7613,45 @@ def _scene_requires_visible_person(text: str, context_before: str = "", context_
     return False
 
 
+
+def _is_descriptive_environment_scene(text: str, character_bible: dict[str, Any] | None = None) -> bool:
+    """Keep environment/object descriptions empty-cast unless a person visibly acts or speaks."""
+    current = re.sub(r"\s+", " ", _scene_subject_text(str(text or ""))).strip()
+    if not current:
+        return False
+    direct_action = re.search(
+        r"\b(?:walk(?:s|ed|ing)?|run(?:s|ning)?|enter(?:s|ed|ing)?|open(?:s|ed|ing)?|close(?:s|ed|ing)?|"
+        r"look(?:s|ed|ing)?|turn(?:s|ed|ing)?|stand(?:s|ing)?|sat|sit(?:s|ting)?|arriv(?:e|es|ed)|leave(?:s|d|ing)?|"
+        r"take(?:s|n|ing)?|give(?:s|n|ing)?|hold(?:s|ing)?|smil(?:e|es|ed|ing)|said|says|asked|replied|"
+        r"ид[её]т|ш[её]л|шла|вош[её]л|вошла|открыл|открыла|закрыл|закрыла|смотрит|посмотрел|стоял|стояла|"
+        r"сел|села|встал|встала|взял|взяла|передал|передала|сказал|сказала|спросил|ответил|"
+        r"camin(?:a|ó|aba)|entr(?:a|ó)|abri(?:ó|eron)|mir(?:a|ó)|dij(?:o|eron)|szed(?:ł|ła)|wesz(?:edł|ła)|"
+        r"otworzy(?:ł|ła)|powiedział|zapytał)\b",
+        current, flags=re.IGNORECASE,
+    )
+    if direct_action:
+        return False
+    entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and _text_mentions_character(current, entry):
+            return False
+    environment = re.search(
+        r"\b(?:lighthouse|beacon|cliff|coast|shore|mountain|valley|forest|desert|plain|landscape|village|town|city|"
+        r"street|road|bridge|building|house|cabin|hut|interior|room|hall|church|tower|castle|barn|farm|harbour|harbor|"
+        r"ocean|sea|river|lake|rain|snow|fog|storm|weather|clouds?|sunset|sunrise|stone|wall|door|window|table|box|"
+        r"crate|document|letter|tool|machine|маяк|скал[аы]|берег|побережье|гора|долина|лес|пустыня|пейзаж|деревня|"
+        r"город|улица|дорога|мост|здание|дом|хижина|интерьер|комната|зал|церковь|башня|замок|сарай|ферма|гавань|"
+        r"океан|море|река|озеро|дождь|снег|туман|шторм|погода|облака|закат|рассвет|камень|стена|дверь|окно|"
+        r"стол|ящик|документ|письмо|инструмент|механизм|faro|acantilado|costa|montaña|valle|bosque|desierto|"
+        r"paisaje|pueblo|ciudad|calle|carretera|puente|edificio|casa|cabaña|habitación|iglesia|torre|castillo|"
+        r"granero|puerto|océano|mar|río|lago|lluvia|nieve|niebla|tormenta|clima|nubes|atardecer|amanecer|"
+        r"latarnia|klif|wybrzeże|góra|dolina|krajobraz|wieś|miasto|ulica|droga|most|budynek|dom|chata|"
+        r"wnętrze|pokój|kościół|wieża|zamek|stodoła|port|morze|rzeka|jezioro|deszcz|śnieg|mgła|burza|chmury)\b",
+        current, flags=re.IGNORECASE,
+    )
+    return bool(environment)
+
+
 def _infer_scene_cast_mode(
         text: str,
         context_before: str = "",
@@ -7842,7 +8172,9 @@ CLIPS:
                     "[Scene Plan] Clip %s: audience-meta narration -> CAST=NONE environmental cutaway.",
                     clip_number,
                 )
-            elif mode == "NONE" and not empty_character_bible and _scene_requires_visible_person(current, "", "", character_bible):
+            elif (mode == "NONE" and not empty_character_bible
+                  and _scene_requires_visible_person(current, "", "", character_bible)
+                  and not _is_descriptive_environment_scene(current, character_bible)):
                 corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
                 log.warning(
                     "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
@@ -15099,6 +15431,7 @@ class ProjectState:
             "analysis": {
                 "characters": {},
                 "context": {},
+                "location_bible": {"version": LOCATION_BIBLE_VERSION, "locations": []},
                 "done": False,
             },
             "intro": {
@@ -22334,7 +22667,7 @@ def archive_and_reset_for_language_change(state: ProjectState, new_lang: str) ->
 
 
 PROJECT_DONE_MARKER = ".flow_pipeline_done.json"
-THUMBNAIL_DELIVERY_VERSION = 6
+THUMBNAIL_DELIVERY_VERSION = 7
 
 
 def _preview_visual_quality_score(path: Path) -> float:
@@ -23459,6 +23792,14 @@ async def process_project(
         if not setting_era_lock:
             setting_era_lock = build_setting_era_lock(analysis.get("context", {}), text_content)
         analysis["setting_era_lock"] = setting_era_lock
+        location_source_hash = str(analysis.get("location_bible_source_sha256", "") or "")
+        if (location_source_hash != story_source_sha256
+                or not isinstance(analysis.get("location_bible"), dict)
+                or int(analysis.get("location_bible", {}).get("version", 0) or 0) != LOCATION_BIBLE_VERSION):
+            analysis["location_bible"] = analyze_location_bible(text_content, analysis.get("context", {}))
+            analysis["location_bible_source_sha256"] = story_source_sha256
+            log.info("[Location Bible] Выделено ключевых локаций: %s",
+                     len(analysis["location_bible"].get("locations", [])))
         state.data["analysis"] = analysis
         state.save()
 
