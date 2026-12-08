@@ -4066,12 +4066,15 @@ def level_and_join_tts_chunks(
     for index, duration in enumerate(durations):
         label = f"tts{index}"
         fade_out_start = max(0.0, duration - 0.012)
+        boundary_tail = (
+            f"apad=pad_dur={pause:.3f}" if index < len(paths) - 1 else "anull"
+        )
         filters.append(
             f"[{index}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=mono,"
             "loudnorm=I=-18:TP=-2:LRA=7:linear=true,"
             "afade=t=in:st=0:d=0.008,"
             f"afade=t=out:st={fade_out_start:.6f}:d=0.012,"
-            f"apad=pad_dur={pause:.3f}[{label}]"
+            f"{boundary_tail}[{label}]"
         )
         labels.append(f"[{label}]")
     filters.append("".join(labels) + f"concat=n={len(paths)}:v=0:a=1[aout]")
