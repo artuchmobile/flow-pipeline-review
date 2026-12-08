@@ -150,7 +150,7 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
             "LOCATION_REFERENCE_MAX_COUNT": 2,
             "LOCATION_REFERENCE_MIN_SCENES": 4,
             "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
-            "_scene_cast_mode": _simple_scene_cast,
+            "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
             "_scene_reference_subject_text": lambda *texts: " ".join(
                 re.sub(r"\bCAST\s*=\s*(?:NONE|PROTAGONIST|SUPPORTING|BOTH)\b", " ", str(t), flags=re.I)
                 for t in texts
