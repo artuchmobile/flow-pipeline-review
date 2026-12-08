@@ -10038,7 +10038,8 @@ def get_parallel_flow_window_geometry(
 
 def get_flow_worker_download_dir(worker_id: int | str, root: str | Path | None = None) -> Path:
     """Resolve an isolated CDP download directory for one parallel browser worker."""
-    worker_index = int(str(worker_id).upper().replace("W", ""))
+    worker_label = str(worker_id).upper().strip()
+    worker_index = int(worker_label[1:]) - 1 if worker_label.startswith("W") else int(worker_label)
     if worker_index not in {0, 1}:
         raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
     base = Path(root) if root is not None else Path(__file__).resolve().parent / "_flow_work"
