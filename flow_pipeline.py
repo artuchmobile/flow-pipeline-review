@@ -21641,6 +21641,74 @@ async def build_intro(
             "[Intro Reference] Найден эталон канала для интро: %s; он прикрепляется только к кадрам CAST=PROTAGONIST/BOTH.",
             intro_hero_path.name)
 
+    parallel_pool = getattr(manager, "parallel_worker_pool", None)
+    if parallel_pool is not None and FLOW_PARALLEL_WORKERS == 2:
+        intro_jobs: list[dict[str, Any]] = []
+        for shot_index, shot in enumerate(intro["prompts"], start=1):
+            raw_target = state.media_dir / f"intro_raw_{shot_index:02d}.mp4"
+            clip_target = state.media_dir / f"intro_clip_{shot_index:02d}.mp4"
+            # A valid raw file or a valid already-mastered/unmastered clip is reusable.
+            # Only genuinely missing source media is sent to the concurrent raw queue.
+            if is_valid_video(raw_target) or is_valid_video(clip_target):
+                continue
+            cast_mode = str(shot.get("cast", "NONE") or "NONE").strip().upper()
+            if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
+                cast_mode = "NONE"
+            shot_references: list[Path] = []
+            if cast_mode != "NONE":
+                shot_references = references_for_scene(
+                    intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", ""))
+                )
+            if intro_hero_path and cast_mode == "PROTAGONIST":
+                hero_key = str(intro_hero_path.resolve()).casefold()
+                if not any(str(path.resolve()).casefold() == hero_key for path in shot_references):
+                    shot_references.insert(0, intro_hero_path)
+            hero_key = str(intro_hero_path.resolve()).casefold() if intro_hero_path else ""
+            hero_attached = bool(
+                hero_key and any(str(path.resolve()).casefold() == hero_key for path in shot_references)
+            )
+            generation_prompt = str(shot.get("prompt", "")).strip()
+            if hero_attached:
+                generation_prompt += (
+                    "\n\nINTRO PROTAGONIST ETALON: The attached channel image is the identity reference for the central narrator/main protagonist only. "
+                    "Preserve their recognizable face/head shape, hair, eyes, age and body proportions. Match the etalon's deliberately near-white stylized skin colour, not a realistic peach/beige complexion. "
+                    "It is not a composition reference: follow this shot's action, framing, setting and camera direction. Wardrobe may change only when the story explicitly requires it; "
+                    "otherwise use the selected reference outfit as the default. Do not insert the protagonist into a shot whose cast is marked NONE."
+                )
+            generation_prompt = apply_visible_text_language_rule(
+                apply_youtube_content_safety_rules(generation_prompt, "video"), target_lang
+            )
+            generation_prompt = enforce_selected_visual_style(generation_prompt, "video")
+            generation_prompt = enforce_flow_ambience_only_audio(generation_prompt)
+            if hero_attached:
+                generation_prompt = append_channel_hero_skin_lock(generation_prompt, intro_hero_entry, "video")
+            generation_prompt = enforce_single_shot_multi_reference_prompt(
+                generation_prompt, len(shot_references),
+            )
+            generation_prompt = enforce_flow_intro_silent_visual_policy(generation_prompt)
+            intro_jobs.append({
+                "key": f"intro:{shot_index}",
+                "kind": "video",
+                "prompt": generation_prompt,
+                "target_file": raw_target,
+                "reference_images": shot_references,
+                "setting_era_lock": intro_setting_era_lock,
+            })
+        if intro_jobs:
+            log.info(
+                "[Parallel Flow] Интро: параллельно запрашиваю %s недостающих raw-клипов; "
+                "мастеринг и порядок 1..N остаются последовательными.", len(intro_jobs),
+            )
+            intro_results = await parallel_pool.generate(intro_jobs)
+            for intro_job in intro_jobs:
+                result = intro_results.get(intro_job["key"], {})
+                if result.get("ok"):
+                    log.info("[Parallel Flow] Raw intro готов: %s (%s).",
+                             Path(intro_job["target_file"]).name, result.get("worker", "?"))
+                else:
+                    log.warning("[Parallel Flow] Raw intro %s не получен заранее; сохранён штатный sequential fallback.",
+                                Path(intro_job["target_file"]).name)
+
     for idx, shot in enumerate(intro["prompts"], start=1):
         raw_path = state.media_dir / f"intro_raw_{idx:02d}.mp4"
         clip_path = state.media_dir / f"intro_clip_{idx:02d}.mp4"
