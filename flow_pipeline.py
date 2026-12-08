@@ -3686,7 +3686,7 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
         "contents": [{
             "parts": [{
                 "text": text,
-                "speech_metadata": {
+                "speechMetadata": {
                     "style": "VOICE DELIVERY ANCHOR V88.2: calm measured documentary narration; medium-slow steady pace; consistent timbre, pitch, microphone distance, articulation and perceived loudness across every chunk. Use even sentence emphasis and natural breaths at punctuation, with no theatrical crescendos, whispers, emotional swings, sudden acceleration, volume jumps or added sounds. Speak the supplied transcript verbatim and preserve every word.",
                 },
             }]
