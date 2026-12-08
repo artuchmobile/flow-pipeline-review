@@ -4914,10 +4914,20 @@ def resolve_setting_text_language(setting_context: Any, story_text: str = "") ->
 def apply_setting_text_language_rule(prompt: str, setting_context: Any, story_text: str = "") -> str:
     """Use country-specific visible writing when known; otherwise require no readable in-scene text."""
     base = str(prompt or "").strip()
-    for marker in (SETTING_TEXT_LANGUAGE_MARKER, "VISIBLE SCENE TEXT LANGUAGE:"):
-        match = re.search(re.escape(marker), base, flags=re.IGNORECASE)
-        if match:
+    # Remove only the previous generated locale block. Keep subsequent prompt sections
+    # (e.g. full-bleed framing and identity locks) intact when this helper is applied twice.
+    locale_end_marker = "END V88.2 SETTING TEXT LANGUAGE"
+    match = re.search(re.escape(SETTING_TEXT_LANGUAGE_MARKER), base, flags=re.IGNORECASE)
+    if match:
+        end = re.search(re.escape(locale_end_marker), base[match.end():], flags=re.IGNORECASE)
+        if end:
+            remove_end = match.end() + end.end()
+            base = (base[:match.start()] + base[remove_end:]).strip()
+        else:
             base = base[:match.start()].rstrip()
+    legacy_match = re.search(r"VISIBLE SCENE TEXT LANGUAGE:", base, flags=re.IGNORECASE)
+    if legacy_match:
+        base = base[:legacy_match.start()].rstrip()
     language = resolve_setting_text_language(setting_context, story_text)
     names = {"es": "Spanish", "pl": "Polish", "en": "English", "fr": "French",
              "de": "German", "it": "Italian", "pt": "Portuguese", "ja": "Japanese"}
@@ -4936,7 +4946,7 @@ def apply_setting_text_language_rule(prompt: str, setting_context: Any, story_te
             "- Do not guess and do not use the narration language as a substitute. Keep signs, labels, documents, screens and all physical "
             "writing blank, turned away, out of frame or non-legible."
         )
-    return f"{base}\n\n{rule}".strip()
+    return f"{base}\n\n{rule}\n{locale_end_marker}".strip()
 
 
 def _location_alias_values(location: dict[str, Any]) -> list[str]:
