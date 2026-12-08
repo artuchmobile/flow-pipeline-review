@@ -128,12 +128,20 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
     }
     disconnect_text = ast.get_source_segment(SOURCE, methods["disconnect"]) or ""
     chooser_text = ast.get_source_segment(SOURCE, methods["_flow_upload_file_via_button"]) or ""
+    click_upload_text = ast.get_source_segment(SOURCE, methods["_click_upload_action"]) or ""
     connect_text = ast.get_source_segment(SOURCE, methods["connect"]) or ""
     submit_text = ast.get_source_segment(SOURCE, methods["generate_start"]) or ""
     move_window = _function("move_profile_window_to_target")
     move_window_text = ast.get_source_segment(SOURCE, move_window) or ""
     assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
     assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
+    click_upload_lock_node = next(
+        node for node in ast.walk(methods["_click_upload_action"])
+        if isinstance(node, ast.AsyncWith)
+        and "FLOW_FILE_DIALOG_LOCK" in (ast.get_source_segment(SOURCE, node.items[0].context_expr) or "")
+    )
+    click_upload_lock_text = ast.get_source_segment(SOURCE, click_upload_lock_node) or ""
+    assert "_close_native_file_dialog_if_open" in click_upload_lock_text
     chooser_lock_node = next(
         node for node in ast.walk(methods["_flow_upload_file_via_button"])
         if isinstance(node, ast.AsyncWith)
