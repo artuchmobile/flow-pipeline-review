@@ -21336,7 +21336,7 @@ class ParallelFlowWorkerPool:
     """Two independent browser workers that prefetch raw media only.
 
     Image QA, mastering, timeline ordering, final stitching, and the single-threaded
-    MiDaS render remain in the existing sequential process_project path.
+    MiDaS render remain in their established sequential pipeline stages.
     """
 
     def __init__(self, manager: FlowAccountManager, playwright):
