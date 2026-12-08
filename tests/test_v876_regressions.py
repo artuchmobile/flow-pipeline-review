@@ -142,6 +142,7 @@ def test_sidebar_footer_fallback_closes_modal_uploads_and_reopens_picker():
     method = _controller_method("_click_upload_action")
     namespace = {
         "Path": Path,
+        "FLOW_FILE_DIALOG_LOCK": asyncio.Lock(),
         "asyncio": type("ImmediateAsyncio", (), {
             "sleep": staticmethod(_immediate_sleep),
         })(),
