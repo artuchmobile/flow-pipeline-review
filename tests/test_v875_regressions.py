@@ -96,6 +96,7 @@ def load_helpers():
         "call_text_api": lambda _prompt: "Empty muddy WWI trench floor in winter 1915 Belgium.",
         "_sanitize_empty_bible_generated_prompt": lambda prompt, *_args, **_kwargs: prompt,
         "apply_visible_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
+        "apply_setting_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
         "apply_location_prompt_lock": lambda prompt, *_args, **_kwargs: prompt,
         "enforce_story_literal_visual_rules": lambda prompt, *_args, **_kwargs: prompt,
         "apply_youtube_content_safety_rules": lambda prompt, *_args, **_kwargs: prompt,
