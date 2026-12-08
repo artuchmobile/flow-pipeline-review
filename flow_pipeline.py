@@ -8936,6 +8936,11 @@ class FlowAccountManager:
         if not self.profiles:
             raise RuntimeError("Не включён ни один Flow profile в FLOW_PROFILES.")
         self.startup_profile = str(startup_profile).strip() if startup_profile else None
+        self._parallel_shared = {
+            "startup_profile_pending": bool(self.startup_profile),
+            "round_number": 1,
+            "index": 0,
+        }
         self.startup_profile_pending = bool(self.startup_profile)
         # Per-round usage survives Chrome reopen and Python restart. It prevents a
         # profile that just used its 20-image/10-video quota from being reselected
@@ -8952,6 +8957,11 @@ class FlowAccountManager:
         }
         self.index = 0
         self.lock = asyncio.Lock()
+        self.parallel_worker_id: str | None = None
+        self.busy_profiles: set[str] = set()
+        self.busy_cdp_ports: set[int] = set()
+        self.profile_lease_owners: dict[str, str] = {}
+        self.cdp_port_lease_owners: dict[int, str] = {}
         self.active_profile_name: str | None = None
         self.active_controller = None
         self.current_project_state = None
@@ -8963,6 +8973,88 @@ class FlowAccountManager:
         self.last_project_stop_reason: str | None = None
         self.last_quota_kind: str | None = None
         self._load_persistent_session_usage()
+
+    @property
+    def startup_profile_pending(self) -> bool:
+        return bool(self._parallel_shared["startup_profile_pending"])
+
+    @startup_profile_pending.setter
+    def startup_profile_pending(self, value: bool) -> None:
+        self._parallel_shared["startup_profile_pending"] = bool(value)
+
+    @property
+    def round_number(self) -> int:
+        return int(self._parallel_shared["round_number"])
+
+    @round_number.setter
+    def round_number(self, value: int) -> None:
+        self._parallel_shared["round_number"] = max(1, int(value))
+
+    @property
+    def index(self) -> int:
+        return int(self._parallel_shared["index"])
+
+    @index.setter
+    def index(self, value: int) -> None:
+        self._parallel_shared["index"] = int(value)
+
+    def clone_for_worker(self, worker_id: str) -> "FlowAccountManager":
+        """Share quotas/leases/order while keeping each browser controller worker-local."""
+        worker_id = str(worker_id).upper()
+        if worker_id not in {"W1", "W2"}:
+            raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone.parallel_worker_id = worker_id
+        clone.active_profile_name = None
+        clone.active_controller = None
+        clone.last_project_stop_reason = None
+        clone.last_quota_kind = None
+        return clone
+
+    def _profile_lease_available(self, profile: dict[str, Any]) -> bool:
+        if self.parallel_worker_id is None:
+            return True
+        name = str(profile["name"])
+        port = int(profile["port"])
+        worker_id = self.parallel_worker_id
+        return (
+            self.profile_lease_owners.get(name) in {None, worker_id}
+            and self.cdp_port_lease_owners.get(port) in {None, worker_id}
+        )
+
+    def _acquire_profile_lease(self, profile: dict[str, Any]) -> bool:
+        if self.parallel_worker_id is None:
+            return True
+        return _try_acquire_profile_lease(
+            str(profile["name"]), int(profile["port"]), self.parallel_worker_id,
+            self.busy_profiles, self.busy_cdp_ports,
+            self.profile_lease_owners, self.cdp_port_lease_owners,
+        )
+
+    def release_profile_lease(self, profile: dict[str, Any] | None = None) -> bool:
+        profile = profile or (
+            self.profile_by_name(self.active_profile_name) if self.active_profile_name else None
+        )
+        if profile is None or self.parallel_worker_id is None:
+            return False
+        return _release_profile_lease(
+            str(profile["name"]), int(profile["port"]), self.parallel_worker_id,
+            self.busy_profiles, self.busy_cdp_ports,
+            self.profile_lease_owners, self.cdp_port_lease_owners,
+        )
+
+    def worker_has_selectable_profile(self, kind: str, include_other_worker_leases: bool = False) -> bool:
+        now = time.time()
+        for profile in self.profiles:
+            state = self.states[profile["name"]]
+            if not self.can_do(profile, kind) or state.status not in {"READY", "WORKING"}:
+                continue
+            if state.paused_until > now:
+                continue
+            if include_other_worker_leases or self._profile_lease_available(profile):
+                return True
+        return False
 
     def _invalidate_chrome_snapshot_cache(self) -> None:
         self._chrome_snapshot_cache_at = 0.0
@@ -9197,6 +9289,8 @@ class FlowAccountManager:
                 continue
             if state.status not in {"READY", "WORKING"}:
                 continue
+            if not self._profile_lease_available(profile):
+                continue
             if kind and not self.can_do(profile, kind):
                 continue
             # Each media type consumes its own allowance. A profile that has
@@ -9230,7 +9324,12 @@ class FlowAccountManager:
                         and not self.media_quota_reached(self.active_profile_name, kind)
                         and active_state.paused_until <= now
                         and active_state.status in {"READY", "WORKING"}
+                        and self._profile_lease_available(active)
                 ):
+                    if not self._acquire_profile_lease(active):
+                        raise _FlowProfilesTemporarilyBusy(
+                            f"Flow profile/CDP lease is held by another worker: {active['name']}:{active['port']}"
+                        )
                     active_state.status = "WORKING"
                     return active
 
@@ -9243,6 +9342,19 @@ class FlowAccountManager:
 
             candidates = self.available_profiles(kind)
             if not candidates:
+                # Never reset the shared round or close a Chrome process leased by W1/W2.
+                other_worker_busy = [
+                    p for p in self.profiles
+                    if self.can_do(p, kind)
+                    and self.states[p["name"]].paused_until <= now
+                    and self.states[p["name"]].status in {"READY", "WORKING"}
+                    and not self._profile_lease_available(p)
+                ] if self.parallel_worker_id is not None else []
+                if other_worker_busy:
+                    raise _FlowProfilesTemporarilyBusy(
+                        f"Profiles for {kind} are leased by another worker: "
+                        + ", ".join(str(p["name"]) for p in other_worker_busy)
+                    )
                 # Reset a round only after every currently eligible account has
                 # consumed its cycle quota. Never reset just because one profile's
                 # Chrome process restarted or the saved scene prefers that profile.
@@ -9381,6 +9493,10 @@ class FlowAccountManager:
                     )
 
             self.refresh_browser_session_identity(chosen, process_snapshot)
+            if not self._acquire_profile_lease(chosen):
+                raise _FlowProfilesTemporarilyBusy(
+                    f"Flow profile/CDP lease was acquired by another worker: {chosen['name']}:{chosen['port']}"
+                )
             self.active_profile_name = chosen["name"]
             self.states[chosen["name"]].status = "WORKING"
             return chosen
@@ -9953,6 +10069,43 @@ FLOW_WORKER_CONTEXT = contextvars.ContextVar("flow_worker_id", default=None)
 FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
 FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
 FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
+
+class _FlowProfilesTemporarilyBusy(RuntimeError):
+    """Eligible Flow profiles are currently leased by the other worker."""
+
+
+def _try_acquire_profile_lease(
+        profile_name: str, port: int, worker_id: str,
+        busy_profiles: set[str], busy_ports: set[int],
+        profile_owners: dict[str, str], port_owners: dict[int, str],
+) -> bool:
+    name = str(profile_name)
+    cdp_port = int(port)
+    owner = profile_owners.get(name)
+    port_owner = port_owners.get(cdp_port)
+    if (owner is not None and owner != worker_id) or (port_owner is not None and port_owner != worker_id):
+        return False
+    profile_owners[name] = worker_id
+    port_owners[cdp_port] = worker_id
+    busy_profiles.add(name)
+    busy_ports.add(cdp_port)
+    return True
+
+
+def _release_profile_lease(
+        profile_name: str, port: int, worker_id: str,
+        busy_profiles: set[str], busy_ports: set[int],
+        profile_owners: dict[str, str], port_owners: dict[int, str],
+) -> bool:
+    name = str(profile_name)
+    cdp_port = int(port)
+    if profile_owners.get(name) != worker_id or port_owners.get(cdp_port) != worker_id:
+        return False
+    profile_owners.pop(name, None)
+    port_owners.pop(cdp_port, None)
+    busy_profiles.discard(name)
+    busy_ports.discard(cdp_port)
+    return True
 
 def get_flow_window_position() -> tuple[int, int]:
     """Return configured Chrome coordinates; on Windows use work area without taskbar."""
