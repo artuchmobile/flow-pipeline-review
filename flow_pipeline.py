@@ -10107,6 +10107,23 @@ def _release_profile_lease(
     busy_ports.discard(cdp_port)
     return True
 
+def _get_flow_work_area() -> tuple[int, int, int, int]:
+    """Return the desktop work area excluding the Windows taskbar when possible."""
+    if os.name == "nt":
+        try:
+            class _WorkerRect(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+            rect = _WorkerRect()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                return rect.left, rect.top, rect.right, rect.bottom
+            user32 = ctypes.windll.user32
+            return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+        except Exception:
+            pass
+    return 0, 0, 1920, 1080
+
+
 def get_flow_window_position() -> tuple[int, int]:
     """Return configured Chrome coordinates; on Windows use work area without taskbar."""
     if str(FLOW_WINDOW_OFFSCREEN_MODE).strip().casefold() != "bottom_right" or os.name != "nt":
@@ -10195,12 +10212,19 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
 
     port = int(profile["port"])
     proxy_port = get_flow_proxy_port(profile)
-    window_x, window_y = get_flow_window_position()
+    worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper()
+    if FLOW_PARALLEL_WORKERS == 2 and worker_id in {"W1", "W2"}:
+        window_x, window_y, window_width, window_height, window_mode = get_parallel_flow_window_geometry(
+            0 if worker_id == "W1" else 1, _get_flow_work_area(),
+        )
+    else:
+        window_x, window_y = get_flow_window_position()
+        window_width, window_height, window_mode = FLOW_WINDOW_WIDTH, FLOW_WINDOW_HEIGHT, FLOW_WINDOW_OFFSCREEN_MODE
     cmd = [
         str(CHROME_PATH),
         f"--user-data-dir={user_data_dir}",
         f"--remote-debugging-port={port}",
-        f"--window-size={FLOW_WINDOW_WIDTH},{FLOW_WINDOW_HEIGHT}",
+        f"--window-size={window_width},{window_height}",
         f"--window-position={window_x},{window_y}",
         # Always start into a fresh window; the controller navigates that
         # existing tab to Flow and selects a current project dynamically.
@@ -10224,9 +10248,9 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
         proxy_port or "system",
         window_x,
         window_y,
-        FLOW_WINDOW_WIDTH,
-        FLOW_WINDOW_HEIGHT,
-        FLOW_WINDOW_OFFSCREEN_MODE,
+        window_width,
+        window_height,
+        window_mode,
     )
     log.info(
         "[Chrome QUIC] Профиль %s запускается в режиме %s%s.",
@@ -10252,8 +10276,10 @@ def wait_for_cdp(port: int, timeout: int = 30) -> bool:
     return False
 
 
-def move_profile_window_to_target(port: int) -> None:
-    if os.name != "nt" or not MOVE_WINDOW_WHEN_SWITCHING:
+def move_profile_window_to_target(port: int, worker_id: str | None = None) -> None:
+    parallel_worker_id = str(worker_id or FLOW_WORKER_CONTEXT.get() or "").upper()
+    parallel_mode = FLOW_PARALLEL_WORKERS == 2 and parallel_worker_id in {"W1", "W2"}
+    if os.name != "nt" or (not MOVE_WINDOW_WHEN_SWITCHING and not parallel_mode):
         return
 
     try:
@@ -10276,15 +10302,16 @@ def move_profile_window_to_target(port: int) -> None:
 
         user32.EnumWindows(EnumWindowsProc(callback), 0)
 
-        target_x, target_y = get_flow_window_position()
+        if parallel_mode:
+            target_x, target_y, target_width, target_height, _mode = get_parallel_flow_window_geometry(
+                0 if parallel_worker_id == "W1" else 1, _get_flow_work_area(),
+            )
+        else:
+            target_x, target_y = get_flow_window_position()
+            target_width, target_height = FLOW_WINDOW_WIDTH, FLOW_WINDOW_HEIGHT
         for hwnd in windows:
             user32.MoveWindow(
-                hwnd,
-                target_x,
-                target_y,
-                FLOW_WINDOW_WIDTH,
-                FLOW_WINDOW_HEIGHT,
-                True,
+                hwnd, target_x, target_y, target_width, target_height, True,
             )
             try:
                 user32.SetForegroundWindow(hwnd)
@@ -10406,6 +10433,8 @@ class FlowController:
         self.browser = None
         self.page = None
         self.profile = None
+        self.worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper() or None
+        self.download_cdp_session = None
         self._last_prompt_attempts = 0
         # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
         # If the same card returns, let the normal retry/profile failover handle it.
@@ -10494,6 +10523,8 @@ class FlowController:
         restore_url: str | None = None, cdp_timeout: int = 35,
     ) -> None:
         self.account_manager._invalidate_chrome_snapshot_cache()
+        self.profile = profile
+        self.worker_id = str(FLOW_WORKER_CONTEXT.get() or self.worker_id or "").upper() or None
         port = int(profile["port"])
         profile_name = profile["name"]
         user_data_dir = profile["user_data_dir"]
@@ -10527,6 +10558,17 @@ class FlowController:
 
         self.profile = profile
         self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
+        if self.worker_id and FLOW_PARALLEL_WORKERS == 2:
+            try:
+                download_dir = get_flow_worker_download_dir(self.worker_id)
+                self.download_cdp_session = await self.browser.new_browser_cdp_session()
+                await self.download_cdp_session.send("Browser.setDownloadBehavior", {
+                    "behavior": "allow", "downloadPath": str(download_dir), "eventsEnabled": True,
+                })
+                log.info("[Flow Download] Worker download directory=%s", download_dir)
+            except Exception as download_exc:
+                log.warning("[Flow Download] Не удалось задать изолированную папку для %s: %s",
+                            self.worker_id, str(download_exc)[:180])
         context = self.browser.contexts[0]
 
         # A QUIC recovery restart should return to the exact project URL that
@@ -10570,7 +10612,7 @@ class FlowController:
                 )
             await asyncio.sleep(2)
             await self.check_for_block_or_quota()
-            move_profile_window_to_target(port)
+            move_profile_window_to_target(port, self.worker_id)
             log.info("[Chrome] Восстановлена исходная вкладка Flow: %s", self.page.url)
             return
 
@@ -10638,31 +10680,42 @@ class FlowController:
 
         await asyncio.sleep(2)
         await self.check_for_block_or_quota()
-        move_profile_window_to_target(port)
+        move_profile_window_to_target(port, self.worker_id)
 
     async def disconnect(self, close_chrome: bool = False) -> int:
         profile = self.profile
         browser = self.browser
+        cdp_session = self.download_cdp_session
         stopped_processes = 0
 
         self.browser = None
         self.page = None
         self.profile = None
+        self.download_cdp_session = None
 
-        # Detach Playwright/CDP before touching Chrome processes or Local State.
-        if browser is not None:
-            try:
-                await browser.close()
-            except Exception:
-                pass
-            self.account_manager._invalidate_chrome_snapshot_cache()
+        try:
+            if cdp_session is not None:
+                try:
+                    await cdp_session.detach()
+                except Exception:
+                    pass
+            # Detach Playwright/CDP before touching Chrome processes or Local State.
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+                self.account_manager._invalidate_chrome_snapshot_cache()
 
-        if close_chrome and profile is not None:
-            stopped_processes = int(
-                await asyncio.to_thread(close_chrome_profile_process, profile) or 0
-            )
-            self.account_manager._invalidate_chrome_snapshot_cache()
-        return stopped_processes
+            if close_chrome and profile is not None:
+                stopped_processes = int(
+                    await asyncio.to_thread(close_chrome_profile_process, profile) or 0
+                )
+                self.account_manager._invalidate_chrome_snapshot_cache()
+            return stopped_processes
+        finally:
+            if profile is not None:
+                self.account_manager.release_profile_lease(profile)
 
     async def body_text(self) -> str:
         try:
