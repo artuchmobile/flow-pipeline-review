@@ -8420,6 +8420,7 @@ def generate_image_prompt(
         target_lang: str = "ru",
         defer_character_locks: bool = False,
         setting_era_lock: str = "",
+        location_bible: dict[str, Any] | None = None,
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
