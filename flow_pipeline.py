@@ -26181,18 +26181,16 @@ async def process_project(
                 "then a concise transparent creator note stating that the script, editing, and visual adaptation "
                 "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
                 "Return only the description text. "
-                f"TITLE: {title[:240]}\\nOPENING: {story_body_for_delivery[:1200]}"
+                f"TITLE: {title[:240]}\nOPENING: {story_body_for_delivery[:1200]}"
             )
             if description_text or youtube_chapters:
                 description_path = final_render_dir / "YouTube_Description.txt"
                 final_description = append_youtube_chapters_block(description_text or "", youtube_chapters)
-                description_path.write_text(final_description.rstrip() + "\\n", encoding="utf-8")
+                description_path.write_text(final_description.rstrip() + "\n", encoding="utf-8")
                 log.info("[Story Delivery] YouTube description saved: %s | chapters=%s",
                          description_path, len(youtube_chapters))
         except Exception as description_exc:
             log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
-            log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
-
         # Character references and character_bible are internal production assets, not deliverables.
         # Remove stale copies from previous pipeline versions, without touching source-project assets.
         stale_bible = final_render_dir / "character_bible.json"
