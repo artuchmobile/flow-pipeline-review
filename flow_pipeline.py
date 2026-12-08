@@ -24009,6 +24009,133 @@ async def process_project(
             "[Media Batching] Phase 1 video scenes=%s | Phase 2 image scenes=%s | timeline indices remain 1..%s",
             len(video_batch_indices), len(image_batch_indices), len(state.data["main_clips"]),
         )
+        parallel_prefetched_images: set[int] = set()
+        parallel_pool = getattr(manager, "parallel_worker_pool", None)
+        if parallel_pool is not None and FLOW_PARALLEL_WORKERS == 2:
+            parallel_jobs: list[dict[str, Any]] = []
+            # Prepare only missing raw video files. Mastering remains in the existing
+            # sequential video branch, after these source files have been downloaded.
+            for scene_index in video_batch_indices:
+                scene_record = state.data["main_clips"][scene_index]
+                raw_video_target = Path(str(scene_record.get("video_insert_raw_path") or (
+                    state.media_dir / f"scene_{scene_index + 1:04d}_raw.mp4"
+                )))
+                if is_valid_video(raw_video_target):
+                    continue
+                scene_plan_video = str(scene_record.get("plan") or (
+                    state.data.get("scene_plan", [""])[scene_index]
+                    if scene_index < len(state.data.get("scene_plan", [])) else ""
+                ))
+                style_lead = visual_style_description("video")
+                video_prompt = (
+                    f"SETTING ERA LOCK: {setting_era_lock}\n{SETTING_ERA_PROMPT_RULES}\n\n"
+                    f"VISUAL MEDIUM FIRST: {style_lead}. "
+                    "Keep this exact visual style strictly from the first frame to the last. "
+                    "No talking head, no lip motion, no dialogue. "
+                    "Show natural, restrained cinematic motion (character posture, glance, subtle gesture, environment, weather, light, or physical action) matching ONLY this narration beat; "
+                    "no text, logo or watermark.\n\n"
+                    f"{visual_style_rules('video')}\n\n"
+                    "NARRATION BEAT:\n" + str(scene_record.get("text", ""))
+                    + (f"\n\nSCENE DIRECTION:\n{scene_plan_video}" if scene_plan_video else "")
+                )
+                video_prompt = enforce_selected_visual_style(
+                    enforce_flow_intro_silent_visual_policy(
+                        enforce_flow_ambience_only_audio(
+                            apply_visible_text_language_rule(
+                                apply_youtube_content_safety_rules(video_prompt, "video"), project_lang
+                            )
+                        )
+                    ), "video"
+                )
+                video_cast_mode = _scene_cast_mode(scene_plan_video)
+                video_references = references_for_scene(
+                    character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt
+                ) if video_cast_mode else []
+                video_prompt = enforce_single_shot_multi_reference_prompt(video_prompt, len(video_references))
+                parallel_jobs.append({
+                    "key": f"scene-video:{scene_index}", "kind": "video",
+                    "prompt": video_prompt, "target_file": raw_video_target,
+                    "reference_images": video_references, "setting_era_lock": setting_era_lock,
+                })
+
+            # Prepare prompts and references serially, then let W1/W2 generate only
+            # missing JPG source media. Image QA/content-safety checks remain below.
+            for scene_index in image_batch_indices:
+                scene_record = state.data["main_clips"][scene_index]
+                image_target = Path(str(scene_record.get("image_path") or (
+                    state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
+                )))
+                if is_valid_image(image_target):
+                    continue
+                scene_prompt_plan = (
+                    state.data.get("scene_plan", [""])[scene_index]
+                    if scene_index < len(state.data.get("scene_plan", [])) else ""
+                )
+                saved_prompt = str(scene_record.get("prompt", "") or "")
+                saved_prompt_lower = saved_prompt.casefold()
+                if any(marker in saved_prompt_lower for marker in (
+                    "video shot", "camera movement", "continuous realistic motion", "controlled camera movement"
+                )):
+                    scene_record["prompt"] = ""
+                else:
+                    cleaned_prompt = strip_character_identity_lock_sections(saved_prompt)
+                    if cleaned_prompt != saved_prompt:
+                        scene_record["prompt"] = cleaned_prompt
+                if not str(scene_record.get("prompt", "") or "").strip():
+                    scene_start = float(scene_record["start"])
+                    scene_end = float(scene_record["end"])
+                    before_text = get_text_for_timeslot(segments, max(0, scene_start - 40), scene_start)
+                    after_text = get_text_for_timeslot(segments, scene_end, min(audio_duration, scene_end + 40))
+                    scene_record["prompt"] = await asyncio.to_thread(
+                        generate_image_prompt,
+                        scene_index, str(scene_record.get("text", "")), before_text, after_text,
+                        scene_prompt_plan, chars, ctx,
+                        target_lang=project_lang, setting_era_lock=setting_era_lock,
+                    )
+                    state.save()
+                base_prompt = apply_visible_text_language_rule(
+                    apply_youtube_content_safety_rules(str(scene_record["prompt"]), "image"), project_lang
+                )
+                generation_prompt = make_full_color_edge_to_edge_prompt(base_prompt)
+                generation_prompt = apply_visible_text_language_rule(generation_prompt, project_lang)
+                cast_mode = _scene_cast_mode(scene_prompt_plan)
+                scene_references = references_for_scene(
+                    analysis.get("character_bible", {}),
+                    f"CAST={cast_mode}" if cast_mode else "",
+                    scene_record.get("prompt", ""),
+                )
+                if cast_mode == "NONE":
+                    generation_prompt = (
+                        generation_prompt
+                        + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
+                        "Illustrate only the scene's meaningful objects, setting, POV details, or visual metaphor."
+                    )
+                else:
+                    generation_prompt = add_reference_usage_instruction(
+                        generation_prompt, analysis.get("character_bible", {}), scene_references
+                    )
+                parallel_jobs.append({
+                    "key": f"scene-image:{scene_index}", "kind": "image",
+                    "prompt": generation_prompt, "target_file": image_target,
+                    "reference_images": scene_references, "setting_era_lock": setting_era_lock,
+                })
+            if parallel_jobs:
+                log.info(
+                    "[Parallel Flow] Основной этап: сырая генерация %s недостающих видео и JPG; "
+                    "QA, мастеринг, MiDaS и итоговая склейка остаются последовательными.",
+                    len(parallel_jobs),
+                )
+                parallel_results = await parallel_pool.generate(parallel_jobs)
+                for scene_index in image_batch_indices:
+                    result = parallel_results.get(f"scene-image:{scene_index}", {})
+                    image_path_for_result = Path(str(state.data["main_clips"][scene_index].get("image_path", "")))
+                    if result.get("ok") and is_valid_image(image_path_for_result):
+                        parallel_prefetched_images.add(scene_index)
+                log.info(
+                    "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
+                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs),
+                )
+
         while generation_position < len(generation_order):
             if generation_position >= video_batch_count and not image_phase_sorted:
                 generation_order[video_batch_count:] = sorted(set(generation_order[video_batch_count:]))
@@ -24464,16 +24591,24 @@ async def process_project(
                 generation_failure_reason = ""
                 generated_issues: list[str] = []
                 try:
-                    await generate_flow_with_failover(
-                        manager,
-                        playwright,
-                        "image",
-                        generation_prompt,
-                        image_path,
-                        preferred_account=record.get("account") or None,
-                        reference_images=scene_reference_images,
-                        setting_era_lock=setting_era_lock,
+                    prefetched_ok = (
+                        idx in parallel_prefetched_images
+                        and is_valid_image(image_path)
+                        and not existing_quality_issues
                     )
+                    if prefetched_ok:
+                        log.info("[Parallel Flow] Scene %s uses prefetched JPG; QA stays in sequential loop.", idx + 1)
+                    else:
+                        await generate_flow_with_failover(
+                            manager,
+                            playwright,
+                            "image",
+                            generation_prompt,
+                            image_path,
+                            preferred_account=record.get("account") or None,
+                            reference_images=scene_reference_images,
+                            setting_era_lock=setting_era_lock,
+                        )
 
                     generated_issues = image_quality_issues(image_path, project_style)
                     if generated_issues and _only_side_seam_issues(generated_issues):
