@@ -23377,7 +23377,7 @@ def copy_original_preview(folder: Path, output_dir: Path) -> Path | None:
     source = find_project_preview(folder)
     if source is None:
         log.warning(
-            "[Preview] В исходной папке не найдено оригинальное превью по имени/формату; будут сохранены два новых превью.")
+            "[Preview] В исходной папке не найдено оригинальное превью по имени/формату; будут созданы три новые A/B-обложки.")
         return None
     destination = output_dir / f"Preview_Original{source.suffix.casefold()}"
     try:
@@ -26324,7 +26324,7 @@ async def process_project(
         if state.data.get(
                 "thumbnail_delivery_version") != THUMBNAIL_DELIVERY_VERSION or thumbnail_manifest_needs_refresh:
             # Old thumbnails were generated without the current hero etalon mapping.
-            # Remove only the two known generated thumbnail files so they are recreated
+            # Remove only known generated thumbnail files so all three A/B variants are recreated
             # with the selected hero image; never touch the original preview copy.
             for stale_name in ("Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg",
                                "Thumbnail_A_Hero_Emotion.jpg", "Thumbnail_B_Dramatic_Scene.jpg"):
@@ -26561,7 +26561,7 @@ async def process_project(
                 thumb_record["finished"] = True
             state.save()
 
-        # Delivery invariant: exactly two generated thumbnails, plus the copied original preview if one existed.
+        # Delivery invariant: exactly three generated A/B thumbnails, plus the copied original preview if one existed.
         expected_thumbnail_paths = [Path(str(item.get("path", ""))) for item in state.data.get("thumbnails", [])]
         if (
                 len(expected_thumbnail_paths) != 3
