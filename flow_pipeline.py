@@ -9056,6 +9056,8 @@ class FlowAccountManager:
                 continue
             if state.paused_until > now:
                 continue
+            if self.media_quota_reached(profile["name"], kind):
+                continue
             if include_other_worker_leases or self._profile_lease_available(profile):
                 return True
         return False
@@ -14387,7 +14389,12 @@ async def generate_flow_with_failover(
                     replacement = alternative
                     break
             if replacement is None:
-                manager.release_profile_lease(profile)
+                # Keep the lease until disconnect() closes this worker's active Chrome.
+                # Releasing first would let the sibling open the same user-data-dir/CDP port.
+                current_controller_profile = getattr(manager.active_controller, "profile", None)
+                if (not isinstance(current_controller_profile, dict)
+                        or str(current_controller_profile.get("name")) != str(profile["name"])):
+                    manager.release_profile_lease(profile)
                 break
             active_controller_profile = getattr(
                 getattr(manager.active_controller, "profile", None), "get", lambda *_: None
@@ -24034,6 +24041,23 @@ async def process_project(
                 )))
                 if is_valid_video(raw_video_target):
                     continue
+                mastered_video_target = Path(str(scene_record.get("output_path") or (
+                    state.media_dir / f"scene_{scene_index + 1:04d}.mp4"
+                )))
+                try:
+                    mastered_duration = (
+                        get_duration(mastered_video_target) if is_valid_video(mastered_video_target) else None
+                    )
+                    expected_duration = float(scene_record.get("duration", 0.0) or 0.0)
+                except (TypeError, ValueError, OSError):
+                    mastered_duration = None
+                    expected_duration = 0.0
+                if (
+                    mastered_duration is not None and expected_duration > 0.0
+                    and abs(float(mastered_duration) - expected_duration) <= 0.35
+                    and scene_record.get("video_insert_master_version") == MAIN_VIDEO_INSERT_MASTER_VERSION
+                ):
+                    continue
                 scene_plan_video = str(scene_record.get("plan") or (
                     state.data.get("scene_plan", [""])[scene_index]
                     if scene_index < len(state.data.get("scene_plan", [])) else ""
@@ -24077,7 +24101,8 @@ async def process_project(
                 image_target = Path(str(scene_record.get("image_path") or (
                     state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
                 )))
-                if is_valid_image(image_target):
+                if is_valid_image(image_target) or int(scene_record.get("quality_retry_count", 0) or 0) > 0:
+                    # Keep an in-progress QA retry on the exact serial prompt path.
                     continue
                 scene_prompt_plan = (
                     state.data.get("scene_plan", [""])[scene_index]
