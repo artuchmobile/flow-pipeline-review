@@ -111,7 +111,6 @@ def _rms_db(samples: array) -> float:
 def test_cast_none_environment_guard_does_not_invent_people():
     ns = _namespace(
         "_is_descriptive_environment_scene",
-        "_scene_subject_text",
         globals_={
             "_scene_subject_text": lambda value: str(value or ""),
             "_text_mentions_character": lambda text, entry: (
