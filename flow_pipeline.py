@@ -3687,7 +3687,7 @@ def text_to_speech_gemini(text: str, out_file: Path, chunk_id: int, total_chunks
             "parts": [{
                 "text": text,
                 "speech_metadata": {
-                    "style": "Calm, clear documentary narration. Keep a consistent medium speaking pace and even volume, with natural brief pauses at punctuation. Speak only the supplied transcript verbatim; do not add long pauses or extra sounds.",
+                    "style": "VOICE DELIVERY ANCHOR V88.2: calm measured documentary narration; medium-slow steady pace; consistent timbre, pitch, microphone distance, articulation and perceived loudness across every chunk. Use even sentence emphasis and natural breaths at punctuation, with no theatrical crescendos, whispers, emotional swings, sudden acceleration, volume jumps or added sounds. Speak the supplied transcript verbatim and preserve every word.",
                 },
             }]
         }],
@@ -4044,6 +4044,62 @@ def master_voice_audio(input_wav: Path, output_wav: Path) -> bool:
         return False
 
 
+
+def level_and_join_tts_chunks(
+        chunk_paths: list[Path], output_path: Path, pause_seconds: float = 0.30,
+) -> bool:
+    """Level each complete TTS chunk separately and add short clean pauses without trimming speech."""
+    paths = [Path(path) for path in (chunk_paths or [])]
+    if not paths or any(not is_valid_audio(path) for path in paths):
+        return False
+    pause = min(0.35, max(0.25, float(pause_seconds)))
+    command = [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error"]
+    durations = []
+    for path in paths:
+        duration = get_duration(path)
+        if duration is None or float(duration) <= 0.05:
+            log.error("[TTS Level] Invalid chunk duration: %s", path)
+            return False
+        durations.append(float(duration))
+        command.extend(["-i", str(path)])
+    filters, labels = [], []
+    for index, duration in enumerate(durations):
+        label = f"tts{index}"
+        fade_out_start = max(0.0, duration - 0.012)
+        filters.append(
+            f"[{index}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=mono,"
+            "loudnorm=I=-18:TP=-2:LRA=7:linear=true,"
+            "afade=t=in:st=0:d=0.008,"
+            f"afade=t=out:st={fade_out_start:.6f}:d=0.012,"
+            f"apad=pad_dur={pause:.3f}[{label}]"
+        )
+        labels.append(f"[{label}]")
+    filters.append("".join(labels) + f"concat=n={len(paths)}:v=0:a=1[aout]")
+    temp_output = Path(output_path).with_name(Path(output_path).stem + ".levelled.tmp.wav")
+    temp_output.unlink(missing_ok=True)
+    command.extend([
+        "-filter_complex", ";".join(filters), "-map", "[aout]", "-ar", "44100", "-ac", "1",
+        "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
+        str(temp_output),
+    ])
+    try:
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+        if not is_valid_audio(temp_output):
+            raise RuntimeError("levelled TTS WAV failed validation")
+        expected_minimum = sum(durations) + pause * max(0, len(durations) - 1) - 0.025
+        actual = get_duration(temp_output)
+        if actual is None or float(actual) < expected_minimum:
+            raise RuntimeError(f"speech chunk shortened ({actual} < {expected_minimum:.3f}s)")
+        os.replace(temp_output, output_path)
+        log.info("[TTS Level] %s chunks levelled to -18 LUFS | pause=%.2fs", len(paths), pause)
+        return True
+    except Exception as exc:
+        temp_output.unlink(missing_ok=True)
+        log.error("[TTS Level] Не удалось выровнять/склеить чанки: %s", exc)
+        return False
+
+
+
 def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> bool:
     if not text.strip():
         return False
@@ -4086,20 +4142,8 @@ def generate_audio_gemini_sync(text: str, temp_dir: Path, output_file: Path) -> 
         return False
 
     raw_audio = temp_dir / "audio_raw.wav"
-    list_file = temp_dir / "chunks_list.txt"
-
-    def ffconcat_quote(path: Path) -> str:
-        # Экранируем апострофы в именах папок и файлов для FFmpeg.
-        return "'" + path.as_posix().replace("'", "'\\''") + "'"
-
-    with open(list_file, "w", encoding="utf-8", newline="\n") as f:
-        for p in valid_chunks:
-            f.write(f"file {ffconcat_quote(p)}\n")
-
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(raw_audio)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
+    if not level_and_join_tts_chunks(valid_chunks, raw_audio, pause_seconds=0.30):
+        return False
 
     log.info("[TTS Audio] Applying unified voice mastering before Whisper.")
     if not master_voice_audio(raw_audio, output_file):
@@ -20343,6 +20387,83 @@ def _chapter_title_for_language(index: int, language: str) -> str:
     return options[min(max(0, int(index)), len(options) - 1)]
 
 
+
+def _youtube_chapter_title(segment: dict[str, Any], index: int, language: str) -> str:
+    source = re.sub(r"\s+", " ", str(segment.get("text", "") or "")).strip()
+    source = re.sub(r"^[\s\-–—•\d.]+", "", source)
+    clause = re.split(r"(?<=[.!?])\s+|[;:]", source, maxsplit=1)[0].strip(" .,:;—-")
+    words = clause.split()
+    if len(words) >= 3:
+        title = " ".join(words[:8]).strip(" ,;:.")
+        if len(title) > 56:
+            title = title[:53].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
+        return title[:56]
+    return _chapter_title_for_language(index, language)
+
+
+def build_youtube_chapters(
+        whisper_segments: list[dict[str, Any]], duration: float, narration_language: str,
+) -> list[dict[str, Any]]:
+    """Create 4-7 navigation chapters from actual Whisper segment starts for videos >=8 minutes."""
+    try:
+        total = float(duration)
+    except (TypeError, ValueError):
+        return []
+    if total < 480.0 or not isinstance(whisper_segments, list):
+        return []
+    target_count = min(7, max(4, int(math.ceil(total / 600.0)) + 3))
+    usable = []
+    for index, segment in enumerate(whisper_segments):
+        if not isinstance(segment, dict):
+            continue
+        try:
+            start = float(segment.get("start", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        text_value = str(segment.get("text", "") or "").strip()
+        if 8.0 <= start < total - 20.0 and text_value:
+            usable.append({"time": start, "text": text_value, "segment_index": index})
+    usable.sort(key=lambda row: row["time"])
+    if not usable:
+        return [{"time": 0.0, "timecode": "00:00",
+                 "title": _chapter_title_for_language(0, narration_language), "segment_index": None}]
+    selected = [{"time": 0.0, "timecode": "00:00",
+                 "title": _chapter_title_for_language(0, narration_language), "segment_index": None}]
+    for slot in range(1, target_count):
+        desired = total * slot / target_count
+        available = [row for row in usable if all(
+            abs(float(row["time"]) - float(chosen["time"])) >= 45.0 for chosen in selected)]
+        if not available:
+            break
+        chosen = min(available, key=lambda row: (abs(float(row["time"]) - desired), float(row["time"])))
+        seconds = max(0, int(round(float(chosen["time"]))))
+        timecode = (f"{seconds // 60:02d}:{seconds % 60:02d}" if seconds < 3600 else
+                    f"{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}")
+        selected.append({"time": round(float(chosen["time"]), 3), "timecode": timecode,
+                         "title": _youtube_chapter_title(chosen, len(selected), narration_language),
+                         "segment_index": chosen["segment_index"]})
+    selected.sort(key=lambda row: float(row["time"]))
+    return selected[:target_count]
+
+
+def append_youtube_chapters_block(description: str, chapters: list[dict[str, Any]]) -> str:
+    base = str(description or "").rstrip()
+    if not chapters:
+        return base
+    lines = []
+    for chapter in chapters:
+        timecode = str(chapter.get("timecode", "") or "").strip()
+        title = re.sub(r"\s+", " ", str(chapter.get("title", "") or "")).strip()
+        if timecode and title:
+            lines.append(f"{timecode} {title}")
+    if not lines:
+        return base
+    base = re.sub(r"(?is)\n{2,}(?:chapters|главы|cap[ií]tulos|rozdzia[lł]y)\s*:\s*\n.*$", "", base).rstrip()
+    section = "Chapters:\n" + "\n".join(lines)
+    return f"{base}\n\n{section}".strip() if base else section
+
+
+
 def _contextual_chapter_title(scene: dict[str, Any], index: int, language: str,
                               at: float, duration: float) -> str:
     """Prefer a concise scene-derived heading; use position-aware act labels as fallback."""
@@ -25759,7 +25880,10 @@ async def process_project(
         state.save()
         log.info("✅ [Story Delivery] Текст истории сохранён рядом с финальным видео: %s", story_text_target)
         try:
-            description_text = call_text_api(
+            youtube_chapters = build_youtube_chapters(segments, float(audio_duration), project_lang)
+        state.data["youtube_chapters"] = youtube_chapters
+        state.save()
+        description_text = call_text_api(
                 f"Write a compact YouTube description in {narration_language_name(project_lang)}. "
                 "Give 2-3 lively spoiler-free teaser sentences based only on the title and opening premise, "
                 "then a concise transparent creator note stating that the script, editing, and visual adaptation "
@@ -25767,10 +25891,12 @@ async def process_project(
                 "Return only the description text. "
                 f"TITLE: {title[:240]}\nOPENING: {story_body_for_delivery[:1200]}"
             )
-            if description_text:
+            if description_text or youtube_chapters:
                 description_path = final_render_dir / "YouTube_Description.txt"
-                description_path.write_text(description_text.strip() + "\n", encoding="utf-8")
-                log.info("[Story Delivery] YouTube description saved: %s", description_path)
+                final_description = append_youtube_chapters_block(description_text or "", youtube_chapters)
+                description_path.write_text(final_description.rstrip() + "\n", encoding="utf-8")
+                log.info("[Story Delivery] YouTube description saved: %s | chapters=%s",
+                         description_path, len(youtube_chapters))
         except Exception as description_exc:
             log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
 
