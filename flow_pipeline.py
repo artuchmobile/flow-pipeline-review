@@ -21325,6 +21325,16 @@ class ParallelFlowWorkerPool:
     async def generate(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if FLOW_PARALLEL_WORKERS != 2 or not jobs:
             return {}
+        # The sequential V87.6 path may have left one manager-owned browser open
+        # during prompt/reference preparation. Close only that controller before
+        # assigning leases to W1/W2 so it cannot collide with either worker's CDP port.
+        root_controller = self.root_manager.active_controller
+        if root_controller is not None:
+            try:
+                await root_controller.disconnect(close_chrome=True)
+            finally:
+                self.root_manager.active_controller = None
+                self.root_manager.active_profile_name = None
         queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
         results: dict[str, dict[str, Any]] = {}
         for position, job in enumerate(jobs):
