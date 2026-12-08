@@ -607,7 +607,7 @@ jobs:
 
           positive_prompt = "an old fisherman standing on a pier"
           positive_result = ns_living["scene_has_living_subject"]({"prompt": positive_prompt, "scene_description": positive_prompt})
-          assert positive_result == (True, "visual prompt marker 'fisherman'"), positive_result
+          assert positive_result == (True, "scene description marker 'fisherman'"), positive_result
 
           print("Atomic JSON retry/cleanup and MiDaS negative-marker regressions: PASS")
           PY
