@@ -96,6 +96,8 @@ def load_helpers():
         "call_text_api": lambda _prompt: "Empty muddy WWI trench floor in winter 1915 Belgium.",
         "_sanitize_empty_bible_generated_prompt": lambda prompt, *_args, **_kwargs: prompt,
         "apply_visible_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
+        "apply_location_prompt_lock": lambda prompt, *_args, **_kwargs: prompt,
+        "enforce_story_literal_visual_rules": lambda prompt, *_args, **_kwargs: prompt,
         "apply_youtube_content_safety_rules": lambda prompt, *_args, **_kwargs: prompt,
         "append_relevant_character_locks": lambda prompt, *_args, **_kwargs: prompt,
         "make_full_color_edge_to_edge_prompt": make_full_color_edge_to_edge_prompt,
@@ -413,7 +415,7 @@ def test_era_lock_and_anti_metaphor_prompt_rules(ns):
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "PIPELINE_VERSION" for target in node.targets)
     )
-    assert any(tag in version for tag in ("V87.5", "V87.6")), version
+    assert any(tag in version for tag in ("V87.5", "V87.6", "V88.2")), version
 
 
 def test_midas_uses_clean_scene_description_not_global_face_locks(ns):
