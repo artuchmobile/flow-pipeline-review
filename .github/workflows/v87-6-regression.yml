@@ -8,6 +8,7 @@ on:
       - tests/test_v87_2_regressions.py
       - tests/test_v875_regressions.py
       - tests/test_v876_regressions.py
+      - tests/test_v881_parallel_regressions.py
       - .github/workflows/v87-6-regression.yml
 jobs:
   v87-6:
@@ -49,3 +50,4 @@ jobs:
           python tests/test_v87_2_regressions.py
           python tests/test_v875_regressions.py
           python tests/test_v876_regressions.py
+          python tests/test_v881_parallel_regressions.py
