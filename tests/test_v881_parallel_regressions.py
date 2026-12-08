@@ -134,6 +134,14 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
     move_window_text = ast.get_source_segment(SOURCE, move_window) or ""
     assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
     assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
+    chooser_lock_node = next(
+        node for node in ast.walk(methods["_flow_upload_file_via_button"])
+        if isinstance(node, ast.AsyncWith)
+        and "FLOW_FILE_DIALOG_LOCK" in (ast.get_source_segment(SOURCE, node.items[0].context_expr) or "")
+    )
+    chooser_lock_text = ast.get_source_segment(SOURCE, chooser_lock_node) or ""
+    assert "expect_file_chooser" in chooser_lock_text and "_close_native_file_dialog_if_open" in chooser_lock_text
+    assert "set_files(" not in chooser_lock_text and "set_input_files(" not in chooser_lock_text
     assert "user32.ShowWindow(hwnd, 9)" in move_window_text
     assert "user32.MoveWindow(" in move_window_text
     assert "Browser.setDownloadBehavior" in connect_text and "get_flow_worker_download_dir" in connect_text
