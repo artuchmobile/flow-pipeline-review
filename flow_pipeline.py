@@ -4987,11 +4987,26 @@ def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_text
                 break
         if not matched:
             continue
-        lock = str(entry.get("location_lock", "") or "").strip()
-        if not lock:
-            lock = "; ".join(str(entry.get(key, "") or "").strip() for key in
-                             ("architecture", "materials", "lighting", "palette", "environment_details")
-                             if str(entry.get(key, "") or "").strip())
+        # Keep the compact LLM-authored lock, but do not let it silently omit
+        # structured continuity fields. These fields are the canonical source for
+        # architecture, construction materials, lighting, palette and fixed layout.
+        lock = re.sub(r"\\s+", " ", str(entry.get("location_lock", "") or "")).strip(" ;")
+        structured_fields = (
+            ("architecture", "architecture"),
+            ("materials", "materials"),
+            ("lighting", "lighting"),
+            ("palette", "palette"),
+            ("environment_details", "fixed environment details"),
+        )
+        for field_name, label in structured_fields:
+            value = re.sub(r"\\s+", " ", str(entry.get(field_name, "") or "")).strip(" ;")
+            if not value:
+                continue
+            normalized_lock = re.sub(r"\\s+", " ", lock).casefold()
+            if value.casefold() in normalized_lock:
+                continue
+            addition = f"{label}: {value}"
+            lock = f"{lock}; {addition}" if lock else addition
         if lock:
             return f"{str(entry.get('name', 'Recurring location')).strip()}: {lock[:850]}"
     return ""
