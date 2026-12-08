@@ -507,3 +507,20 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
         "tests/test_v882_story_and_ctr_regressions.py",
     ):
         assert retained in workflow, retained
+
+
+def main():
+    test_cast_none_environment_guard_does_not_invent_people()
+    test_secondary_character_reference_wins_over_protagonist_fallback()
+    test_metaphor_and_pitch_black_face_sanitizer_is_explicit_and_idempotent()
+    test_location_bible_limit_lock_and_sha8_reference_names()
+    test_setting_text_language_is_independent_of_narration_language()
+    test_tts_chunks_are_levelled_and_joined_without_trimming()
+    test_whisper_chapters_threshold_timecodes_and_description_block()
+    test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility()
+    test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained()
+    print("V88.2 story continuity, TTS, chapters, setting text and CTR thumbnail regressions: PASS")
+
+
+if __name__ == "__main__":
+    main()
