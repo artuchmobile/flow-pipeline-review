@@ -133,6 +133,7 @@ def test_cast_none_environment_guard_does_not_invent_people():
 
     assert not guard("Mateo walks into the lighthouse and opens the wooden door.", bible)
     assert not guard("Mateo looks toward the storm and says he will return.", bible)
+    assert not guard("The lighthouse keeper stands alone in the lantern room.", bible)
 
     scene_plan = _function_source("generate_scene_plan")
     assert "mode == \"NONE\"" in scene_plan
@@ -221,6 +222,10 @@ def test_metaphor_and_pitch_black_face_sanitizer_is_explicit_and_idempotent():
     assert "#000000" in result
     assert "readable contours" in lowered or "forehead" in lowered
     assert sanitize(result, "ignored") == result
+    assert "ANTI-METAPHOR / REAL SUBJECT LOCK" in _function_source("generate_video_prompt")
+    assert "ANTI-METAPHOR / REAL SUBJECT LOCK" in _function_source("generate_image_prompt")
+    assert "FACE-SHADOW FAILURE PREVENTION" in _function_source("generate_video_prompt")
+    assert "FACE-SHADOW FAILURE PREVENTION" in _function_source("generate_image_prompt")
 
 
 def test_location_bible_limit_lock_and_sha8_reference_names():
