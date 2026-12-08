@@ -21333,7 +21333,11 @@ def normalize_intro_clip_duration(
 
 
 class ParallelFlowWorkerPool:
-    """Two independent browser workers that prefetch raw media only."""
+    """Two independent browser workers that prefetch raw media only.
+
+    Image QA, mastering, timeline ordering, final stitching, and the single-threaded
+    MiDaS render remain in the existing sequential process_project path.
+    """
 
     def __init__(self, manager: FlowAccountManager, playwright):
         self.root_manager = manager
