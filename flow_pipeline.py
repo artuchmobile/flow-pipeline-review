@@ -5080,7 +5080,7 @@ def location_reference_filename(location: dict[str, Any]) -> str:
 
 async def ensure_location_reference_images(
         state: "ProjectState", analysis: dict[str, Any], scene_texts: list[str],
-        manager: FlowAccountManager, playwright,
+        manager: "FlowAccountManager", playwright,
 ) -> list[dict[str, Any]]:
     """Create/reuse up to two empty establishing references for locations present in four or more scenes."""
     bible = analysis.get("location_bible", {}) if isinstance(analysis, dict) else {}
