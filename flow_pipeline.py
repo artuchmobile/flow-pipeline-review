@@ -6382,6 +6382,12 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str, location_bi
                            " (not visible in prompt / scene; BOTH reference skipped)")
 
     if cast_mode == "PROTAGONIST" and not selected and protagonist_for_scene is not None:
+        # An explicitly named secondary character/animal is stronger than the generic
+        # PROTAGONIST marker. Do not attach the hero portrait to that solo shot.
+        explicit_other_named_visible = any(
+            entry is not protagonist_for_scene and visible(entry)
+            for entry in pool
+        )
         # Planner intent is explicit. If the scene uses a generic visual subject
         # ("young boy"/"the boy") instead of the canonical name, use the protagonist
         # etalon unless another named character is the sole visible subject.
@@ -6391,7 +6397,7 @@ def references_for_scene(bible: dict[str, Any], *context_texts: str, location_bi
         )
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
-        if not other_named_visible and path and is_valid_image(path):
+        if not other_named_visible and not explicit_other_named_visible and path and is_valid_image(path):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
             log.info("[Flow Reference] CAST=PROTAGONIST: применён безопасный fallback эталона главного героя.")
@@ -24572,6 +24578,7 @@ async def process_project(
                 project_lang,
                 defer_character_locks=True,
                 setting_era_lock=setting_era_lock,
+                location_bible=analysis.get("location_bible", {}),
             )
 
         planned_zoom_dirs: list[str | None] = []
@@ -24661,18 +24668,30 @@ async def process_project(
                     "NARRATION BEAT:\n" + str(scene_record.get("text", ""))
                     + (f"\n\nSCENE DIRECTION:\n{scene_plan_video}" if scene_plan_video else "")
                 )
+                video_prompt = apply_location_prompt_lock(
+                    video_prompt, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_plan_video,
+                )
+                video_prompt = apply_location_prompt_lock(
+                    video_prompt, analysis.get("location_bible", {}),
+                    str(record.get("text", "")), scene_plan_video,
+                )
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
                         enforce_flow_ambience_only_audio(
-                            apply_visible_text_language_rule(
-                                apply_youtube_content_safety_rules(video_prompt, "video"), project_lang
+                            apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    apply_youtube_content_safety_rules(video_prompt, "video"),
+                                    str(scene_record.get("text", "")),
+                                ), ctx, str(scene_record.get("text", "")),
                             )
                         )
                     ), "video"
                 )
                 video_cast_mode = _scene_cast_mode(scene_plan_video)
                 video_references = references_for_scene(
-                    character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt
+                    character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
+                    location_bible=analysis.get("location_bible", {}),
                 ) if video_cast_mode else []
                 video_prompt = enforce_single_shot_multi_reference_prompt(video_prompt, len(video_references))
                 parallel_jobs.append({
@@ -24715,18 +24734,34 @@ async def process_project(
                         scene_index, str(scene_record.get("text", "")), before_text, after_text,
                         scene_prompt_plan, chars, ctx,
                         target_lang=project_lang, setting_era_lock=setting_era_lock,
+                        location_bible=analysis.get("location_bible", {}),
                     )
                     state.save()
-                base_prompt = apply_visible_text_language_rule(
-                    apply_youtube_content_safety_rules(str(scene_record["prompt"]), "image"), project_lang
+                base_prompt = apply_setting_text_language_rule(
+                    enforce_story_literal_visual_rules(
+                        apply_youtube_content_safety_rules(str(scene_record["prompt"]), "image"),
+                        str(scene_record.get("text", "")),
+                    ), ctx, str(scene_record.get("text", "")),
+                )
+                base_prompt = apply_location_prompt_lock(
+                    base_prompt, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_prompt_plan,
                 )
                 generation_prompt = make_full_color_edge_to_edge_prompt(base_prompt)
-                generation_prompt = apply_visible_text_language_rule(generation_prompt, project_lang)
+                generation_prompt = apply_setting_text_language_rule(
+                    enforce_story_literal_visual_rules(generation_prompt, str(scene_record.get("text", ""))),
+                    ctx, str(scene_record.get("text", "")),
+                )
+                generation_prompt = apply_location_prompt_lock(
+                    generation_prompt, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_prompt_plan,
+                )
                 cast_mode = _scene_cast_mode(scene_prompt_plan)
                 scene_references = references_for_scene(
                     analysis.get("character_bible", {}),
                     f"CAST={cast_mode}" if cast_mode else "",
                     scene_record.get("prompt", ""),
+                    location_bible=analysis.get("location_bible", {}),
                 )
                 if cast_mode == "NONE":
                     generation_prompt = (
@@ -24910,8 +24945,11 @@ async def process_project(
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
                         enforce_flow_ambience_only_audio(
-                            apply_visible_text_language_rule(
-                                apply_youtube_content_safety_rules(video_prompt, "video"), project_lang
+                            apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    apply_youtube_content_safety_rules(video_prompt, "video"),
+                                    str(record.get("text", "")),
+                                ), ctx, str(record.get("text", "")),
                             )
                         )
                     ), "video"
@@ -24919,7 +24957,8 @@ async def process_project(
                 try:
                     video_cast_mode = _scene_cast_mode(scene_plan_video)
                     video_references = references_for_scene(
-                        character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt
+                        character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
+                        location_bible=analysis.get("location_bible", {}),
                     ) if video_cast_mode else []
                     video_prompt = enforce_single_shot_multi_reference_prompt(
                         video_prompt, len(video_references),
@@ -25173,16 +25212,29 @@ async def process_project(
             )
 
             if record.get("needs_regeneration") or not is_valid_image(image_path):
-                base_prompt = apply_visible_text_language_rule(
-                    apply_youtube_content_safety_rules(str(record["prompt"]), "image"),
-                    project_lang,
+                base_prompt = apply_setting_text_language_rule(
+                    enforce_story_literal_visual_rules(
+                        apply_youtube_content_safety_rules(str(record["prompt"]), "image"),
+                        str(record.get("text", "")),
+                    ), ctx, str(record.get("text", "")),
+                )
+                base_prompt = apply_location_prompt_lock(
+                    base_prompt, analysis.get("location_bible", {}),
+                    str(record.get("text", "")), scene_plan_for_effect,
                 )
                 record["prompt"] = base_prompt
                 generation_prompt = (
                     make_full_color_edge_to_edge_prompt(base_prompt, existing_quality_issues)
                     if quality_retry_count > 0 else make_full_color_edge_to_edge_prompt(base_prompt)
                 )
-                generation_prompt = apply_visible_text_language_rule(generation_prompt, project_lang)
+                generation_prompt = apply_setting_text_language_rule(
+                    enforce_story_literal_visual_rules(generation_prompt, str(record.get("text", ""))),
+                    ctx, str(record.get("text", "")),
+                )
+                generation_prompt = apply_location_prompt_lock(
+                    generation_prompt, analysis.get("location_bible", {}),
+                    str(record.get("text", "")), scene_plan_for_effect,
+                )
                 # Only the visible-shot prompt/shot plan determine who appears in this image.
                 # Do not use narration before/after or the already augmented full generation prompt:
                 # those may mention people who are not in an object-only close-up.
@@ -25191,6 +25243,7 @@ async def process_project(
                     analysis.get("character_bible", {}),
                     f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
+                    location_bible=analysis.get("location_bible", {}),
                 )
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
