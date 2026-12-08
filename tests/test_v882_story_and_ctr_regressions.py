@@ -154,7 +154,7 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
             "_is_detail_only_scene": lambda text: False,
             "_normalize_character_match_text": lambda text: str(text or "").casefold(),
             "_character_transliteration_aliases": lambda value: [],
-            "_scene_character_is_explicitly_visible": _alias_visible,
+            "_scene_character_is_explicitly_visible": lambda entry, scene, all_entries=None: _alias_visible(entry, scene),
             "_scene_reference_aliases": lambda entry, all_entries=None: [
                 str(entry.get("name", "")), *entry.get("aliases", [])
             ],
@@ -194,7 +194,8 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
 
 
 def test_metaphor_and_pitch_black_face_sanitizer_is_explicit_and_idempotent():
-    ns = _namespace("enforce_story_literal_visual_rules")
+    ns = _namespace("enforce_story_literal_visual_rules",
+                    globals_={"STORY_LITERAL_VISUAL_RULE_MARKER": "V88.2 LITERAL VISUAL SEMANTICS:"})
     sanitize = ns["enforce_story_literal_visual_rules"]
     result = sanitize("A dramatic close-up of a traveller.", "His silhouette was thin as a thread; like a bird on a bone.")
     lowered = result.casefold()
@@ -275,7 +276,8 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
 
 
 def test_setting_text_language_is_independent_of_narration_language():
-    ns = _namespace("resolve_setting_text_language", "apply_setting_text_language_rule")
+    ns = _namespace("resolve_setting_text_language", "apply_setting_text_language_rule",
+                    globals_={"SETTING_TEXT_LANGUAGE_MARKER": "SETTING-BASED VISIBLE TEXT LANGUAGE:"})
     resolve = ns["resolve_setting_text_language"]
     apply = ns["apply_setting_text_language_rule"]
     assert resolve({"country": "Mexico"}, "Narration is in Russian") == "es"
@@ -344,6 +346,7 @@ def test_whisper_chapters_threshold_timecodes_and_description_block():
     ns = _namespace(
         "build_youtube_chapters",
         "append_youtube_chapters_block",
+        "_youtube_chapter_title",
         globals_={
             "_chapter_title_for_language": lambda index, language: [
                 "Начало истории", "Новый этап", "Смена обстоятельств",
