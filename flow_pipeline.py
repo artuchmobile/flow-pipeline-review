@@ -7408,7 +7408,7 @@ RULES:
 - Keep identity, face, hair, skin tone, and permanent animal markings consistent across all eight shots. Preserve the exact character_bible base wardrobe/equipment throughout the continuous event. Change it only when the CURRENT narration explicitly describes the clothing/equipment change.
 - Motion is continuous, restrained, and physically coherent while the selected painted/illustrated/photographic medium remains unchanged throughout all frames.
 - Respect each named character's canonical age. Children may appear only when the story calls for them and only in ordinary, safe, non-graphic scenes; never age them up or down. No text overlays, subtitles, logos, watermarks, decorative borders, or letterboxing.
-- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in {visual_language}, the narration language. Otherwise show blank surfaces or non-text visual marks.
+- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in the country-specific writing language established by SETTING. Otherwise show blank surfaces or non-text visual marks.
 - General-audience visual safety: never depict a person harming an animal, a visibly suffering or severely emaciated animal, blood, open wounds, graphic injury, or death. If such topics appear in the narration, show a calm recovery/rescue/veterinary-care alternative or a neutral setting; do not depict the harmful act.
 - No graphic violence, cruelty, or sensationalized suffering.
 - AUDIO: ONLY very soft natural location ambience (gentle wind, footsteps, fabric movement, room tone, mild weather). Absolutely NO dialogue, voice-over, music, melody, humming, whistling, shrill bird calls, squeals, screeches, metallic squeaks, sharp whooshes, sudden stingers, abrupt impacts, or piercing high tones. Keep ambience smooth and quiet; prefer near-silence to harsh or unnatural sound.
@@ -7971,6 +7971,7 @@ def generate_scene_plan(
         scene_contexts: list[dict[str, str]] | None = None,
         character_bible: dict[str, Any] | None = None,
         setting_era_lock: str = "",
+        location_bible: dict[str, Any] | None = None,
 ) -> list[str]:
     """Create a complete storyboard; rotate models and split malformed batches, never guess scenes.
 
@@ -8017,6 +8018,7 @@ def generate_scene_plan(
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
 SETTING ERA LOCK — applies to every clip: {setting_era_lock or "Use only the era, region, clothing and environment explicitly established by the narration; invent no date or location."}
+LOCATION BIBLE — preserve recurring physical places when their names occur in the current clip: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:2200]}
 {SETTING_ERA_PROMPT_RULES}
 NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
@@ -8229,6 +8231,9 @@ CLIPS:
                         "show the actual person or people performing the action or dialogue in this exact narration beat; "
                         + description
                 )
+            scene_location_lock = location_lock_for_scene(location_bible, current)
+            if scene_location_lock:
+                description += f" LOCATION CONTINUITY: {scene_location_lock}"
             plans[global_index] = f"CAST={mode} | {description}"
 
         log.info(
@@ -8250,6 +8255,7 @@ def generate_video_prompt(
         general_context: dict[str, Any],
         target_lang: str = "ru",
         setting_era_lock: str = "",
+        location_bible: dict[str, Any] | None = None,
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -8303,7 +8309,7 @@ RULES:
 - Include deliberate camera movement: slow push, pan, track, crane or handheld documentary movement.
 - Keep facial identity, wardrobe and environment coherent with the global context.
 - No split screen, no subtitles or graphic text overlays, no watermark, no logos, no borders, no letterboxing, no black bars, no film-strip edges, no date, no timecode, no decorative overlay.
-- If physical writing is essential within the scene, all readable wording must be in {visual_language}, the narration language; never default to English. Otherwise keep writing out of view.
+- If physical writing is essential within the scene, follow the country-specific language established by SETTING; never force narration language onto signs or documents. If setting language is unclear, keep writing blank or non-legible.
 - Every screen, monitor, radar, chart, instrument, clock, timer, scoreboard and document must remain free of letters, pseudo-words, captions and fake digits by default. The only exception is the exact 1–2-word inscription literally quoted in the CURRENT narration; never label a diagram or interface. Use clean graphic lines, abstract glow or unlabeled scales.
 - AUDIO: preserve only subtle natural environmental ambience (wind, footsteps, fabric, wood creaks, rain, room tone) where appropriate. Absolutely no dialogue, conversations, spoken words, narrator, voice-over, singing, vocalizations, or music of any kind. No cinematic score or rhythmic soundtrack. Ambience must remain quiet and natural.
 - Do not switch visual styles mid-clip. Preserve the selected style consistently.
@@ -8322,6 +8328,8 @@ Return ONLY the final video prompt, 70-120 words.
                 generated, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
                 max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
             )
+        generated = apply_location_prompt_lock(generated, location_bible, segment_text, plan_entry)
+        generated = enforce_story_literal_visual_rules(generated, segment_text)
         generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
         generated += "\n\n" + FULL_BLEED_FRAME_RULES
         generated = append_selected_visual_style(generated, "video")
@@ -8329,8 +8337,9 @@ Return ONLY the final video prompt, 70-120 words.
             generated, setting_era_lock or build_setting_era_lock(general_context, segment_text)
         )
         return enforce_flow_ambience_only_audio(
-            apply_visible_text_language_rule(
-                apply_youtube_content_safety_rules(generated, "video"), target_lang
+            apply_setting_text_language_rule(
+                enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(generated, "video"), segment_text),
+                general_context, segment_text,
             )
         )
 
@@ -8348,6 +8357,8 @@ Return ONLY the final video prompt, 70-120 words.
             fallback, main_characters, segment_text, plan_entry, ctx_before[-500:], ctx_after[:500],
             max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
+    fallback = apply_location_prompt_lock(fallback, location_bible, segment_text, plan_entry)
+    fallback = enforce_story_literal_visual_rules(fallback, segment_text)
     fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
     fallback += "\n\n" + FULL_BLEED_FRAME_RULES
     fallback = append_selected_visual_style(fallback, "video")
@@ -8355,8 +8366,9 @@ Return ONLY the final video prompt, 70-120 words.
         fallback, setting_era_lock or build_setting_era_lock(general_context, segment_text)
     )
     return enforce_flow_ambience_only_audio(
-        apply_visible_text_language_rule(
-            apply_youtube_content_safety_rules(fallback, "video"), target_lang
+        apply_setting_text_language_rule(
+            enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(fallback, "video"), segment_text),
+            general_context, segment_text,
         )
     )
 
@@ -8431,7 +8443,7 @@ RULES:
 - Strictly a single STILL image: DO NOT describe motion, seconds, or camera movement.
 - Absolutely no monochrome, grayscale, black-and-white, sepia, blue-tinted monochrome or desaturated film look.
 - Absolutely no black side bars, black top/bottom bars, borders, frames, film strips, sprocket holes, camera UI, timestamps, subtitles, or graphic text overlays.
-- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in {visual_language}, the narration language. Otherwise show blank surfaces or non-text visual marks.
+- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in the country-specific writing language established by SETTING. Otherwise show blank surfaces or non-text visual marks.
 - Every screen, monitor, radar, chart, instrument, clock, timer, scoreboard and document must remain free of letters, pseudo-words, captions and fake digits by default. The only exception is the exact 1–2-word inscription literally quoted in the CURRENT narration; never label a diagram or interface. Use clean graphic lines, abstract glow or unlabeled scales.
 - Do not add artificial film grain, vignette, borders, or faux archival treatment unless demanded by the selected style.
 - Do not switch visual styles within the project; follow the selected style consistently.
@@ -8463,9 +8475,12 @@ Return ONLY the final image prompt, 40-75 words.
     base_prompt = apply_setting_era_prompt_lock(
         base_prompt, setting_era_lock or build_setting_era_lock(general_context, segment_text)
     )
+    base_prompt = apply_location_prompt_lock(base_prompt, location_bible, segment_text, plan_entry)
+    base_prompt = enforce_story_literal_visual_rules(base_prompt, segment_text)
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
-    return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(formatted, "image"), target_lang
+    return apply_setting_text_language_rule(
+        enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(formatted, "image"), segment_text),
+        general_context, segment_text,
     )
 
 
@@ -24381,6 +24396,7 @@ async def process_project(
                 scene_contexts=storyboard_contexts,
                 character_bible=analysis.get("character_bible", {}),
                 setting_era_lock=setting_era_lock,
+                location_bible=analysis.get("location_bible", {}),
             )
             state.data["scene_plan"] = new_scene_plan
             state.data["scene_plan_version"] = SCENE_PLAN_VERSION
@@ -24426,6 +24442,10 @@ async def process_project(
                 elif scene_record.get("needs_regeneration") or not is_valid_image(scene_image):
                     scene_record["prompt"] = ""
             state.save()
+
+        await ensure_location_reference_images(state, analysis, segment_texts, manager, playwright)
+        state.data["analysis"] = analysis
+        state.save()
 
         video_insert_config = {
             "enabled": bool(ENABLE_MAIN_VIDEO_INSERTS),
