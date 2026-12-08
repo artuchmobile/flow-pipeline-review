@@ -11972,7 +11972,8 @@ class FlowController:
         file_path = Path(file_path).expanduser().resolve()
         if not file_path.is_file():
             raise FlowTechnicalError(f"Файл референса не найден на диске: {file_path}")
-        self._close_native_file_dialog_if_open()
+        async with FLOW_FILE_DIALOG_LOCK:
+            self._close_native_file_dialog_if_open()
 
         # The refreshed Flow UI can render the Upload media trigger asynchronously.
         # Poll for up to 2.5 seconds instead of failing on the first 30-40 ms snapshot.
