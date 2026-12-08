@@ -218,8 +218,11 @@ def test_flow_fallback_download_card_anchor(ns):
             "info": staticmethod(lambda *_a, **_k: None),
         })(),
     })
+    mock_controller_module = ast.fix_missing_locations(
+        ast.Module(body=[mock_controller_ast], type_ignores=[])
+    )
     exec(
-        compile(ast.Module(body=[mock_controller_ast], type_ignores=[]), "mock_flow_controller.py", "exec"),
+        compile(mock_controller_module, "mock_flow_controller.py", "exec"),
         mock_ns,
     )
     MockFlowController = mock_ns["MockFlowController"]
