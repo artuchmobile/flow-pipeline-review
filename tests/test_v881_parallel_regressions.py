@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -143,6 +145,120 @@ def test_worker_download_directories_are_zero_based_and_separate():
         assert w1 != w2
 
 
+
+class _FakePlaywrightDownload:
+    def __init__(self, save_payload: bytes, fallback_path: Path | None = None):
+        self.save_payload = save_payload
+        self.fallback_path = fallback_path
+        self.saved_path: Path | None = None
+        self.saved_size: int | None = None
+
+    async def save_as(self, destination: str):
+        self.saved_path = Path(destination)
+        self.saved_path.write_bytes(self.save_payload)
+        self.saved_size = self.saved_path.stat().st_size
+
+    async def path(self):
+        return str(self.fallback_path) if self.fallback_path is not None else None
+
+
+def _download_helper_namespace(worker_root: Path):
+    namespace = _helpers_namespace("get_flow_worker_download_dir", "_save_playwright_download")
+    base_get_dir = namespace["get_flow_worker_download_dir"]
+    namespace["get_flow_worker_download_dir"] = lambda worker_id: base_get_dir(worker_id, worker_root)
+
+    class TestFlowTechnicalError(Exception):
+        pass
+
+    namespace.update({
+        "shutil": shutil,
+        "uuid": uuid,
+        "FlowTechnicalError": TestFlowTechnicalError,
+    })
+    return namespace, TestFlowTechnicalError
+
+
+def test_playwright_download_staging_isolated_per_worker():
+    with tempfile.TemporaryDirectory(prefix="v881-worker-staging-") as temp_dir:
+        root = Path(temp_dir)
+        worker_root = root / "_flow_work"
+        namespace, _ = _download_helper_namespace(worker_root)
+        save_download = namespace["_save_playwright_download"]
+
+        final_video_0 = root / "_flow_media" / "video_w0.mp4"
+        final_video_1 = root / "_flow_media" / "video_w1.mp4"
+        download_0 = _FakePlaywrightDownload(b"worker-zero-video")
+        download_1 = _FakePlaywrightDownload(b"worker-one-video")
+        validator = lambda path: path.stat().st_size > 0 and path.read_bytes().endswith(b"video")
+
+        asyncio.run(save_download(download_0, final_video_0, validator, "video", worker_id="W1"))
+        asyncio.run(save_download(download_1, final_video_1, validator, "video", worker_id="W2"))
+
+        assert download_0.saved_path is not None
+        assert download_1.saved_path is not None
+        assert download_0.saved_path.parent == worker_root / "_dl_w0"
+        assert download_1.saved_path.parent == worker_root / "_dl_w1"
+        assert download_0.saved_path != download_1.saved_path
+        assert final_video_0.read_bytes() == b"worker-zero-video"
+        assert final_video_1.read_bytes() == b"worker-one-video"
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+        assert not list((worker_root / "_dl_w1").glob("*.part.*"))
+
+
+def test_playwright_download_zero_byte_fallback_and_broken_part_cleanup():
+    with tempfile.TemporaryDirectory(prefix="v881-zero-byte-download-") as temp_dir:
+        root = Path(temp_dir)
+        worker_root = root / "_flow_work"
+        namespace, download_error = _download_helper_namespace(worker_root)
+        save_download = namespace["_save_playwright_download"]
+
+        chrome_download = root / "chrome-original-download.mp4"
+        chrome_download.write_bytes(b"recovered-from-playwright-path")
+        recovered = _FakePlaywrightDownload(b"", chrome_download)
+        final_path = root / "_flow_media" / "recovered.mp4"
+        asyncio.run(save_download(
+            recovered, final_path,
+            lambda path: path.stat().st_size > 0 and path.read_bytes() == chrome_download.read_bytes(),
+            "video", worker_id="W1",
+        ))
+        assert final_path.read_bytes() == b"recovered-from-playwright-path"
+        assert recovered.saved_path is not None and recovered.saved_size == 0
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+
+        empty_fallback = root / "empty-chrome-download.mp4"
+        empty_fallback.write_bytes(b"")
+        broken = _FakePlaywrightDownload(b"", empty_fallback)
+        broken_final = root / "_flow_media" / "broken.mp4"
+        try:
+            asyncio.run(save_download(
+                broken, broken_final, lambda path: path.stat().st_size > 0,
+                "video", worker_id="W1",
+            ))
+        except download_error as exc:
+            assert "0 байт" in str(exc)
+        else:
+            raise AssertionError("A zero-byte Playwright download was accepted")
+
+        invalid = _FakePlaywrightDownload(b"not-a-valid-image")
+        invalid_final = root / "_flow_media" / "invalid.jpg"
+        try:
+            asyncio.run(save_download(
+                invalid, invalid_final, lambda path: False,
+                "image", worker_id="W2",
+            ))
+        except download_error:
+            pass
+        else:
+            raise AssertionError("An invalid staged part was accepted")
+
+        assert not broken_final.exists()
+        assert not invalid_final.exists()
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+        assert not list((worker_root / "_dl_w1").glob("*.part.*"))
+        assert not list((root / "_flow_media").glob("*.part.*"))
+
+
+
 def test_windows_worker_geometry_is_visible_and_non_overlapping():
     geometry = _helpers_namespace("get_parallel_flow_window_geometry")["get_parallel_flow_window_geometry"]
     work_area = (40, 30, 1900, 1050)
@@ -226,8 +342,16 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
     assert "set_files(" not in chooser_lock_text and "set_input_files(" not in chooser_lock_text
     assert "user32.ShowWindow(hwnd, 9)" in move_window_text
     assert "user32.MoveWindow(" in move_window_text
-    assert "Browser.setDownloadBehavior" in connect_text and "get_flow_worker_download_dir" in connect_text
-    assert "cdp_session.detach()" in disconnect_text
+    assert "Browser.setDownloadBehavior" not in connect_text
+    assert "new_browser_cdp_session" not in connect_text
+    assert "download_cdp_session" not in SOURCE
+    download_helper = _function("_save_playwright_download")
+    download_helper_text = ast.get_source_segment(SOURCE, download_helper) or ""
+    assert "get_flow_worker_download_dir(worker_id)" in download_helper_text
+    assert "await dl.save_as(" in download_helper_text
+    assert "await dl.path()" in download_helper_text
+    assert "staging_path.stat().st_size" in download_helper_text
+    assert "finally:" in download_helper_text and "staging_path.unlink" in download_helper_text
     assert "FLOW_PARALLEL_SUBMIT_LOCK" in submit_text
     assert "FLOW_PARALLEL_SUBMIT_STAGGER_SEC" in submit_text
     assert "FLOW_WORKER_CONTEXT" in SOURCE and "_FlowWorkerLogFilter" in SOURCE
@@ -238,6 +362,8 @@ def main():
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
     test_worker_download_directories_are_zero_based_and_separate()
+    test_playwright_download_staging_isolated_per_worker()
+    test_playwright_download_zero_byte_fallback_and_broken_part_cleanup()
     test_windows_worker_geometry_is_visible_and_non_overlapping()
     test_submit_stagger_enforces_four_second_minimum_gap()
     test_parallel_mode_is_gated_and_reuses_one_sequential_process_project()

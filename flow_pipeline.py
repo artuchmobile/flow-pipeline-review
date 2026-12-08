@@ -10058,7 +10058,7 @@ def get_parallel_flow_window_geometry(
 
 
 def get_flow_worker_download_dir(worker_id: int | str, root: str | Path | None = None) -> Path:
-    """Resolve an isolated CDP download directory for one parallel browser worker."""
+    """Resolve an isolated per-worker staging directory for temporary download parts."""
     worker_label = str(worker_id).upper().strip()
     worker_index = int(worker_label[1:]) - 1 if worker_label.startswith("W") else int(worker_label)
     if worker_index not in {0, 1}:
@@ -10067,6 +10067,111 @@ def get_flow_worker_download_dir(worker_id: int | str, root: str | Path | None =
     path = base / f"_dl_w{worker_index}"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+async def _save_playwright_download(
+        dl, final_path: str | Path, validator, media_kind: str,
+        worker_id: int | str | None = None, validation_label: str | None = None,
+) -> Path:
+    """Save a Playwright download via an isolated staging part and validate before promotion.
+
+    Playwright owns the browser download path; do not override it with
+    Browser.setDownloadBehavior. Each parallel worker uses its own _dl_wN staging
+    directory. Sequential downloads use the final directory temporarily.
+    """
+    final_path = Path(final_path)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = (
+        get_flow_worker_download_dir(worker_id)
+        if worker_id is not None
+        else final_path.parent
+    )
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    suffix = final_path.suffix or ".download"
+    staging_path = staging_dir / (
+        f"{final_path.stem}.{uuid.uuid4().hex}.part{suffix}"
+    )
+    save_error = None
+    label = str(validation_label or f"Скачанный файл {media_kind}").strip()
+
+    try:
+        try:
+            await dl.save_as(str(staging_path))
+        except Exception as exc:
+            save_error = exc
+
+        try:
+            staged_size = staging_path.stat().st_size if staging_path.is_file() else 0
+        except OSError:
+            staged_size = 0
+
+        # Some CDP/Windows combinations can leave save_as() with a zero-byte
+        # destination while the completed Playwright download remains available
+        # through Download.path(). Recover only from a real, non-empty source.
+        if staged_size <= 0:
+            try:
+                fallback_path = await dl.path()
+            except Exception:
+                fallback_path = None
+            if fallback_path:
+                try:
+                    fallback_source = Path(fallback_path)
+                    if (
+                        fallback_source.is_file()
+                        and fallback_source.stat().st_size > 0
+                        and fallback_source.resolve() != staging_path.resolve()
+                    ):
+                        shutil.copy2(fallback_source, staging_path)
+                except (OSError, ValueError):
+                    pass
+            try:
+                staged_size = staging_path.stat().st_size if staging_path.is_file() else 0
+            except OSError:
+                staged_size = 0
+
+        if staged_size <= 0:
+            detail = f"; save_as error={type(save_error).__name__}" if save_error else ""
+            raise FlowTechnicalError(
+                f"{label}: файл загрузки пустой (0 байт) после dl.save_as()/dl.path(): "
+                f"{staging_path}{detail}"
+            )
+
+        try:
+            valid = bool(validator(staging_path))
+        except Exception as exc:
+            raise FlowTechnicalError(
+                f"{label}: ошибка проверки загруженного файла: {staging_path}: {exc}"
+            ) from exc
+        if not valid:
+            raise FlowTechnicalError(f"{label}: невалидный файл загрузки: {staging_path}")
+
+        try:
+            staging_path.replace(final_path)
+        except OSError:
+            # _flow_work and _flow_media may live on different volumes. Fall back
+            # to a checked copy, then remove the staging file.
+            try:
+                shutil.copy2(staging_path, final_path)
+                if final_path.stat().st_size != staged_size:
+                    raise OSError("copied download size does not match staging file")
+                staging_path.unlink(missing_ok=True)
+            except Exception:
+                final_path.unlink(missing_ok=True)
+                raise
+        return final_path
+    except FlowTechnicalError:
+        raise
+    except Exception as exc:
+        raise FlowTechnicalError(
+            f"{label}: не удалось сохранить загрузку {media_kind}: {exc}"
+        ) from exc
+    finally:
+        # Never leave zero-byte or rejected .part files in _flow_media/_dl_wN.
+        try:
+            staging_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
 
 
 def choose_parallel_queue_kind(
@@ -10458,7 +10563,6 @@ class FlowController:
         self.page = None
         self.profile = None
         self.worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper() or None
-        self.download_cdp_session = None
         self._last_prompt_attempts = 0
         # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
         # If the same card returns, let the normal retry/profile failover handle it.
@@ -10582,17 +10686,6 @@ class FlowController:
 
         self.profile = profile
         self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
-        if self.worker_id and FLOW_PARALLEL_WORKERS == 2:
-            try:
-                download_dir = get_flow_worker_download_dir(self.worker_id)
-                self.download_cdp_session = await self.browser.new_browser_cdp_session()
-                await self.download_cdp_session.send("Browser.setDownloadBehavior", {
-                    "behavior": "allow", "downloadPath": str(download_dir), "eventsEnabled": True,
-                })
-                log.info("[Flow Download] Worker download directory=%s", download_dir)
-            except Exception as download_exc:
-                log.warning("[Flow Download] Не удалось задать изолированную папку для %s: %s",
-                            self.worker_id, str(download_exc)[:180])
         context = self.browser.contexts[0]
 
         # A QUIC recovery restart should return to the exact project URL that
@@ -10709,20 +10802,13 @@ class FlowController:
     async def disconnect(self, close_chrome: bool = False) -> int:
         profile = self.profile
         browser = self.browser
-        cdp_session = self.download_cdp_session
         stopped_processes = 0
 
         self.browser = None
         self.page = None
         self.profile = None
-        self.download_cdp_session = None
 
         try:
-            if cdp_session is not None:
-                try:
-                    await cdp_session.detach()
-                except Exception:
-                    pass
             # Detach Playwright/CDP before touching Chrome processes or Local State.
             if browser is not None:
                 try:
@@ -13874,7 +13960,6 @@ class FlowController:
         high_res_error = None
         if chosen is not None:
             ensure_directory(final_path.parent)
-            raw_tmp = final_path.with_suffix(".raw.part.mp4")
             high_res_timeout = FLOW_UPSCALE_DOWNLOAD_TIMEOUT
             log.info(
                 "[Flow Download] Сначала пробую скачать с апскейлом: '%s'; ожидание до %ss.",
@@ -13884,10 +13969,10 @@ class FlowController:
                 dl = await self.wait_download_from_click(
                     lambda: self._click_verified_download_item(chosen), timeout=high_res_timeout,
                 )
-                await dl.save_as(str(raw_tmp))
-                if not is_valid_video(raw_tmp):
-                    raise FlowTechnicalError(f"Скачанный апскейленный MP4 невалиден: {raw_tmp}")
-                raw_tmp.replace(final_path)
+                await _save_playwright_download(
+                    dl, final_path, is_valid_video, "video", worker_id=self.worker_id,
+                    validation_label="Скачанный апскейленный MP4 невалиден",
+                )
                 log.info(
                     "[Flow Download] ✅ Видео скачано с апскейлом (%s): %s | %.2fs",
                     chosen_label, final_path, get_duration(final_path) or 0.0,
@@ -13937,8 +14022,6 @@ class FlowController:
                 f"{detail}. Видимые пункты меню: {labels[:15]}"
             )
 
-        raw_tmp = final_path.with_suffix(".raw.part.mp4")
-        raw_tmp.unlink(missing_ok=True)
         await self._resolve_verified_flow_download_target(fallback=True)
         log.info("[Flow Download] Запасной вариант после апскейла: '%s' (timeout=%ss).", chosen_label,
                  FLOW_DOWNLOAD_TIMEOUT)
@@ -13954,10 +14037,10 @@ class FlowController:
                 f"Видео в Flow не удалялось; текст страницы: {body}"
             ) from exc
 
-        await dl.save_as(str(raw_tmp))
-        if not is_valid_video(raw_tmp):
-            raise FlowTechnicalError(f"Скачанный Flow MP4 невалиден: {raw_tmp}")
-        raw_tmp.replace(final_path)
+        await _save_playwright_download(
+            dl, final_path, is_valid_video, "video", worker_id=self.worker_id,
+            validation_label="Скачанный Flow MP4 невалиден",
+        )
         log.info(
             "[Flow Download] ✅ Видео скачано запасным вариантом (%s): %s | %.2fs",
             chosen_label, final_path, get_duration(final_path) or 0.0,
@@ -13998,17 +14081,10 @@ class FlowController:
             return menu_button
 
         async def save_image_download(dl, quality_label: str) -> Path:
-            raw_tmp = final_path.with_suffix(".raw.part.jpg")
-            try:
-                raw_tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
-            await dl.save_as(str(raw_tmp))
-            if not is_valid_image(raw_tmp):
-                raise FlowTechnicalError(
-                    f"Скачанное изображение Flow невалидно ({quality_label}): {raw_tmp}"
-                )
-            raw_tmp.replace(final_path)
+            await _save_playwright_download(
+                dl, final_path, is_valid_image, "image", worker_id=self.worker_id,
+                validation_label=f"Скачанное изображение Flow невалидно ({quality_label})",
+            )
             log.info(
                 "[Flow Download] ✅ Изображение скачано (%s): %s",
                 quality_label, final_path,
