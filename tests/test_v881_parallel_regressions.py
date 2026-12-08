@@ -133,7 +133,7 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
     assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
     assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
     assert "Browser.setDownloadBehavior" in connect_text and "get_flow_worker_download_dir" in connect_text
-    assert "download_cdp_session.detach()" in disconnect_text
+    assert "cdp_session.detach()" in disconnect_text
     assert "FLOW_PARALLEL_SUBMIT_LOCK" in submit_text
     assert "FLOW_PARALLEL_SUBMIT_STAGGER_SEC" in submit_text
     assert "FLOW_WORKER_CONTEXT" in SOURCE and "_FlowWorkerLogFilter" in SOURCE
