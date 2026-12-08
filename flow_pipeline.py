@@ -7678,41 +7678,58 @@ def _scene_requires_visible_person(text: str, context_before: str = "", context_
 
 
 def _is_descriptive_environment_scene(text: str, character_bible: dict[str, Any] | None = None) -> bool:
-    """Keep environment/object descriptions empty-cast unless a person visibly acts or speaks."""
+    """Keep environment/object descriptions empty-cast unless a human/known character visibly acts."""
     current = re.sub(r"\s+", " ", _scene_subject_text(str(text or ""))).strip()
     if not current:
         return False
-    direct_action = re.search(
-        r"\b(?:walk(?:s|ed|ing)?|run(?:s|ning)?|enter(?:s|ed|ing)?|open(?:s|ed|ing)?|close(?:s|ed|ing)?|"
-        r"look(?:s|ed|ing)?|turn(?:s|ed|ing)?|stand(?:s|ing)?|sat|sit(?:s|ting)?|arriv(?:e|es|ed)|leave(?:s|d|ing)?|"
-        r"take(?:s|n|ing)?|give(?:s|n|ing)?|hold(?:s|ing)?|smil(?:e|es|ed|ing)|said|says|asked|replied|"
-        r"ид[её]т|ш[её]л|шла|вош[её]л|вошла|открыл|открыла|закрыл|закрыла|смотрит|посмотрел|стоял|стояла|"
-        r"сел|села|встал|встала|взял|взяла|передал|передала|сказал|сказала|спросил|ответил|"
-        r"camin(?:a|ó|aba)|entr(?:a|ó)|abri(?:ó|eron)|mir(?:a|ó)|dij(?:o|eron)|szed(?:ł|ła)|wesz(?:edł|ła)|"
-        r"otworzy(?:ł|ła)|powiedział|zapytał)\b",
-        current, flags=re.IGNORECASE,
-    )
-    if direct_action:
-        return False
+
     entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
     for entry in entries if isinstance(entries, list) else []:
         if isinstance(entry, dict) and _text_mentions_character(current, entry):
             return False
-    environment = re.search(
+
+    # A generic verb such as "stands", "opens", or "moves" is not sufficient:
+    # the grammatical subject must be a person/character, not a lighthouse, door or object.
+    human_action = re.search(
+        r"\b(?:a|an|the|one|young|old|elderly|small|little|tall|young\s+man|young\s+woman)?\s*"
+        r"(?:man|woman|boy|girl|person|human|travell?er|wanderer|stranger|figure|soldier|farmer|"
+        r"mother|father|child|protagonist|hero|someone|he|she|they|"
+        r"мужчина|женщина|мальчик|девочка|человек|путник|путешественник|странник|фигура|солдат|"
+        r"герой|мать|отец|реб[её]нок|он|она|они|"
+        r"hombre|mujer|niño|niña|persona|viajero|figura|soldado|madre|padre|"
+        r"mężczyzna|kobieta|chłopiec|dziewczynka|człowiek|wędrowiec|postać|żołnierz)"
+        r"\b.{0,90}\b(?:walk(?:s|ed|ing)?|run(?:s|ning)?|enter(?:s|ed|ing)?|open(?:s|ed|ing)?|"
+        r"close(?:s|d|ing)?|look(?:s|ed|ing)?|turn(?:s|ed|ing)?|stand(?:s|ing)?|stood|sat|sit(?:s|ting)?|"
+        r"arriv(?:e|es|ed)|leave(?:s|d|ing)?|take(?:s|n|ing)?|give(?:s|n|ing)?|hold(?:s|ing)?|"
+        r"smil(?:e|es|ed|ing)|cry(?:s|ing)|said|says|asked|replied|whispered|grew|grows|appeared|emerged|"
+        r"ид[её]т|ш[её]л|шла|вош[её]л|вошла|открыл|открыла|закрыл|закрыла|смотрит|посмотрел|"
+        r"стоял|стояла|стоит|сел|села|встал|встала|взял|взяла|передал|передала|сказал|сказала|"
+        r"спросил|ответил|вырос|выросла|появился|появилась|"
+        r"camina|caminó|entró|abrió|miró|dijo|"
+        r"szedł|szła|weszedł|weszła|otworzył|otworzyła|powiedział|zapytał)\b",
+        current, flags=re.IGNORECASE,
+    )
+    if human_action:
+        return False
+
+    environment_or_object = re.search(
         r"\b(?:lighthouse|beacon|cliff|coast|shore|mountain|valley|forest|desert|plain|landscape|village|town|city|"
         r"street|road|bridge|building|house|cabin|hut|interior|room|hall|church|tower|castle|barn|farm|harbour|harbor|"
         r"ocean|sea|river|lake|rain|snow|fog|storm|weather|clouds?|sunset|sunrise|stone|wall|door|window|table|box|"
-        r"crate|document|letter|tool|machine|маяк|скал[аы]|берег|побережье|гора|долина|лес|пустыня|пейзаж|деревня|"
-        r"город|улица|дорога|мост|здание|дом|хижина|интерьер|комната|зал|церковь|башня|замок|сарай|ферма|гавань|"
-        r"океан|море|река|озеро|дождь|снег|туман|шторм|погода|облака|закат|рассвет|камень|стена|дверь|окно|"
-        r"стол|ящик|документ|письмо|инструмент|механизм|faro|acantilado|costa|montaña|valle|bosque|desierto|"
-        r"paisaje|pueblo|ciudad|calle|carretera|puente|edificio|casa|cabaña|habitación|iglesia|torre|castillo|"
-        r"granero|puerto|océano|mar|río|lago|lluvia|nieve|niebla|tormenta|clima|nubes|atardecer|amanecer|"
-        r"latarnia|klif|wybrzeże|góra|dolina|krajobraz|wieś|miasto|ulica|droga|most|budynek|dom|chata|"
-        r"wnętrze|pokój|kościół|wieża|zamek|stodoła|port|morze|rzeka|jezioro|deszcz|śnieg|mgła|burza|chmury)\b",
+        r"crate|document|letter|tool|machine|key|coin|watch|lamp|rope|thread|book|map|suitcase|"
+        r"маяк|скал[аы]|берег|побережье|гора|долина|лес|пустыня|пейзаж|деревня|город|улица|дорога|мост|здание|дом|"
+        r"хижина|интерьер|комната|зал|церковь|башня|замок|сарай|ферма|гавань|океан|море|река|озеро|дождь|снег|"
+        r"туман|шторм|погода|облака|закат|рассвет|камень|стена|дверь|окно|стол|ящик|документ|письмо|инструмент|"
+        r"механизм|ключ|монета|часы|лампа|вер[её]вка|нитка|книга|карта|чемодан|предмет|"
+        r"faro|acantilado|costa|montaña|valle|bosque|desierto|paisaje|pueblo|ciudad|calle|carretera|puente|"
+        r"edificio|casa|cabaña|habitación|iglesia|torre|castillo|granero|puerto|océano|mar|río|lago|lluvia|"
+        r"nieve|niebla|tormenta|clima|nubes|atardecer|amanecer|llave|moneda|reloj|lámpara|cuerda|libro|mapa|"
+        r"latarnia|klif|wybrzeże|góra|dolina|krajobraz|wieś|miasto|ulica|droga|most|budynek|dom|chata|wnętrze|"
+        r"pokój|kościół|wieża|zamek|stodoła|port|morze|rzeka|jezioro|deszcz|śnieg|mgła|burza|chmury|klucz|"
+        r"moneta|zegar|lampa|lina|książka|mapa)\b",
         current, flags=re.IGNORECASE,
     )
-    return bool(environment)
+    return bool(environment_or_object)
 
 
 def _infer_scene_cast_mode(
