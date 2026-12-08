@@ -26173,23 +26173,24 @@ async def process_project(
         log.info("✅ [Story Delivery] Текст истории сохранён рядом с финальным видео: %s", story_text_target)
         try:
             youtube_chapters = build_youtube_chapters(segments, float(audio_duration), project_lang)
-        state.data["youtube_chapters"] = youtube_chapters
-        state.save()
-        description_text = call_text_api(
+            state.data["youtube_chapters"] = youtube_chapters
+            state.save()
+            description_text = call_text_api(
                 f"Write a compact YouTube description in {narration_language_name(project_lang)}. "
                 "Give 2-3 lively spoiler-free teaser sentences based only on the title and opening premise, "
                 "then a concise transparent creator note stating that the script, editing, and visual adaptation "
                 "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
                 "Return only the description text. "
-                f"TITLE: {title[:240]}\nOPENING: {story_body_for_delivery[:1200]}"
+                f"TITLE: {title[:240]}\\nOPENING: {story_body_for_delivery[:1200]}"
             )
             if description_text or youtube_chapters:
                 description_path = final_render_dir / "YouTube_Description.txt"
                 final_description = append_youtube_chapters_block(description_text or "", youtube_chapters)
-                description_path.write_text(final_description.rstrip() + "\n", encoding="utf-8")
+                description_path.write_text(final_description.rstrip() + "\\n", encoding="utf-8")
                 log.info("[Story Delivery] YouTube description saved: %s | chapters=%s",
                          description_path, len(youtube_chapters))
         except Exception as description_exc:
+            log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
             log.warning("[Story Delivery] Не удалось сохранить YouTube_Description.txt; продолжаю выдачу: %s", description_exc)
 
         # Character references and character_bible are internal production assets, not deliverables.
