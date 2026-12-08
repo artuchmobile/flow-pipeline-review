@@ -358,6 +358,9 @@ def test_tts_chunks_are_levelled_and_joined_without_trimming():
             _rms_db(quiet_slice), _rms_db(loud_slice)
         )
         assert "VOICE DELIVERY ANCHOR V88.2" in SOURCE
+        tts_source = _function_source("text_to_speech_gemini")
+        assert '"speechMetadata": {' in tts_source
+        assert '"speech_metadata": {' not in tts_source
         assert "level_and_join_tts_chunks(valid_chunks, raw_audio" in SOURCE
 
 
