@@ -35,7 +35,48 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
-PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.5"
+
+_FLOW_UPLOAD_ALLOWED_LABELS = frozenset({
+    "upload", "upload media", "upload image", "upload file",
+    "загрузить", "загрузить медиа", "загрузить файл", "загрузить изображение",
+})
+_FLOW_UPLOAD_BLOCKED_LABELS = frozenset({"uploads", "загрузки"})
+_FLOW_UPLOAD_ICON_NAMES = (
+    "upload", "cloud upload", "drive folder upload", "add photo alternate",
+)
+
+
+def _normalize_flow_upload_label(value: Any) -> str:
+    """Normalize visible/accessibility labels without conflating Uploads with Upload."""
+    return re.sub(r"\s+", " ", str(value or "").replace("_", " ").strip().casefold())
+
+
+def _flow_upload_button_matches(
+        label: Any, aria_label: Any = "", icon_names: Any = "",
+        role: Any = "", css_class: Any = "",
+) -> bool:
+    """Match Flow's real upload action while rejecting the plural Uploads navigation tab."""
+    visible = _normalize_flow_upload_label(label)
+    accessible = _normalize_flow_upload_label(aria_label)
+    normalized_role = _normalize_flow_upload_label(role)
+    if normalized_role in {"tab", "navigation tab"}:
+        return False
+    if visible in _FLOW_UPLOAD_BLOCKED_LABELS or accessible in _FLOW_UPLOAD_BLOCKED_LABELS:
+        return False
+    if visible in _FLOW_UPLOAD_ALLOWED_LABELS or accessible in _FLOW_UPLOAD_ALLOWED_LABELS:
+        return True
+
+    combined = " ".join(part for part in (visible, accessible) if part)
+    if re.search(r"\b(?:uploads|загрузки)\b", combined):
+        return False
+    has_upload_wording = bool(re.search(r"\b(?:upload|загрузить)\b", combined))
+    icon_text = _normalize_flow_upload_label(icon_names)
+    has_upload_icon = any(name in icon_text for name in _FLOW_UPLOAD_ICON_NAMES)
+    # The icon path is intentionally stricter than the exact-label path: both an
+    # upload-related accessible/visible label and a known upload icon are required.
+    return has_upload_wording and has_upload_icon
+
+PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -11355,10 +11396,10 @@ class FlowController:
         except Exception:
             return 0
 
-    async def _find_image_upload_input(self):
-        """Prefer an image-capable file input; avoid unrelated video/project import inputs."""
+    async def _find_image_upload_input(self, scope=None):
+        """Prefer an image-capable file input, optionally scoped to the active Flow dialog."""
         try:
-            inputs = self.page.locator('input[type="file"]')
+            inputs = (scope if scope is not None else self.page).locator('input[type="file"]')
             count = await inputs.count()
             candidates: list[tuple[int, Any]] = []
             for index in range(count):
@@ -11440,106 +11481,313 @@ class FlowController:
         except Exception:
             return False
 
-    async def _click_upload_action(self, file_path: Path) -> None:
-        """Choose a local file through Playwright's file-chooser event, closing Windows' picker automatically."""
-        file_path = Path(file_path).expanduser().resolve()
-        if not file_path.is_file():
-            raise FlowTechnicalError(f"Файл референса не найден на диске: {file_path}")
-        # If a previous version of the pipeline left a native Open dialog behind, clear it first.
-        self._close_native_file_dialog_if_open()
-
-        targets: list[Any] = []
-        # Grounded in the observed Flow DOM: span.upload-container > span.upload-text.
-        for selector in ("span.upload-container", "span.upload-text"):
+    async def _flow_active_asset_dialog(self):
+        """Return the visible Flow Insert/assets dialog, not the underlying page sidebar."""
+        selectors = (
+            '[role="dialog"]',
+            '[aria-modal="true"]',
+            ".mat-mdc-dialog-container",
+            ".cdk-overlay-pane",
+        )
+        marker = re.compile(
+            r"(?i)(?:добавить\s+в\s+запрос|add\s+to\s+(?:prompt|request)|\binsert\b)"
+        )
+        for selector in selectors:
             try:
                 loc = self.page.locator(selector)
+                for index in range(await loc.count()):
+                    dialog = loc.nth(index)
+                    if not await dialog.is_visible():
+                        continue
+                    try:
+                        visible_text = await dialog.inner_text()
+                    except Exception:
+                        visible_text = await dialog.evaluate("el => el.textContent || ''")
+                    try:
+                        has_assets = await dialog.locator(".asset-text .asset-title").count() > 0
+                    except Exception:
+                        has_assets = False
+                    if marker.search(str(visible_text or "")) or has_assets:
+                        return dialog
+            except Exception:
+                continue
+        return None
+
+    async def _flow_find_upload_button(
+            self, scope, *, footer_only: bool = False, legacy_only: bool = False
+    ):
+        """Find a visible upload action inside a given scope using text, aria-label and icon."""
+        if footer_only:
+            selectors = (".sidebar-footer-btn-text",)
+        elif legacy_only:
+            selectors = ("span.upload-container", "span.upload-text")
+        else:
+            selectors = (
+                ".sidebar-footer-btn-text",
+                "button",
+                '[role="button"]',
+                '[role="menuitem"]',
+                "span.upload-container",
+                "span.upload-text",
+            )
+        for selector in selectors:
+            try:
+                loc = scope.locator(selector)
                 for index in range(await loc.count()):
                     item = loc.nth(index)
                     if not await item.is_visible():
                         continue
-                    button = item.locator("xpath=ancestor::button[1]")
-                    role_button = item.locator("xpath=ancestor::*[@role='button'][1]")
-                    if await button.count() and await button.is_visible():
-                        target = button
-                    elif await role_button.count() and await role_button.is_visible():
-                        target = role_button
-                    else:
-                        target = item if selector.endswith("upload-container") else item.locator("xpath=..")
-                    targets.append(target)
+
+                    target = item
+                    for ancestor_selector in (
+                        "xpath=ancestor::button[1]",
+                        'xpath=ancestor::*[@role="button"][1]',
+                        'xpath=ancestor::*[@role="menuitem"][1]',
+                    ):
+                        try:
+                            ancestor = item.locator(ancestor_selector)
+                            if await ancestor.count() and await ancestor.is_visible():
+                                target = ancestor
+                                break
+                        except Exception:
+                            continue
+
+                    try:
+                        metadata = await target.evaluate(
+                            """el => {
+                                const marker = el.querySelector('.sidebar-footer-btn-text');
+                                const text = (marker && (marker.innerText || marker.textContent))
+                                    || el.innerText || el.textContent || '';
+                                const iconNodes = [...el.querySelectorAll(
+                                    'mat-icon, [data-icon], [class*="icon"], svg'
+                                )];
+                                const icons = iconNodes.map(node => [
+                                    node.textContent || '',
+                                    node.getAttribute('aria-label') || '',
+                                    node.getAttribute('data-icon') || '',
+                                    typeof node.className === 'string' ? node.className : ''
+                                ].join(' ')).join(' ');
+                                return {
+                                    text: String(text).replace(/\\s+/g, ' ').trim(),
+                                    aria: el.getAttribute('aria-label') || '',
+                                    icons,
+                                    role: el.getAttribute('role') || '',
+                                    className: typeof el.className === 'string' ? el.className : ''
+                                };
+                            }"""
+                        )
+                    except Exception:
+                        continue
+                    if not _flow_upload_button_matches(
+                        metadata.get("text", ""),
+                        metadata.get("aria", ""),
+                        metadata.get("icons", ""),
+                        metadata.get("role", ""),
+                        metadata.get("className", ""),
+                    ):
+                        continue
+                    try:
+                        if await target.is_enabled():
+                            return target
+                    except Exception:
+                        continue
             except Exception:
                 continue
+        return None
 
-        # Accessible-name fallback for UI wording variants.
-        for role in ("button", "menuitem"):
+    async def _flow_upload_debug_report(self, dialog=None) -> str:
+        """Collect useful UI evidence when the upload action cannot be located."""
+        buttons = []
+        if dialog is not None:
             try:
-                loc = self.page.get_by_role(role, name=re.compile(r"(?i)^\s*(upload|загрузить)\s*$"))
+                loc = dialog.locator('button, [role="button"], [role="menuitem"]')
                 for index in range(await loc.count()):
                     item = loc.nth(index)
-                    if await item.is_visible() and await item.is_enabled():
-                        targets.append(item)
+                    try:
+                        if not await item.is_visible():
+                            continue
+                        label = (await item.inner_text()).strip()
+                        aria = (await item.get_attribute("aria-label") or "").strip()
+                        buttons.append({"text": label[:140], "aria-label": aria[:140]})
+                    except Exception:
+                        continue
             except Exception:
-                continue
+                pass
+        footer = []
+        try:
+            loc = self.page.locator(".sidebar-footer-btn-text")
+            for index in range(await loc.count()):
+                item = loc.nth(index)
+                try:
+                    footer.append({
+                        "visible": await item.is_visible(),
+                        "text": (await item.inner_text()).strip()[:140],
+                    })
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return f"modal_buttons={buttons!r}; sidebar_footer_btn_text={footer!r}"
 
-        seen: set[str] = set()
-        for target in targets:
-            try:
-                signature = await target.evaluate("el => el.outerHTML.slice(0, 300)")
-            except Exception:
-                signature = str(id(target))
-            if signature in seen:
-                continue
-            seen.add(signature)
-            try:
-                # Important: do not click Upload and later call input.set_input_files().
-                # The click opens a native Windows file dialog, which stays visible if not
-                # handled through Playwright's file-chooser event.
-                async with self.page.expect_file_chooser(timeout=8_000) as chooser_info:
-                    await target.click(timeout=5_000)
-            except PlaywrightTimeoutError as exc:
-                # Recovery for a UI build where the dialog opens but Playwright misses its event:
-                # close only a foreground standard Windows file picker, then set the HTML input directly.
-                closed_dialog = self._close_native_file_dialog_if_open()
-                upload_input = await self._find_image_upload_input()
-                if closed_dialog and upload_input is not None:
+    async def _flow_upload_file_via_button(self, target, file_path: Path, input_scope=None) -> None:
+        """Click a verified upload action and feed its file chooser without leaving Windows dialogs open."""
+        try:
+            async with self.page.expect_file_chooser(timeout=8_000) as chooser_info:
+                await target.click(timeout=5_000)
+        except PlaywrightTimeoutError as exc:
+            closed_dialog = self._close_native_file_dialog_if_open()
+            upload_input = await self._find_image_upload_input(
+                scope=input_scope if input_scope is not None else self.page
+            )
+            if closed_dialog and upload_input is not None:
+                try:
+                    await upload_input.set_input_files(str(file_path), timeout=10_000)
+                    log.warning(
+                        "[Flow Reference] Системное окно закрыто; файл передан через input: %s",
+                        file_path.name,
+                    )
+                    return
+                except Exception as fallback_exc:
+                    raise FlowTechnicalError(
+                        f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
+                    ) from fallback_exc
+            raise FlowTechnicalError(
+                "Кнопка загрузки обнаружена и нажата, но Playwright не перехватил file chooser; "
+                "резервный input недоступен."
+            ) from exc
+        except Exception as exc:
+            raise FlowTechnicalError(
+                f"Не удалось открыть выбор файла Flow для {file_path.name}: {exc}"
+            ) from exc
+
+        try:
+            chooser = await chooser_info.value
+            await chooser.set_files(str(file_path), timeout=10_000)
+            await asyncio.sleep(0.45)
+            log.info("[Flow Reference] Файл передан через Upload media: %s", file_path.name)
+        except Exception as exc:
+            raise FlowTechnicalError(
+                f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
+            ) from exc
+
+    async def _click_upload_action(self, file_path: Path) -> None:
+        """Upload a reference through the Insert dialog or the page-level sidebar footer."""
+        file_path = Path(file_path).expanduser().resolve()
+        if not file_path.is_file():
+            raise FlowTechnicalError(f"Файл референса не найден на диске: {file_path}")
+        self._close_native_file_dialog_if_open()
+
+        # The refreshed Flow UI can render the Upload media trigger asynchronously.
+        # Poll for up to 2.5 seconds instead of failing on the first 30-40 ms snapshot.
+        deadline = time.monotonic() + 2.5
+        dialog = None
+        while time.monotonic() < deadline:
+            dialog = await self._flow_active_asset_dialog()
+            if dialog is not None:
+                upload_input = await self._find_image_upload_input(scope=dialog)
+                if upload_input is not None:
                     try:
                         await upload_input.set_input_files(str(file_path), timeout=10_000)
-                        log.warning(
-                            "[Flow Reference] Системное окно закрыто; файл передан через скрытый input: %s",
+                        log.info(
+                            "[Flow Reference] Файл передан через input внутри Insert dialog: %s",
                             file_path.name,
                         )
                         return
-                    except Exception as fallback_exc:
-                        raise FlowTechnicalError(
-                            f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
-                        ) from fallback_exc
-                raise FlowTechnicalError(
-                    "Кнопка 'Загрузить' нажата, но Playwright не перехватил системное окно выбора файла. "
-                    "Автоматический резервный способ передачи файла тоже недоступен."
-                ) from exc
-            except Exception:
-                continue
+                    except Exception as exc:
+                        log.warning(
+                            "[Flow Reference] Input внутри Insert dialog найден, но set_input_files не сработал: %s",
+                            str(exc)[:180],
+                        )
+                target = await self._flow_find_upload_button(dialog)
+                if target is not None:
+                    await self._flow_upload_file_via_button(target, file_path, input_scope=dialog)
+                    return
+            else:
+                # Preserve compatibility with older Flow builds whose popup exposed
+                # span.upload-container / span.upload-text rather than a dialog.
+                legacy_target = await self._flow_find_upload_button(
+                    self.page, legacy_only=True
+                )
+                if legacy_target is not None:
+                    await self._flow_upload_file_via_button(
+                        legacy_target, file_path, input_scope=self.page
+                    )
+                    return
+            await asyncio.sleep(0.10)
 
+        # The new picker has no upload action in its modal: close it and use the
+        # independent Upload media action in the left page sidebar footer.
+        if dialog is not None:
             try:
-                chooser = await chooser_info.value
-                await chooser.set_files(str(file_path), timeout=10_000)
-                await asyncio.sleep(0.45)
+                await self.page.keyboard.press("Escape")
+                await asyncio.sleep(0.25)
+            except Exception:
+                pass
+            still_open = await self._flow_active_asset_dialog()
+            if still_open is not None:
+                close_patterns = re.compile(r"(?i)^\s*(close|закрыть)\s*$")
+                try:
+                    close = self.page.get_by_role("button", name=close_patterns)
+                    for index in range(await close.count()):
+                        item = close.nth(index)
+                        if await item.is_visible() and await item.is_enabled():
+                            await item.click(timeout=1_500)
+                            await asyncio.sleep(0.2)
+                            break
+                except Exception:
+                    pass
+                still_open = await self._flow_active_asset_dialog()
+            if still_open is not None:
+                diagnostic = await self._flow_upload_debug_report(dialog)
+                log.error("[Flow Reference] Insert dialog не закрылся; %s", diagnostic)
+                raise FlowTechnicalError(
+                    "Не удалось закрыть модалку '+' перед загрузкой через футер Flow. " + diagnostic
+                )
+
+        footer_button = await self._flow_find_upload_button(
+            self.page, footer_only=True
+        )
+        if footer_button is not None:
+            await self._flow_upload_file_via_button(
+                footer_button, file_path, input_scope=self.page
+            )
+        else:
+            # Some builds bind the footer button to a hidden page-level file input.
+            upload_input = await self._find_image_upload_input(scope=self.page)
+            if upload_input is None:
+                diagnostic = await self._flow_upload_debug_report(dialog)
+                log.error("[Flow Reference] Не найдена кнопка Upload media; %s", diagnostic)
+                raise FlowTechnicalError(
+                    "В модалке '+' не найдена кнопка загрузки, а в футере основного сайдбара "
+                    "нет доступного Upload media/input. " + diagnostic
+                )
+            try:
+                await upload_input.set_input_files(str(file_path), timeout=10_000)
                 log.info(
-                    "[Flow Reference] Файл передан через автоматизированный выбор и системное окно закрыто: %s",
+                    "[Flow Reference] Файл передан через связанный page-level input: %s",
                     file_path.name,
                 )
-                return
             except Exception as exc:
+                diagnostic = await self._flow_upload_debug_report(dialog)
                 raise FlowTechnicalError(
-                    f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
+                    f"Не удалось передать {file_path.name} через page-level input: {exc}; {diagnostic}"
                 ) from exc
 
-        raise FlowTechnicalError(
-            "Меню '+' открылось, но пункт 'Загрузить' не найден в интерфейсе Flow."
+        # The file is now in the profile's asset library. Reopen '+' so the caller
+        # can wait for and select this exact filename, then click Add to prompt.
+        await asyncio.sleep(0.45)
+        if not await self._asset_picker_is_open():
+            await self._click_add_menu_control()
+        log.info(
+            "[Flow Reference] Upload media выполнен через футер сайдбара; asset picker открыт для выбора: %s",
+            file_path.name,
         )
 
     async def _asset_picker_is_open(self) -> bool:
         """Return True when Flow's insert/assets popup is already open."""
-        for selector in ("span.upload-container", ".asset-text .asset-title"):
+        if await self._flow_active_asset_dialog() is not None:
+            return True
+        for selector in ("span.upload-container", "span.upload-text", ".asset-text .asset-title"):
             try:
                 loc = self.page.locator(selector)
                 for index in range(await loc.count()):
@@ -21757,6 +22005,79 @@ def prepare_thumbnail_prompt_for_submission(
     return prepared
 
 
+def make_unique_flow_preview_reference_copy(source_preview: Path, work_dir: Path) -> Path:
+    """Create a content-addressed working copy so Flow cannot reuse another project's preview by name."""
+    source_preview = Path(source_preview).expanduser().resolve()
+    if not source_preview.is_file():
+        raise FlowTechnicalError(f"Оригинальное превью для Flow не найдено: {source_preview}")
+
+    digest = hashlib.sha256()
+    with source_preview.open("rb") as source_stream:
+        for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    full_hash = digest.hexdigest()
+    suffix = source_preview.suffix.casefold() or ".jpg"
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    target = work_dir / f"PREVIEW_REF_{full_hash[:8]}{suffix}"
+    if target.exists():
+        existing_hash = hashlib.sha256()
+        with target.open("rb") as target_stream:
+            for chunk in iter(lambda: target_stream.read(1024 * 1024), b""):
+                existing_hash.update(chunk)
+        if existing_hash.hexdigest() == full_hash:
+            return target
+        # Keep the short readable name in the normal case, but do not let even a
+        # theoretical 8-character collision make two different images share a Flow name.
+        target = work_dir / f"PREVIEW_REF_{full_hash[:8]}_{full_hash[8:16]}{suffix}"
+
+    if not target.exists():
+        shutil.copy2(source_preview, target)
+    return target
+
+
+def prepare_thumbnail_flow_reference_paths(
+        reference_paths: list[Path], work_dir: Path
+) -> tuple[list[Path], list[Path]]:
+    """Replace Preview_Original references with short content-hashed working copies."""
+    upload_paths: list[Path] = []
+    temporary_paths: list[Path] = []
+    for raw_path in reference_paths or []:
+        reference = Path(raw_path)
+        if reference.stem.casefold() == "preview_original":
+            working_copy = make_unique_flow_preview_reference_copy(reference, work_dir)
+            upload_paths.append(working_copy)
+            temporary_paths.append(working_copy)
+        else:
+            upload_paths.append(reference)
+    return upload_paths, temporary_paths
+
+
+async def generate_thumbnail_with_unique_flow_references(
+        manager, playwright, prompt: str, output_path: Path,
+        reference_paths: list[Path], work_dir: Path,
+) -> None:
+    """Generate a thumbnail with per-content preview names and always remove temporary copies."""
+    upload_paths, temporary_paths = prepare_thumbnail_flow_reference_paths(
+        reference_paths, work_dir
+    )
+    try:
+        await generate_flow_with_failover(
+            manager, playwright, "image", prompt, output_path,
+            reference_images=upload_paths,
+        )
+    finally:
+        for temporary_path in temporary_paths:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                log.warning(
+                    "[Preview] Не удалось удалить временный Flow reference %s: %s",
+                    temporary_path.name, cleanup_exc,
+                )
+
+
 def copy_original_preview(folder: Path, output_dir: Path) -> Path | None:
     source = find_project_preview(folder)
     if source is None:
@@ -24619,11 +24940,9 @@ async def process_project(
                 thumbnail_generation_prompt = prepare_thumbnail_prompt_for_submission(
                     str(thumb.get("prompt", "")), thumbnail_reference_paths, analysis, project_lang
                 )
-                await generate_flow_with_failover(
-                    manager, playwright, "image",
-                    thumbnail_generation_prompt,
-                    path,
-                    reference_images=thumbnail_reference_paths,
+                await generate_thumbnail_with_unique_flow_references(
+                    manager, playwright, thumbnail_generation_prompt, path,
+                    thumbnail_reference_paths, state.work_dir,
                 )
             if not is_valid_image(path):
                 raise FlowTechnicalError(f"Thumbnail did not generate as a valid image: {path.name}")
@@ -24652,9 +24971,9 @@ async def process_project(
                     safe_thumb_prompt = prepare_thumbnail_prompt_for_submission(
                         safe_thumb_core, safe_thumb_refs, analysis, project_lang
                     )
-                    await generate_flow_with_failover(
-                        manager, playwright, "image", safe_thumb_prompt, path,
-                        reference_images=safe_thumb_refs,
+                    await generate_thumbnail_with_unique_flow_references(
+                        manager, playwright, safe_thumb_prompt, path,
+                        safe_thumb_refs, state.work_dir,
                     )
                     if not is_valid_image(path):
                         raise FlowTechnicalError(f"Neutral replacement thumbnail was not generated: {path.name}")

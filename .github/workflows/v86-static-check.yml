@@ -131,6 +131,7 @@ jobs:
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
           ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
@@ -1244,6 +1245,7 @@ jobs:
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
               'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
           ))
           assert "repair_image_side_seam(image_path)" in source
           assert "FULL_BLEED_FRAME_RULES" in source and "MULTI_REFERENCE_SINGLE_SHOT_RULE" in source

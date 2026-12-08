@@ -1,0 +1,51 @@
+name: V87.6 Flow upload and preview reference regressions
+on:
+  push:
+    branches:
+      - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+    paths:
+      - flow_pipeline.py
+      - tests/test_v87_2_regressions.py
+      - tests/test_v875_regressions.py
+      - tests/test_v876_regressions.py
+      - .github/workflows/v87-6-regression.yml
+jobs:
+  v87-6:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure FFmpeg, Pillow, NumPy and Unicode font are available
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y fonts-dejavu-core
+          fi
+          python -m pip install --disable-pip-version-check pillow numpy
+      - name: Compile and validate symbol table
+        run: |
+          python -m py_compile flow_pipeline.py
+          python - <<'PY'
+          import pathlib
+          import symtable
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          table = symtable.symtable(source, "flow_pipeline.py", "exec")
+          pending = [table]
+          while pending:
+              scope = pending.pop()
+              for name in scope.get_identifiers():
+                  scope.lookup(name)
+              pending.extend(scope.get_children())
+          print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
+          PY
+      - name: Run retained V84-V87.5 and new V87.6 isolated regressions, including FFmpeg
+        run: |
+          python tests/test_v87_2_regressions.py
+          python tests/test_v875_regressions.py
+          python tests/test_v876_regressions.py

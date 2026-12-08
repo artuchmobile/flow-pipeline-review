@@ -410,7 +410,7 @@ def test_era_lock_and_anti_metaphor_prompt_rules(ns):
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "PIPELINE_VERSION" for target in node.targets)
     )
-    assert "V87.5" in version, version
+    assert any(tag in version for tag in ("V87.5", "V87.6")), version
 
 
 def test_midas_uses_clean_scene_description_not_global_face_locks(ns):
