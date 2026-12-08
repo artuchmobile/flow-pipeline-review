@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE_PATH = ROOT / "flow_pipeline.py"
+SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
 MODULE = ast.parse(SOURCE, filename="flow_pipeline.py")
 
 
@@ -25,6 +31,74 @@ def _helpers_namespace(*names: str):
     nodes = [_function(name) for name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "v881_helpers.py", "exec"), namespace)
     return namespace
+
+
+
+def test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies():
+    """Exercise import-time INFO logging with real temporary secret files."""
+    with tempfile.TemporaryDirectory(prefix="v881-import-") as temp_dir:
+        app_dir = Path(temp_dir)
+        shutil.copy2(SOURCE_PATH, app_dir / "flow_pipeline.py")
+        groq_keys = app_dir / "groq_keys.txt"
+        groq_keys.write_text("test_groq_key_for_import_probe\\n", encoding="utf-8")
+        (app_dir / "gemini_proxies.txt").write_text(
+            "127.0.0.1:8080\\n", encoding="utf-8"
+        )
+
+        # Stub browser-only adapters so this test exercises the real pipeline
+        # module import without launching a browser or requiring a local Chrome.
+        import_script = r"""
+import sys
+import types
+
+playwright_package = types.ModuleType("playwright")
+playwright_package.__path__ = []
+playwright_async_api = types.ModuleType("playwright.async_api")
+
+class StubPlaywrightTimeoutError(Exception):
+    pass
+
+playwright_async_api.async_playwright = lambda: None
+playwright_async_api.TimeoutError = StubPlaywrightTimeoutError
+playwright_package.async_api = playwright_async_api
+sys.modules["playwright"] = playwright_package
+sys.modules["playwright.async_api"] = playwright_async_api
+
+adguard_module = types.ModuleType("adguard_rotator")
+adguard_module.rotate_adguard_windows_vpn = lambda *args, **kwargs: None
+sys.modules["adguard_rotator"] = adguard_module
+
+import flow_pipeline as pipeline
+
+assert pipeline.GROQ_API_KEYS == ["test_groq_key_for_import_probe"], pipeline.GROQ_API_KEYS
+assert pipeline.GEMINI_PROXIES_LIST == ["http://127.0.0.1:8080"], pipeline.GEMINI_PROXIES_LIST
+
+# The filter must also be harmless if worker context is temporarily unavailable.
+del pipeline.FLOW_WORKER_CONTEXT
+pipeline.log.info("[Import Regression] log filter survived missing worker context")
+print("V88.1 clean subprocess import with Groq/proxy files: PASS")
+"""
+        env = os.environ.copy()
+        env["GROQ_KEYS_FILE"] = str(groq_keys)
+        prior_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(app_dir) + (os.pathsep + prior_pythonpath if prior_pythonpath else "")
+        result = subprocess.run(
+            [sys.executable, "-c", import_script],
+            cwd=app_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        output = (result.stdout or "") + "\\n" + (result.stderr or "")
+        assert result.returncode == 0, (
+            "Clean flow_pipeline import failed with temporary key/proxy files.\\n" + output
+        )
+        assert "[Groq Key Engine] Загружено API-ключей: 1" in output, output
+        assert "[Proxy Engine] ✅ Загружено прокси: 1" in output, output
+        assert "[Import Regression] log filter survived missing worker context" in output, output
+        assert "V88.1 clean subprocess import with Groq/proxy files: PASS" in output, output
 
 
 def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
@@ -160,6 +234,7 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
 
 
 def main():
+    test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies()
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
     test_worker_download_directories_are_zero_based_and_separate()
