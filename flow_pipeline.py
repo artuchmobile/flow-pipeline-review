@@ -77,7 +77,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-PIPELINE_VERSION = "2026-12-08-FLOW-PARALLEL-RAW-PREFETCH-V88.1"
+PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
