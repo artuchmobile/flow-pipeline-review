@@ -37,6 +37,19 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 from adguard_rotator import rotate_adguard_windows_vpn
 
 
+# V88.1 worker context and synchronization primitives are initialized before
+# logger filters are registered or import-time secret loaders emit log records.
+# Keep these above logging setup: load_groq_keys()/load_gemini_proxies() log
+# during module import when local key/proxy files are present.
+FLOW_PARALLEL_WORKERS = 2
+FLOW_PARALLEL_SUBMIT_STAGGER_SEC = 4.0
+FLOW_WORKER_CONTEXT = contextvars.ContextVar("flow_worker_id", default=None)
+FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
+FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
+FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
+
+
+
 _FLOW_UPLOAD_ALLOWED_LABELS = frozenset({
     "upload", "upload media", "upload image", "upload file",
     "загрузить", "загрузить медиа", "загрузить файл", "загрузить изображение",
@@ -1063,7 +1076,13 @@ log = logging.getLogger("flow_pipeline")
 
 class _FlowWorkerLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        worker_id = FLOW_WORKER_CONTEXT.get()
+        # Logging must never fail during module import, including early secret-file
+        # loading before optional worker state has been initialized.
+        ctx = globals().get("FLOW_WORKER_CONTEXT")
+        try:
+            worker_id = ctx.get() if ctx is not None else None
+        except Exception:
+            worker_id = None
         if worker_id and not str(record.msg).startswith(f"[{worker_id}]"):
             record.msg = f"[{worker_id}] {record.msg}"
         return True
@@ -10070,13 +10089,6 @@ def flow_submit_stagger_remaining(
     """Return the delay needed to keep prompt submissions at least minimum_gap apart."""
     return max(0.0, float(minimum_gap) - max(0.0, float(now) - float(last_submit_at)))
 
-
-FLOW_PARALLEL_WORKERS = 2
-FLOW_PARALLEL_SUBMIT_STAGGER_SEC = 4.0
-FLOW_WORKER_CONTEXT = contextvars.ContextVar("flow_worker_id", default=None)
-FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
-FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
-FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
 
 class _FlowProfilesTemporarilyBusy(RuntimeError):
     """Eligible Flow profiles are currently leased by the other worker."""
