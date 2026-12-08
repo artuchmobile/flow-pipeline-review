@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import ast
+import pathlib
+import tempfile
+from pathlib import Path
+
+SOURCE = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+MODULE = ast.parse(SOURCE, filename="flow_pipeline.py")
+
+
+def _function(name: str):
+    return next(
+        node for node in MODULE.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+def _class(name: str):
+    return next(node for node in MODULE.body if isinstance(node, ast.ClassDef) and node.name == name)
+
+
+def _helpers_namespace(*names: str):
+    namespace = {"Path": Path, "FLOW_WINDOW_WIDTH": 1020}
+    nodes = [_function(name) for name in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "v881_helpers.py", "exec"), namespace)
+    return namespace
+
+
+def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
+    ns = _helpers_namespace("_try_acquire_profile_lease", "_release_profile_lease")
+    busy_profiles: set[str] = set()
+    busy_ports: set[int] = set()
+    profile_owners: dict[str, str] = {}
+    port_owners: dict[int, str] = {}
+    acquire = ns["_try_acquire_profile_lease"]
+    release = ns["_release_profile_lease"]
+
+    assert acquire("pro_01", 9222, "W1", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not acquire("pro_01", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not acquire("pro_02", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not release("pro_01", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert busy_profiles == {"pro_01"} and busy_ports == {9222}
+    assert release("pro_01", 9222, "W1", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not busy_profiles and not busy_ports and not profile_owners and not port_owners
+    assert acquire("pro_02", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+
+
+def test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out():
+    choose = _helpers_namespace("choose_parallel_queue_kind")["choose_parallel_queue_kind"]
+    pending = {"video", "image"}
+    assert choose("video", pending, {"video", "image"}) == "video"
+    assert choose("image", pending, {"video", "image"}) == "image"
+    # W1 has no free video-capable profile, so it steals the remaining image queue.
+    assert choose("video", pending, {"image"}) == "image"
+    # Conversely, W2 can steal video when its image queue is unavailable/empty.
+    assert choose("image", pending, {"video"}) == "video"
+
+
+def test_worker_download_directories_are_zero_based_and_separate():
+    make_dir = _helpers_namespace("get_flow_worker_download_dir")["get_flow_worker_download_dir"]
+    with tempfile.TemporaryDirectory(prefix="v881-downloads-") as temp_dir:
+        root = Path(temp_dir)
+        w1 = make_dir("W1", root)
+        w2 = make_dir("W2", root)
+        assert w1 == root / "_dl_w0"
+        assert w2 == root / "_dl_w1"
+        assert w1.is_dir() and w2.is_dir()
+        assert w1 != w2
+
+
+def test_windows_worker_geometry_is_visible_and_non_overlapping():
+    geometry = _helpers_namespace("get_parallel_flow_window_geometry")["get_parallel_flow_window_geometry"]
+    work_area = (40, 30, 1900, 1050)
+    w1 = geometry("W1", work_area, window_width=1020, gap=8)
+    w2 = geometry("W2", work_area, window_width=1020, gap=8)
+    x1, y1, width1, height1, mode1 = w1
+    x2, y2, width2, height2, mode2 = w2
+    assert mode1 == "top_right" and mode2 == "bottom_right"
+    assert x1 == x2 == 880 and width1 == width2 == 1020
+    assert y1 == 30 and y2 >= y1 + height1
+    assert x1 + width1 <= work_area[2] and x2 + width2 <= work_area[2]
+    assert y1 + height1 <= work_area[3] and y2 + height2 <= work_area[3]
+    assert y1 + height1 <= y2, (w1, w2)
+    assert geometry(0, work_area, window_width=1020)[4] == "top_right"
+    assert geometry(1, work_area, window_width=1020)[4] == "bottom_right"
+
+
+def test_submit_stagger_enforces_four_second_minimum_gap():
+    remaining = _helpers_namespace("flow_submit_stagger_remaining")["flow_submit_stagger_remaining"]
+    assert remaining(100.0, 103.0, 4.0) == 1.0
+    assert remaining(100.0, 104.0, 4.0) == 0.0
+    assert remaining(100.0, 110.0, 4.0) == 0.0
+
+
+def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
+    constant = next(
+        node for node in MODULE.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "FLOW_PARALLEL_WORKERS" for target in node.targets)
+    )
+    assert isinstance(constant.value, ast.Constant) and constant.value.value == 2
+    assert "parallel_workers: int | None = None" in SOURCE
+    assert '"parallel_workers": parallel_workers' in SOURCE
+    assert "parallel_workers))" in SOURCE
+    pool = _class("ParallelFlowWorkerPool")
+    pool_text = ast.get_source_segment(SOURCE, pool) or ""
+    assert "process_project" not in pool_text
+    assert 'run_worker("W1", "video")' in pool_text
+    assert 'run_worker("W2", "image")' in pool_text
+    assert "await generate_flow_with_failover(" in pool_text
+    assert "queues = {\"video\": asyncio.Queue(), \"image\": asyncio.Queue()}" in pool_text
+
+    build_intro = ast.get_source_segment(SOURCE, _function("build_intro")) or ""
+    process_project = ast.get_source_segment(SOURCE, _function("process_project")) or ""
+    assert "await parallel_pool.generate(intro_jobs)" in build_intro
+    assert "await parallel_pool.generate(parallel_jobs)" in process_project
+    assert "parallel_prefetched_images" in process_project
+    assert "image_quality_issues(image_path, project_style)" in process_project
+    assert "ThreadPoolExecutor(\n                max_workers=1, thread_name_prefix=\"MiDaS-Parallax\"" in process_project
+    assert "ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None" in SOURCE
+
+
+def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
+    controller = _class("FlowController")
+    methods = {
+        node.name: node for node in controller.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    disconnect_text = ast.get_source_segment(SOURCE, methods["disconnect"]) or ""
+    chooser_text = ast.get_source_segment(SOURCE, methods["_flow_upload_file_via_button"]) or ""
+    connect_text = ast.get_source_segment(SOURCE, methods["connect"]) or ""
+    submit_text = ast.get_source_segment(SOURCE, methods["generate_start"]) or ""
+    assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
+    assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
+    assert "Browser.setDownloadBehavior" in connect_text and "get_flow_worker_download_dir" in connect_text
+    assert "download_cdp_session.detach()" in disconnect_text
+    assert "FLOW_PARALLEL_SUBMIT_LOCK" in submit_text
+    assert "FLOW_PARALLEL_SUBMIT_STAGGER_SEC" in submit_text
+    assert "FLOW_WORKER_CONTEXT" in SOURCE and "_FlowWorkerLogFilter" in SOURCE
+
+
+def main():
+    test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
+    test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
+    test_worker_download_directories_are_zero_based_and_separate()
+    test_windows_worker_geometry_is_visible_and_non_overlapping()
+    test_submit_stagger_enforces_four_second_minimum_gap()
+    test_parallel_mode_is_gated_and_reuses_one_sequential_process_project()
+    test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup()
+    print("V88.1 parallel workers, profile leases, work-stealing and isolation regressions: PASS")
+
+
+if __name__ == "__main__":
+    main()
