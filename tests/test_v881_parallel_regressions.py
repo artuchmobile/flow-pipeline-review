@@ -130,8 +130,12 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
     chooser_text = ast.get_source_segment(SOURCE, methods["_flow_upload_file_via_button"]) or ""
     connect_text = ast.get_source_segment(SOURCE, methods["connect"]) or ""
     submit_text = ast.get_source_segment(SOURCE, methods["generate_start"]) or ""
+    move_window = _function("move_profile_window_to_target")
+    move_window_text = ast.get_source_segment(SOURCE, move_window) or ""
     assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
     assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
+    assert "user32.ShowWindow(hwnd, 9)" in move_window_text
+    assert "user32.MoveWindow(" in move_window_text
     assert "Browser.setDownloadBehavior" in connect_text and "get_flow_worker_download_dir" in connect_text
     assert "cdp_session.detach()" in disconnect_text
     assert "FLOW_PARALLEL_SUBMIT_LOCK" in submit_text
