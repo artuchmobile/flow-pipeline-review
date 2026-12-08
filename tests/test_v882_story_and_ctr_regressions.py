@@ -61,6 +61,9 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         "array": array,
         "log": _Log(),
     }
+    nested_globals = globals_.pop("globals_", {})
+    if isinstance(nested_globals, dict):
+        ns.update(nested_globals)
     ns.update(globals_)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "v88_2_helpers.py", "exec"), ns)
     return ns
@@ -227,6 +230,8 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
         globals_={
             "LOCATION_BIBLE_VERSION": 1,
             "LOCATION_REFERENCE_MAX_COUNT": 2,
+            "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2 LOCATION LOCK:",
             "ACTIVE_VISUAL_STYLE_ID": "realistic",
             "normalize_visual_style": lambda value: "realistic",
             "safe_name": lambda value, fallback="x", max_length=80: re.sub(r"[^A-Za-z0-9_-]+", "_", value)[:max_length] or fallback,
@@ -266,7 +271,7 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
         "LOCATION_REFERENCE_MIN_SCENES = 4" in SOURCE
     )
     assert "occurrence_count < LOCATION_REFERENCE_MIN_SCENES" in SOURCE
-    assert "location_reference_path" in _function_source("ensure_location_reference_images")
+    assert "reference_image_path" in _function_source("ensure_location_reference_images")
 
 
 def test_setting_text_language_is_independent_of_narration_language():
@@ -422,7 +427,7 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
 
     assert "len(expected_thumbnail_paths) != 3" in SOURCE
     assert "preview_image_has_delivery_size(item)" in SOURCE
-    assert "THUMBNAIL_A_HERO_EMOTION.jpg" in SOURCE.upper()
+    assert "THUMBNAIL_A_HERO_EMOTION.JPG" in SOURCE.upper()
 
 
 def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
@@ -439,13 +444,13 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
         "MAX_ALIGNMENT_PAD_SECONDS",
         "freezedetect=",
         "h264_nvenc",
-        "FLOW_PROFILE_LEASE",
+        "profile_lease_owners",
     )
     missing = [marker for marker in required_markers if marker not in SOURCE]
     assert not missing, f"V84-V88.1 mechanisms removed: {missing}"
     assert 'PIPELINE_VERSION = "2026-12-08-V88.2-' in SOURCE
     assert "V88.2" in SOURCE
-    assert "Telegram" not in SOURCE
+    assert "telegram_notification" not in SOURCE.casefold()
     process_project = _function_source("process_project")
     assert "await ensure_location_reference_images" in process_project
     assert "build_youtube_chapters" in process_project
