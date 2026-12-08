@@ -11907,44 +11907,45 @@ class FlowController:
 
     async def _flow_upload_file_via_button(self, target, file_path: Path, input_scope=None) -> None:
         """Click a verified upload action and feed its file chooser without leaving Windows dialogs open."""
-        try:
-            async with self.page.expect_file_chooser(timeout=8_000) as chooser_info:
-                await target.click(timeout=5_000)
-        except PlaywrightTimeoutError as exc:
-            closed_dialog = self._close_native_file_dialog_if_open()
-            upload_input = await self._find_image_upload_input(
-                scope=input_scope if input_scope is not None else self.page
-            )
-            if closed_dialog and upload_input is not None:
-                try:
-                    await upload_input.set_input_files(str(file_path), timeout=10_000)
-                    log.warning(
-                        "[Flow Reference] Системное окно закрыто; файл передан через input: %s",
-                        file_path.name,
-                    )
-                    return
-                except Exception as fallback_exc:
-                    raise FlowTechnicalError(
-                        f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
-                    ) from fallback_exc
-            raise FlowTechnicalError(
-                "Кнопка загрузки обнаружена и нажата, но Playwright не перехватил file chooser; "
-                "резервный input недоступен."
-            ) from exc
-        except Exception as exc:
-            raise FlowTechnicalError(
-                f"Не удалось открыть выбор файла Flow для {file_path.name}: {exc}"
-            ) from exc
-
-        try:
-            chooser = await chooser_info.value
-            await chooser.set_files(str(file_path), timeout=10_000)
-            await asyncio.sleep(0.45)
-            log.info("[Flow Reference] Файл передан через Upload media: %s", file_path.name)
-        except Exception as exc:
-            raise FlowTechnicalError(
-                f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
-            ) from exc
+        async with FLOW_FILE_DIALOG_LOCK:
+            try:
+                async with self.page.expect_file_chooser(timeout=8_000) as chooser_info:
+                    await target.click(timeout=5_000)
+            except PlaywrightTimeoutError as exc:
+                closed_dialog = self._close_native_file_dialog_if_open()
+                upload_input = await self._find_image_upload_input(
+                    scope=input_scope if input_scope is not None else self.page
+                )
+                if closed_dialog and upload_input is not None:
+                    try:
+                        await upload_input.set_input_files(str(file_path), timeout=10_000)
+                        log.warning(
+                            "[Flow Reference] Системное окно закрыто; файл передан через input: %s",
+                            file_path.name,
+                        )
+                        return
+                    except Exception as fallback_exc:
+                        raise FlowTechnicalError(
+                            f"Закрыл системный диалог, но не удалось передать {file_path.name} через input: {fallback_exc}"
+                        ) from fallback_exc
+                raise FlowTechnicalError(
+                    "Кнопка загрузки обнаружена и нажата, но Playwright не перехватил file chooser; "
+                    "резервный input недоступен."
+                ) from exc
+            except Exception as exc:
+                raise FlowTechnicalError(
+                    f"Не удалось открыть выбор файла Flow для {file_path.name}: {exc}"
+                ) from exc
+    
+            try:
+                chooser = await chooser_info.value
+                await chooser.set_files(str(file_path), timeout=10_000)
+                await asyncio.sleep(0.45)
+                log.info("[Flow Reference] Файл передан через Upload media: %s", file_path.name)
+            except Exception as exc:
+                raise FlowTechnicalError(
+                    f"Не удалось выбрать файл {file_path.name} через системный диалог Flow: {exc}"
+                ) from exc
 
     async def _click_upload_action(self, file_path: Path) -> None:
         """Upload a reference through the Insert dialog or the page-level sidebar footer."""
@@ -12431,7 +12432,18 @@ class FlowController:
             box = await self.prompt_box()
             await box.click(force=True)
             await asyncio.sleep(0.2)
-            await box.press("Enter")
+            if FLOW_PARALLEL_WORKERS == 2 and self.worker_id in {"W1", "W2"}:
+                global FLOW_PARALLEL_LAST_SUBMIT_AT
+                async with FLOW_PARALLEL_SUBMIT_LOCK:
+                    submit_delay = flow_submit_stagger_remaining(
+                        FLOW_PARALLEL_LAST_SUBMIT_AT, time.monotonic(), FLOW_PARALLEL_SUBMIT_STAGGER_SEC,
+                    )
+                    if submit_delay > 0:
+                        await asyncio.sleep(submit_delay)
+                    await box.press("Enter")
+                    FLOW_PARALLEL_LAST_SUBMIT_AT = time.monotonic()
+            else:
+                await box.press("Enter")
             log.info("[Flow] Generate: Enter отправлен из ProseMirror")
             # The chat feed reflows after submit. Park the pointer at the far
             # lower-right edge so it cannot accidentally hover a response's
@@ -25981,7 +25993,10 @@ async def run_pipeline(
         visual_style_id: str = "realistic",
         text_provider: str = "gemini",
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME
+    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT
+    FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
+    FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
+    FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
