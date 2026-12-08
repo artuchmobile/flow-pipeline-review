@@ -22948,6 +22948,182 @@ def find_project_preview(folder: Path) -> Path | None:
     return None
 
 
+
+def find_best_scene_frame(media_dir: Path) -> Path | None:
+    """Choose the strongest valid rendered still, not blindly scene_0001/0002."""
+    candidates = []
+    for path in Path(media_dir).glob("scene_*.jpg"):
+        if not is_valid_image(path):
+            continue
+        try:
+            number_match = re.search(r"scene[_-]?(\d+)", path.stem, re.I)
+            scene_number = int(number_match.group(1)) if number_match else 999999
+            candidates.append((_preview_visual_quality_score(path), -scene_number, path.stat().st_size, path))
+        except OSError:
+            continue
+    return max(candidates, default=(0.0, 0, 0, None), key=lambda row: row[:3])[3]
+
+
+def get_project_protagonist_reference(
+        analysis: dict[str, Any] | None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Resolve the actual story protagonist etalon, falling back from channel-specific to story bible."""
+    data = analysis if isinstance(analysis, dict) else {}
+    channel_path, channel_entry = get_project_hero_etalon(data)
+    if channel_path and is_valid_image(channel_path):
+        return channel_path, channel_entry
+    bible = data.get("character_bible", {})
+    entries = bible.get("characters", []) if isinstance(bible, dict) else []
+    if not isinstance(entries, list):
+        return None, None
+    ranked = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        raw = str(entry.get("reference_image_path", "") or "").strip()
+        path = Path(raw) if raw else None
+        if not path or not is_valid_image(path):
+            continue
+        role = " ".join(str(entry.get(key, "") or "") for key in ("narrative_role", "role")).casefold()
+        priority = str(entry.get("visual_reference_priority", "") or "").casefold()
+        score = 5 if re.search(r"\b(?:protagonist|hero|main character|главн\w*\s+геро\w*|рассказчик)\b", role) else 0
+        score += 3 if priority in {"primary", "main", "protagonist", "главный", "главная", "главные"} else 0
+        score += 1 if entry.get("channel_reference_locked") else 0
+        score += 1 if str(entry.get("kind", "human")).casefold() != "animal" else 0
+        ranked.append((score, -index, path.resolve(), entry))
+    if not ranked:
+        return None, None
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return ranked[0][2], ranked[0][3]
+
+
+def get_thumbnail_secondary_reference_paths(
+        analysis: dict[str, Any] | None, story_text: str,
+        hero_path: Path | None, limit: int = 1,
+) -> list[Path]:
+    """Return referenced secondary people/animals explicitly recurring in the story."""
+    data = analysis if isinstance(analysis, dict) else {}
+    bible = data.get("character_bible", {})
+    entries = bible.get("characters", []) if isinstance(bible, dict) else []
+    if not isinstance(entries, list):
+        return []
+    ranked = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        raw = str(entry.get("reference_image_path", "") or "").strip()
+        path = Path(raw) if raw else None
+        if not path or not is_valid_image(path):
+            continue
+        if hero_path and path.resolve() == Path(hero_path).resolve():
+            continue
+        mentions = _character_mention_count(story_text, entry, entries)
+        if mentions <= 0:
+            continue
+        ranked.append((
+            mentions,
+            1 if str(entry.get("kind", "")).casefold() == "animal" else 0,
+            -index,
+            path.resolve(),
+        ))
+    ranked.sort(reverse=True)
+    return [item[3] for item in ranked[:max(0, int(limit))]]
+
+
+def get_thumbnail_hero_emotion_prompt(
+        story_text: str, title: str, target_lang: str = "ru",
+) -> str:
+    """Create mobile-readable A concept with the protagonist's front/three-quarter face and key conflict object."""
+    story = re.sub(r"\s+", " ", str(story_text or ""))[:4200]
+    video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    request = (
+        f"Create YouTube thumbnail A from the selected title and actual story conflict. TITLE: {video_title}. STORY: {story}. "
+        f"Selected style: {visual_style_description('thumbnail')}. Show the MAIN PROTAGONIST in a tight or medium-close portrait, "
+        "face toward camera or in a clear three-quarter view (NEVER facing away or shown only from behind), with eyes and a strong, "
+        "specific readable emotion visible at mobile size. Include one key conflict object or the explicitly central companion "
+        "animal/person beside the hero. Large foreground subject, strong clean subject/background contrast, simple visual hierarchy, "
+        "credible expression, no visual clutter. The attached protagonist reference determines identity. No text, logos or watermarks; "
+        "do not invent outcomes or events absent from the story."
+    )
+    response = call_text_api(request)
+    core = str(response or (
+        f"Mobile-readable close-up of the protagonist in '{video_title}', face toward camera in a clear three-quarter angle, "
+        "eyes visible and emotionally expressive, with the central conflict object in the foreground and a clean high-contrast background."
+    )).strip()
+    core += (
+        "\n\nA / HERO EMOTION LOCK: protagonist faces the camera or turns three-quarter toward it; face occupies a large readable portion "
+        "of the frame; show a clear story-grounded emotion and one key conflict object/companion; never show the hero only from behind."
+    )
+    return apply_visible_text_language_rule(
+        apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
+        target_lang,
+    )
+
+
+def get_thumbnail_dramatic_scene_prompt(
+        story_text: str, title: str, target_lang: str = "ru",
+) -> str:
+    """Create B concept from the real climax/conflict with a clean visual question and no lettering."""
+    story = re.sub(r"\s+", " ", str(story_text or ""))[:5200]
+    video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    request = (
+        f"Create YouTube thumbnail B from the actual climax or strongest conflict in TITLE: {video_title}. STORY: {story}. "
+        f"Selected style: {visual_style_description('thumbnail')}. Choose the single most important real confrontation, discovery "
+        "or decisive turning point supported by the story; do not invent an ending. Make the visual question instantly understandable "
+        "using a clean silhouette relationship, one dominant focal action and one key object/location. Separate subjects from the "
+        "background, with readable shapes and strong contrast at phone size; no collage, visual clutter, montage or text of any kind."
+    )
+    response = call_text_api(request)
+    core = str(response or (
+        f"A clean dramatic, story-faithful visual of the central conflict in '{video_title}': one decisive moment, clear silhouettes, "
+        "one focal action and one key object, strong subject/background separation and mobile-readable composition."
+    )).strip()
+    core += (
+        "\n\nB / DRAMATIC SCENE LOCK: show the strongest narrated climax/conflict only; simple clean silhouette, one obvious visual question, "
+        "no text, no collage, no visual clutter, no invented outcome."
+    )
+    return apply_visible_text_language_rule(
+        apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
+        target_lang,
+    )
+
+
+def build_thumbnail_ab_test_manifest(
+        output_dir: Path,
+        hero_prompt: str, dramatic_prompt: str, similar_prompt: str,
+        hero_references: list[Path], dramatic_references: list[Path], similar_references: list[Path],
+) -> list[dict[str, Any]]:
+    """Build the three stable V88.2 delivery assets, retaining Preview_Similar compatibility."""
+    output_dir = Path(output_dir)
+    specs = (
+        (1, "hero_emotion", "Thumbnail_A_Hero_Emotion.jpg", hero_prompt, hero_references),
+        (2, "dramatic_scene", "Thumbnail_B_Dramatic_Scene.jpg", dramatic_prompt, dramatic_references),
+        (3, "similar_to_original_preview", "Preview_Similar_To_Original.jpg", similar_prompt, similar_references),
+    )
+    result = []
+    for index, role, filename, prompt, references in specs:
+        unique, seen = [], set()
+        for raw in references or []:
+            path = Path(raw)
+            try:
+                key = str(path.resolve()).casefold()
+            except OSError:
+                key = str(path).casefold()
+            if key not in seen:
+                seen.add(key)
+                unique.append(str(path))
+        result.append({
+            "index": index,
+            "role": role,
+            "prompt": str(prompt or ""),
+            "path": str(output_dir / filename),
+            "reference_images": unique,
+            "done": False,
+        })
+    return result
+
+
+
 def set_explorer_extra_large_icons(folder: Path) -> bool:
     """Open the final output folder and set Windows Explorer to Extra large icons.
 
@@ -23131,9 +23307,10 @@ def prepare_thumbnail_flow_reference_paths(
     """Replace Preview_Original references with short content-hashed working copies."""
     upload_paths: list[Path] = []
     temporary_paths: list[Path] = []
-    for raw_path in reference_paths or []:
+    for index, raw_path in enumerate(reference_paths or []):
         reference = Path(raw_path)
-        if reference.stem.casefold() == "preview_original":
+        scene_is_primary_template = index == 0 and bool(re.fullmatch(r"scene[_-]?\d+", reference.stem, re.I))
+        if reference.stem.casefold() == "preview_original" or scene_is_primary_template:
             working_copy = make_unique_flow_preview_reference_copy(reference, work_dir)
             upload_paths.append(working_copy)
             temporary_paths.append(working_copy)
@@ -23218,9 +23395,12 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
             return False
         if data.get("thumbnail_delivery_version") != THUMBNAIL_DELIVERY_VERSION:
             return False
-        if not isinstance(thumbs, list) or len(thumbs) != 2:
+        if not isinstance(thumbs, list) or len(thumbs) != 3:
             return False
-        expected_names = {"Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg"}
+        expected_names = {
+            "Thumbnail_A_Hero_Emotion.jpg", "Thumbnail_B_Dramatic_Scene.jpg",
+            "Preview_Similar_To_Original.jpg",
+        }
         delivered_names: set[str] = set()
         delivered_paths: set[Path] = set()
         for thumb in thumbs:
@@ -23233,7 +23413,7 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
                 return False
             delivered_names.add(p.name)
             delivered_paths.add(p.resolve())
-        if delivered_names != expected_names or len(delivered_paths) != 2:
+        if delivered_names != expected_names or len(delivered_paths) != 3:
             return False
         original_copy = str(data.get("source_preview_delivery", "") or "")
         source_preview_exists = find_project_preview(folder) is not None
@@ -26101,10 +26281,13 @@ async def process_project(
             state.data["source_preview_delivery"] = ""
 
         existing_thumbnails = state.data.get("thumbnails", [])
-        expected_thumbnail_names = {"Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg"}
+        expected_thumbnail_names = {
+            "Thumbnail_A_Hero_Emotion.jpg", "Thumbnail_B_Dramatic_Scene.jpg",
+            "Preview_Similar_To_Original.jpg",
+        }
         thumbnail_manifest_needs_refresh = (
                 not isinstance(existing_thumbnails, list)
-                or len(existing_thumbnails) != 2
+                or len(existing_thumbnails) != 3
                 or {Path(str(item.get("path", ""))).name for item in existing_thumbnails if
                     isinstance(item, dict)} != expected_thumbnail_names
         )
@@ -26113,7 +26296,8 @@ async def process_project(
             # Old thumbnails were generated without the current hero etalon mapping.
             # Remove only the two known generated thumbnail files so they are recreated
             # with the selected hero image; never touch the original preview copy.
-            for stale_name in ("Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg"):
+            for stale_name in ("Preview_Similar_To_Original.jpg", "Thumbnail_Clickable_Story.jpg",
+                               "Thumbnail_A_Hero_Emotion.jpg", "Thumbnail_B_Dramatic_Scene.jpg"):
                 stale_path = final_render_dir / stale_name
                 if stale_path.is_file():
                     try:
@@ -26123,11 +26307,8 @@ async def process_project(
                         log.warning("[Preview] Не удалось удалить старое превью %s: %s", stale_path.name, stale_exc)
             source_preview_for_reference = original_preview_delivery
             if source_preview_for_reference is None:
-                # If the source project has no named preview, use the first valid scene as a visual reference when available.
-                scene_candidates = sorted(state.media_dir.glob("scene_*.jpg"))
-                source_preview_for_reference = next(
-                    (candidate for candidate in scene_candidates if is_valid_image(candidate)), None
-                )
+                # If there is no supplied preview, use the strongest finished scene still.
+                source_preview_for_reference = find_best_scene_frame(state.media_dir)
             similar_prompt = get_thumbnail_prompt_2(
                 source_preview_for_reference.name if source_preview_for_reference else "the project's selected visual style",
                 project_lang,
@@ -26145,51 +26326,44 @@ async def process_project(
                     ),
                     project_lang,
                 )
-            clickable_prompt = get_clickable_thumbnail_prompt(full_transcription, title, project_lang)
-            hero_etalon_path, hero_etalon_entry = get_project_hero_etalon(analysis)
-            similar_reference_images: list[str] = []
-            clickable_reference_images: list[str] = []
+            hero_prompt = get_thumbnail_hero_emotion_prompt(full_transcription, title, project_lang)
+            dramatic_prompt = get_thumbnail_dramatic_scene_prompt(full_transcription, title, project_lang)
+            hero_etalon_path, hero_etalon_entry = get_project_protagonist_reference(analysis)
+            secondary_thumbnail_refs = get_thumbnail_secondary_reference_paths(
+                analysis, full_transcription, hero_etalon_path, limit=1,
+            )
+            hero_reference_paths = ([hero_etalon_path] if hero_etalon_path else []) + secondary_thumbnail_refs
+            dramatic_reference_paths = list(hero_reference_paths)
+            similar_reference_paths: list[Path] = []
             if source_preview_for_reference:
-                # Put the original preview FIRST so Flow prioritizes its composition/layout.
-                similar_reference_images.append(str(source_preview_for_reference))
+                # The supplied preview / best selected scene is first so it remains the composition anchor.
+                similar_reference_paths.append(Path(source_preview_for_reference))
             if hero_etalon_path:
+                hero_prompt = append_thumbnail_hero_identity_instruction(
+                    hero_prompt, hero_etalon_entry,
+                    "attached image 1 is the protagonist identity etalon; show this protagonist facing the camera or in a readable three-quarter view, never from behind",
+                )
+                dramatic_prompt = append_thumbnail_hero_identity_instruction(
+                    dramatic_prompt, hero_etalon_entry,
+                    "attached image 1 is the protagonist identity etalon; preserve this same identity if the protagonist is visible in the climax scene",
+                )
+                if secondary_thumbnail_refs:
+                    hero_prompt += " Attached image 2 is the explicitly recurring key companion; preserve its identity only if the concept includes it."
+                    dramatic_prompt += " Attached image 2 is the explicitly recurring companion; include it only if central to the actual conflict."
                 similar_prompt = append_thumbnail_hero_identity_instruction(
                     similar_prompt, hero_etalon_entry,
-                    "attached image 1 is the source composition template (the original thumbnail when available); attached image 2 is the protagonist identity etalon only. Keep the source layout dominant while making any required story-specific corrections",
+                    "attached image 1 is the original/best-scene composition template when present; the next image is the protagonist identity etalon; any final image is the companion etalon",
                 )
-                clickable_prompt = append_thumbnail_hero_identity_instruction(
-                    clickable_prompt, hero_etalon_entry,
-                    "attached image 1 is the protagonist identity etalon; feature this same recognizable protagonist as a major focal subject, with the scene and central conflict taken from the actual story",
-                )
-                similar_prompt += (
-                    " The protagonist etalon is secondary to the original preview's composition. It fixes identity only; it must not replace the original scene layout."
-                )
-                similar_reference_images.append(str(hero_etalon_path))
-                clickable_reference_images.append(str(hero_etalon_path))
+                similar_prompt += " The protagonist etalon is secondary to the source composition and fixes identity only."
+                similar_reference_paths.append(Path(hero_etalon_path))
+                similar_reference_paths.extend(secondary_thumbnail_refs)
             elif source_preview_for_reference:
-                similar_prompt += " The attached original thumbnail is the primary composition reference. Keep the same layout and visual idea, adapting only factual details to the story."
-            # Stable de-duplication: when the source preview happens to be the hero file,
-            # never attach the same image twice.
-            similar_reference_images = list(dict.fromkeys(similar_reference_images))
-            clickable_reference_images = list(dict.fromkeys(clickable_reference_images))
-            state.data["thumbnails"] = [
-                {
-                    "index": 1,
-                    "role": "similar_to_original_preview",
-                    "prompt": similar_prompt,
-                    "path": str(final_render_dir / "Preview_Similar_To_Original.jpg"),
-                    "reference_images": similar_reference_images,
-                    "done": False,
-                },
-                {
-                    "index": 2,
-                    "role": "clickable_story_thumbnail",
-                    "prompt": clickable_prompt,
-                    "path": str(final_render_dir / "Thumbnail_Clickable_Story.jpg"),
-                    "reference_images": clickable_reference_images,
-                    "done": False,
-                },
-            ]
+                similar_prompt += " The attached original/best-scene image is the primary composition reference; keep its visual idea."
+            state.data["thumbnails"] = build_thumbnail_ab_test_manifest(
+                final_render_dir,
+                hero_prompt, dramatic_prompt, similar_prompt,
+                hero_reference_paths, dramatic_reference_paths, similar_reference_paths,
+            )
             state.data["thumbnail_delivery_version"] = THUMBNAIL_DELIVERY_VERSION
             state.save()
         else:
@@ -26360,11 +26534,11 @@ async def process_project(
         # Delivery invariant: exactly two generated thumbnails, plus the copied original preview if one existed.
         expected_thumbnail_paths = [Path(str(item.get("path", ""))) for item in state.data.get("thumbnails", [])]
         if (
-                len(expected_thumbnail_paths) != 2
+                len(expected_thumbnail_paths) != 3
                 or not all(
             is_valid_image(item) and preview_image_has_delivery_size(item) for item in expected_thumbnail_paths)
         ):
-            raise FlowTechnicalError("Не готовы оба обязательных превью; исходная папка останется для возобновления.")
+            raise FlowTechnicalError("Не готовы все три обязательные A/B-обложки; исходная папка останется для возобновления.")
         if state.data.get("source_preview_delivery"):
             original_delivery_path = Path(str(state.data["source_preview_delivery"]))
             if (
@@ -26387,6 +26561,7 @@ async def process_project(
                         continue
                     legacy_seen.add(resolved_legacy)
                     if legacy_thumb.name in {"Preview_Original.jpg", "Thumbnail_Clickable_Story.jpg",
+                                             "Thumbnail_A_Hero_Emotion.jpg", "Thumbnail_B_Dramatic_Scene.jpg",
                                              "Preview_Similar_To_Original.jpg"}:
                         continue
                     legacy_thumb.unlink(missing_ok=True)
