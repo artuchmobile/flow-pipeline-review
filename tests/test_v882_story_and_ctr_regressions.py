@@ -144,8 +144,12 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
     refs = _namespace(
         "references_for_scene",
         "location_reference_for_scene",
+        "_location_alias_values",
         globals_={
             "MAX_PRIMARY_CHARACTER_REFERENCES": 4,
+            "LOCATION_REFERENCE_MAX_COUNT": 2,
+            "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
             "_scene_cast_mode": _simple_scene_cast,
             "_scene_reference_subject_text": lambda *texts: " ".join(
                 re.sub(r"\bCAST\s*=\s*(?:NONE|PROTAGONIST|SUPPORTING|BOTH)\b", " ", str(t), flags=re.I)
@@ -158,7 +162,6 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
             "_scene_reference_aliases": lambda entry, all_entries=None: [
                 str(entry.get("name", "")), *entry.get("aliases", [])
             ],
-            "location_reference_for_scene": lambda *args: None,
             "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
             "log": _Log(),
         },
@@ -169,6 +172,8 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
         nube = root / "NUBE.jpg"
         mateo.write_bytes(b"mateo reference")
         nube.write_bytes(b"nube reference")
+        location_ref = root / "LIGHTHOUSE.jpg"
+        location_ref.write_bytes(b"location reference")
         bible = {"characters": [
             {
                 "id": "mateo", "name": "Mateo", "aliases": ["Mateo"],
@@ -191,6 +196,16 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
 
         supporting = choose(bible, "CAST=SUPPORTING", "Nube stands beside the fence.")
         assert supporting == [nube], [path.name for path in supporting]
+
+        location_bible = {"locations": [{
+            "name": "Cliff Lighthouse", "aliases": ["the lighthouse"],
+            "scene_occurrences": 4, "reference_image_path": str(location_ref),
+        }]}
+        empty_scene = choose(
+            bible, "CAST=NONE", "An empty view of the Cliff Lighthouse at dawn.",
+            location_bible=location_bible,
+        )
+        assert empty_scene == [location_ref], [path.name for path in empty_scene]
 
 
 def test_metaphor_and_pitch_black_face_sanitizer_is_explicit_and_idempotent():
@@ -377,6 +392,8 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
     ns = _namespace(
         "get_thumbnail_hero_emotion_prompt",
         "get_thumbnail_dramatic_scene_prompt",
+        "get_project_protagonist_reference",
+        "get_thumbnail_secondary_reference_paths",
         "build_thumbnail_ab_test_manifest",
         "prepare_thumbnail_flow_reference_paths",
         globals_={
@@ -385,6 +402,11 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
             "apply_youtube_content_safety_rules": lambda prompt, kind: prompt,
             "apply_visible_text_language_rule": lambda prompt, lang: prompt,
             "call_text_api": lambda prompt: "A story-grounded cinematic thumbnail concept.",
+            "get_project_hero_etalon": lambda analysis: (None, None),
+            "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
+            "_character_mention_count": lambda story, entry, all_entries: (
+                7 if entry.get("name") == "Nube" and "Nube" in story else 0
+            ),
             "make_unique_flow_preview_reference_copy": lambda path, work_dir: (
                 Path(work_dir) / ("PREVIEW_REF_" + hashlib.sha256(Path(path).read_bytes()).hexdigest()[:8] + ".jpg")
             ),
@@ -405,10 +427,23 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
         hero, nube, source = root / "MATEO.jpg", root / "NUBE.jpg", root / "scene_0007.jpg"
         for path in (hero, nube, source):
             path.write_bytes(path.name.encode("utf-8"))
+        analysis = {"character_bible": {"characters": [
+            {"name": "Mateo", "narrative_role": "protagonist", "visual_reference_priority": "primary",
+             "kind": "human", "reference_image_path": str(hero)},
+            {"name": "Nube", "narrative_role": "animal companion", "visual_reference_priority": "supporting",
+             "kind": "animal", "reference_image_path": str(nube)},
+        ]}}
+        selected_hero, selected_hero_entry = ns["get_project_protagonist_reference"](analysis)
+        secondary_refs = ns["get_thumbnail_secondary_reference_paths"](
+            analysis, "Mateo finds the key while Nube waits beside him.", selected_hero, limit=1,
+        )
+        assert selected_hero == hero and selected_hero_entry["name"] == "Mateo"
+        assert secondary_refs == [nube]
         manifest = ns["build_thumbnail_ab_test_manifest"](
             root,
             hero_prompt, dramatic_prompt, "Preserve the selected original preview composition.",
-            [hero, nube], [hero, nube], [source, hero, nube],
+            [selected_hero, *secondary_refs], [selected_hero, *secondary_refs],
+            [source, selected_hero, *secondary_refs],
         )
         names = {Path(item["path"]).name for item in manifest}
         assert names == {

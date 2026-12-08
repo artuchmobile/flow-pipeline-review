@@ -46,7 +46,7 @@ jobs:
               pending.extend(scope.get_children())
           print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
           PY
-      - name: Run retained V84-V87.5 and new V87.6 isolated regressions, including FFmpeg
+      - name: Run retained V84-V88.1 and new V88.2 regressions, including FFmpeg
         run: |
           python tests/test_v87_2_regressions.py
           python tests/test_v875_regressions.py
