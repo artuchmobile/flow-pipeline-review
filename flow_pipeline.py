@@ -10318,6 +10318,10 @@ def move_profile_window_to_target(port: int, worker_id: str | None = None) -> No
             target_x, target_y = get_flow_window_position()
             target_width, target_height = FLOW_WINDOW_WIDTH, FLOW_WINDOW_HEIGHT
         for hwnd in windows:
+            if parallel_mode:
+                # Restore a previously minimized profile window before positioning it.
+                # SW_RESTORE=9; no worker minimizes either of the two Flow windows.
+                user32.ShowWindow(hwnd, 9)
             user32.MoveWindow(
                 hwnd, target_x, target_y, target_width, target_height, True,
             )
