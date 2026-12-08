@@ -25939,7 +25939,7 @@ def run_gui() -> None:
 
     root = tk.Tk()
     root.title("Flow Pipeline — Hybrid Intro Video + Images")
-    root.geometry("610x630")
+    root.geometry("610x690")
     root.resizable(False, False)
 
     ttk.Label(root, text="Рабочий канал:", font=("Arial", 10, "bold")).pack(pady=(14, 3))
@@ -26021,6 +26021,19 @@ def run_gui() -> None:
         combo_profile.current(0)
     combo_profile.pack()
 
+    ttk.Label(root, text="Параллельные окна Flow:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
+    combo_parallel_workers = ttk.Combobox(
+        root, values=["1", "2"], width=50, state="readonly"
+    )
+    saved_workers = str(saved_settings.get("parallel_workers", 2))
+    combo_parallel_workers.current(0 if saved_workers == "1" else 1)
+    combo_parallel_workers.pack()
+    ttk.Label(
+        root,
+        text="1 — строго последовательный режим V87.6; 2 — два отдельных окна Flow с параллельной загрузкой raw-медиа",
+        justify="center", wraplength=560,
+    ).pack(pady=(2, 4))
+
     ttk.Label(root, text="Визуальный стиль сцен:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
     style_label_to_id = {label: style_id for style_id, label in VISUAL_STYLE_OPTIONS.items()}
     combo_style = ttk.Combobox(root, values=list(style_label_to_id.keys()), width=50, state="readonly")
@@ -26080,6 +26093,7 @@ def run_gui() -> None:
         lang = language_map.get(combo_lang.get(), "ru")
         preferred = combo_profile.get().strip() or None
         intro_enabled = intro_var.get()
+        parallel_workers = int(combo_parallel_workers.get() or "2")
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = text_provider_map.get(combo_text_provider.get(), "gemini")
         if text_provider == "groq" and not GROQ_API_KEYS:
@@ -26100,16 +26114,17 @@ def run_gui() -> None:
             "visual_style_id": visual_style_id,
             "visual_styles_by_channel": updated_styles_by_channel,
             "intro_enabled": intro_enabled,
+            "parallel_workers": parallel_workers,
             "text_provider": text_provider,
             "saved_at": now_iso(),
         })
         log.info(
-            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s text_provider=%s",
-            channel, lang.upper(), visual_style_id, intro_enabled, text_provider,
+            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s text_provider=%s parallel_workers=%s",
+            channel, lang.upper(), visual_style_id, intro_enabled, text_provider, parallel_workers,
         )
         root.destroy()
 
-        asyncio.run(run_pipeline(channel, lang, intro_enabled, preferred, visual_style_id, text_provider))
+        asyncio.run(run_pipeline(channel, lang, intro_enabled, preferred, visual_style_id, text_provider, parallel_workers))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
         pady=18, ipadx=25, ipady=6
@@ -26328,12 +26343,19 @@ async def run_pipeline(
         preferred_profile: str | None = None,
         visual_style_id: str = "realistic",
         text_provider: str = "gemini",
+        parallel_workers: int | None = None,
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT
+    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS
+    if parallel_workers is not None:
+        FLOW_PARALLEL_WORKERS = int(parallel_workers)
+    if FLOW_PARALLEL_WORKERS not in {1, 2}:
+        raise ValueError("FLOW_PARALLEL_WORKERS must be 1 or 2")
     FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
     FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
     FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
+    log.info("[Parallel Flow] workers=%s | %s", FLOW_PARALLEL_WORKERS,
+             "W1/W2 raw prefetch enabled" if FLOW_PARALLEL_WORKERS == 2 else "strict V87.6 sequential path")
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
@@ -26430,6 +26452,9 @@ async def run_pipeline(
 
     try:
         async with async_playwright() as playwright:
+            manager.parallel_worker_pool = (
+                ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None
+            )
             for folder in project_folders:
                 # Persist before any work. If Ctrl+C/terminal close happens, next launch
                 # puts this same project first instead of restarting at a fresh folder.
