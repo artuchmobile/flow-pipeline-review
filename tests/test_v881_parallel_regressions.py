@@ -40,9 +40,9 @@ def test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies():
         app_dir = Path(temp_dir)
         shutil.copy2(SOURCE_PATH, app_dir / "flow_pipeline.py")
         groq_keys = app_dir / "groq_keys.txt"
-        groq_keys.write_text("test_groq_key_for_import_probe\\n", encoding="utf-8")
+        groq_keys.write_text("test_groq_key_for_import_probe\n", encoding="utf-8")
         (app_dir / "gemini_proxies.txt").write_text(
-            "127.0.0.1:8080\\n", encoding="utf-8"
+            "127.0.0.1:8080\n", encoding="utf-8"
         )
 
         # Stub browser-only adapters so this test exercises the real pipeline
@@ -91,9 +91,9 @@ print("V88.1 clean subprocess import with Groq/proxy files: PASS")
             timeout=60,
             check=False,
         )
-        output = (result.stdout or "") + "\\n" + (result.stderr or "")
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
         assert result.returncode == 0, (
-            "Clean flow_pipeline import failed with temporary key/proxy files.\\n" + output
+            "Clean flow_pipeline import failed with temporary key/proxy files.\n" + output
         )
         assert "[Groq Key Engine] Загружено API-ключей: 1" in output, output
         assert "[Proxy Engine] ✅ Загружено прокси: 1" in output, output
