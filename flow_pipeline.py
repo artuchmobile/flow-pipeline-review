@@ -9032,6 +9032,10 @@ class FlowAccountManager:
             self.profile_lease_owners, self.cdp_port_lease_owners,
         )
 
+    async def acquire_profile_lease(self, profile: dict[str, Any]) -> bool:
+        async with self.lock:
+            return self._acquire_profile_lease(profile)
+
     def release_profile_lease(self, profile: dict[str, Any] | None = None) -> bool:
         profile = profile or (
             self.profile_by_name(self.active_profile_name) if self.active_profile_name else None
@@ -14357,6 +14361,9 @@ async def generate_flow_with_failover(
     ):
         try:
             profile = await manager.choose_profile(kind, preferred=preferred_account)
+        except _FlowProfilesTemporarilyBusy:
+            await asyncio.sleep(0.20)
+            continue
         except Exception as selection_error:
             if not isinstance(last_error, FlowQuotaError):
                 last_error = selection_error
@@ -14372,9 +14379,20 @@ async def generate_flow_with_failover(
                 item for item in manager.available_profiles(kind)
                 if item["name"] not in tried
             ]
-            if not alternatives:
+            replacement = None
+            for alternative in alternatives:
+                if await manager.acquire_profile_lease(alternative):
+                    replacement = alternative
+                    break
+            if replacement is None:
+                manager.release_profile_lease(profile)
                 break
-            profile = alternatives[0]
+            active_controller_profile = getattr(
+                getattr(manager.active_controller, "profile", None), "get", lambda *_: None
+            )("name")
+            if active_controller_profile != profile["name"]:
+                manager.release_profile_lease(profile)
+            profile = replacement
             manager.active_profile_name = profile["name"]
 
         tried.add(profile["name"])
@@ -21290,6 +21308,121 @@ def normalize_intro_clip_duration(
         temp.unlink(missing_ok=True)
 
 
+
+
+class ParallelFlowWorkerPool:
+    """Two independent browser workers that prefetch raw media only."""
+
+    def __init__(self, manager: FlowAccountManager, playwright):
+        self.root_manager = manager
+        self.playwright = playwright
+        self.worker_managers = {
+            "W1": manager.clone_for_worker("W1"),
+            "W2": manager.clone_for_worker("W2"),
+        }
+
+    async def generate(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        if FLOW_PARALLEL_WORKERS != 2 or not jobs:
+            return {}
+        queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
+        results: dict[str, dict[str, Any]] = {}
+        for position, job in enumerate(jobs):
+            kind = str(job.get("kind", "")).casefold()
+            if kind not in queues:
+                raise ValueError(f"Unsupported parallel Flow job kind: {kind!r}")
+            job_key = str(job.get("key") or f"{kind}:{position}")
+            item = dict(job)
+            item["key"] = job_key
+            queues[kind].put_nowait(item)
+
+        async def run_worker(worker_id: str, preferred_kind: str) -> None:
+            worker_manager = self.worker_managers[worker_id]
+            worker_manager.current_project_state = self.root_manager.current_project_state
+            context_token = FLOW_WORKER_CONTEXT.set(worker_id)
+            try:
+                while True:
+                    pending_kinds = {kind for kind, queue in queues.items() if not queue.empty()}
+                    if not pending_kinds:
+                        break
+                    available_kinds = {
+                        kind for kind in pending_kinds
+                        if worker_manager.worker_has_selectable_profile(kind)
+                    }
+                    selected_kind = choose_parallel_queue_kind(
+                        preferred_kind, pending_kinds, available_kinds,
+                    )
+                    if selected_kind not in available_kinds:
+                        # A sibling may currently hold the only profile for this media kind.
+                        # Wait for its lease to be released, but never spin when all eligible
+                        # profiles are actually paused or quota-blocked.
+                        temporarily_busy = any(
+                            worker_manager.worker_has_selectable_profile(kind, include_other_worker_leases=True)
+                            for kind in pending_kinds
+                        )
+                        if temporarily_busy:
+                            await asyncio.sleep(0.20)
+                            continue
+                        log.warning(
+                            "[Parallel Flow] %s оставляет недоступные очереди основному последовательному пути: %s",
+                            worker_id, ",".join(sorted(pending_kinds)),
+                        )
+                        break
+                    try:
+                        job = queues[selected_kind].get_nowait()
+                    except asyncio.QueueEmpty:
+                        continue
+                    try:
+                        log.info(
+                            "[Parallel Flow] %s забрал %s job=%s target=%s",
+                            worker_id, selected_kind, job["key"], Path(job["target_file"]).name,
+                        )
+                        target = Path(job["target_file"])
+                        await generate_flow_with_failover(
+                            worker_manager, self.playwright, selected_kind, str(job["prompt"]), target,
+                            preferred_account=job.get("preferred_account"),
+                            reference_images=job.get("reference_images"),
+                            _attempt_key_suffix=str(job.get("attempt_key_suffix", "")),
+                            setting_era_lock=str(job.get("setting_era_lock", "")),
+                        )
+                        valid = is_valid_video(target) if selected_kind == "video" else is_valid_image(target)
+                        if not valid:
+                            raise FlowTechnicalError(
+                                f"Parallel Flow worker produced an invalid {selected_kind} file: {target}"
+                            )
+                        results[job["key"]] = {
+                            "ok": True, "path": str(target), "worker": worker_id, "kind": selected_kind,
+                        }
+                    except Exception as exc:
+                        results[job["key"]] = {
+                            "ok": False, "path": str(job["target_file"]), "worker": worker_id,
+                            "kind": selected_kind, "error": str(exc)[:1200],
+                        }
+                        log.warning(
+                            "[Parallel Flow] %s job=%s (%s) failed; sequential pipeline may retry: %s",
+                            worker_id, job["key"], selected_kind, str(exc)[:260],
+                        )
+                    finally:
+                        queues[selected_kind].task_done()
+            finally:
+                controller = worker_manager.active_controller
+                if controller is not None:
+                    try:
+                        await controller.disconnect(close_chrome=True)
+                    except Exception as close_exc:
+                        log.warning("[Parallel Flow] %s: не удалось закрыть собственный Chrome: %s",
+                                    worker_id, str(close_exc)[:200])
+                    worker_manager.active_controller = None
+                    worker_manager.active_profile_name = None
+                # A cancelled connection attempt can still leave a reserved lease.
+                for profile in worker_manager.profiles:
+                    worker_manager.release_profile_lease(profile)
+                FLOW_WORKER_CONTEXT.reset(context_token)
+
+        await asyncio.gather(
+            run_worker("W1", "video"),
+            run_worker("W2", "image"),
+        )
+        return results
 
 
 async def build_intro(
