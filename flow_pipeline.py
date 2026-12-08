@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import base64
 import ctypes
 import difflib
@@ -1059,6 +1060,16 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("flow_pipeline")
+
+class _FlowWorkerLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        worker_id = FLOW_WORKER_CONTEXT.get()
+        if worker_id and not str(record.msg).startswith(f"[{worker_id}]"):
+            record.msg = f"[{worker_id}] {record.msg}"
+        return True
+
+
+log.addFilter(_FlowWorkerLogFilter())
 
 # ============================================================================
 # FILE HELPERS
@@ -9883,6 +9894,65 @@ def _calculate_flow_window_position(work_area: tuple[int, int, int, int]) -> tup
     visible_height = max(36, min(int(FLOW_WINDOW_VISIBLE_GRAB_HEIGHT), FLOW_WINDOW_HEIGHT))
     return right - visible_width, bottom - visible_height
 
+
+def get_parallel_flow_window_geometry(
+        worker_id: int | str, work_area: tuple[int, int, int, int],
+        window_width: int | None = None, gap: int = 8,
+) -> tuple[int, int, int, int, str]:
+    """Return a visible, non-overlapping right-side half-screen Chrome rectangle."""
+    worker_index = int(str(worker_id).upper().replace("W", ""))
+    if worker_index not in {0, 1}:
+        raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+    left, top, right, bottom = (int(value) for value in work_area)
+    area_width = max(1, right - left)
+    area_height = max(1, bottom - top)
+    effective_gap = max(0, min(int(gap), max(0, area_height - 2)))
+    height = max(1, (area_height - effective_gap) // 2)
+    width = max(1, min(int(window_width or FLOW_WINDOW_WIDTH), area_width))
+    x = right - width
+    y = top if worker_index == 0 else top + height + effective_gap
+    height = max(1, min(height, bottom - y))
+    return x, y, width, height, "top_right" if worker_index == 0 else "bottom_right"
+
+
+def get_flow_worker_download_dir(worker_id: int | str, root: str | Path | None = None) -> Path:
+    """Resolve an isolated CDP download directory for one parallel browser worker."""
+    worker_index = int(str(worker_id).upper().replace("W", ""))
+    if worker_index not in {0, 1}:
+        raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+    base = Path(root) if root is not None else Path(__file__).resolve().parent / "_flow_work"
+    path = base / f"_dl_w{worker_index}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def choose_parallel_queue_kind(
+        preferred_kind: str, pending_kinds: set[str], available_kinds: set[str],
+) -> str | None:
+    """Prefer a worker's home queue, then steal work of the other media kind."""
+    order = (preferred_kind, "image" if preferred_kind == "video" else "video")
+    for kind in order:
+        if kind in pending_kinds and kind in available_kinds:
+            return kind
+    for kind in order:
+        if kind in pending_kinds:
+            return kind
+    return None
+
+
+def flow_submit_stagger_remaining(
+        last_submit_at: float, now: float, minimum_gap: float = 4.0,
+) -> float:
+    """Return the delay needed to keep prompt submissions at least minimum_gap apart."""
+    return max(0.0, float(minimum_gap) - max(0.0, float(now) - float(last_submit_at)))
+
+
+FLOW_PARALLEL_WORKERS = 2
+FLOW_PARALLEL_SUBMIT_STAGGER_SEC = 4.0
+FLOW_WORKER_CONTEXT = contextvars.ContextVar("flow_worker_id", default=None)
+FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
+FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
+FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
 
 def get_flow_window_position() -> tuple[int, int]:
     """Return configured Chrome coordinates; on Windows use work area without taskbar."""
