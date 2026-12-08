@@ -251,6 +251,7 @@ def test_unique_preview_reference_filename_and_cleanup():
     nodes = [_top_level_function(name) for name in sorted(names)]
     namespace = {
         "Path": Path,
+        "re": re,
         "hashlib": hashlib,
         "shutil": shutil,
         "asyncio": asyncio,
