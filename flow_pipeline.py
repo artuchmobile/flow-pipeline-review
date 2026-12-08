@@ -10020,7 +10020,8 @@ def get_parallel_flow_window_geometry(
         window_width: int | None = None, gap: int = 8,
 ) -> tuple[int, int, int, int, str]:
     """Return a visible, non-overlapping right-side half-screen Chrome rectangle."""
-    worker_index = int(str(worker_id).upper().replace("W", ""))
+    worker_label = str(worker_id).upper().strip()
+    worker_index = int(worker_label[1:]) - 1 if worker_label.startswith("W") else int(worker_label)
     if worker_index not in {0, 1}:
         raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
     left, top, right, bottom = (int(value) for value in work_area)
