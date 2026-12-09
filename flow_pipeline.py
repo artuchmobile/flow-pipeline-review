@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import contextvars
 import base64
 import ctypes
@@ -4360,22 +4361,35 @@ def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corr
 
 
 def _sync_whisper_result_word_objects(result_segments: list[Any], corrected_segments: list[dict[str, Any]]) -> None:
-    """Replace stable-whisper's word objects with corrected tokens before Result.to_ass()."""
+    """Replace stable-whisper's word objects with corrected tokens, preserving their concrete type."""
     for index, result_segment in enumerate(result_segments or []):
         if index >= len(corrected_segments):
             break
         corrected_words = corrected_segments[index].get("words")
         if not isinstance(corrected_words, list):
             continue
-        result_segment.words = [
-            SimpleNamespace(
-                start=float(item.get("start", 0.0) or 0.0),
-                end=float(item.get("end", item.get("start", 0.0)) or 0.0),
-                word=str(item.get("word", "") or ""),
+        original_words = list(getattr(result_segment, "words", None) or [])
+        rebuilt = []
+        for word_index, item in enumerate(corrected_words):
+            if not isinstance(item, dict):
+                continue
+            template = (
+                original_words[min(word_index, len(original_words) - 1)]
+                if original_words else None
             )
-            for item in corrected_words if isinstance(item, dict)
-        ]
-
+            try:
+                word_object = copy.copy(template) if template is not None else SimpleNamespace()
+                word_object.start = float(item.get("start", 0.0) or 0.0)
+                word_object.end = float(item.get("end", item.get("start", 0.0)) or 0.0)
+                word_object.word = str(item.get("word", "") or "")
+            except Exception:
+                word_object = SimpleNamespace(
+                    start=float(item.get("start", 0.0) or 0.0),
+                    end=float(item.get("end", item.get("start", 0.0)) or 0.0),
+                    word=str(item.get("word", "") or ""),
+                )
+            rebuilt.append(word_object)
+        result_segment.words = rebuilt
 
 def proofread_whisper_segments(
         segments: list[dict[str, Any]],
@@ -8349,10 +8363,10 @@ def generate_scene_plan(
         return f"""
 You are a precise storyboard director creating one visual plan per narration clip for this selected style: {visual_style_description("image")}.{empty_bible_instructions}
 SETTING ERA LOCK — applies to every clip: {setting_era_lock or "Use only the era, region, clothing and environment explicitly established by the narration; invent no date or location."}
-LOCATION BIBLE — preserve recurring physical places when their names occur in the current clip: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:2200]}
+LOCATION BIBLE — match recurring places using canonical IDs and short aliases, including generic descriptions: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:2600]}
 {SETTING_ERA_PROMPT_RULES}
 NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
-For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
+For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Resolve figurative animal comparisons (e.g. “like a bird of prey”, “like a predator”, “как хищная птица”, “словно ворон”) only through real-subject lighting, natural shadows, facial expression and atmosphere; never materialize an animal, silhouette, shadow-creature, wall drawing, mural, stencil, emblem or decoration from a simile. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
 [CLIP 1] CAST=PROTAGONIST | LOCATION=LOC_1 | one concise, concrete visual description

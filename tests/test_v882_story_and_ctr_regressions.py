@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import hashlib
 import json
@@ -63,6 +64,7 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         "array": array,
         "log": _Log(),
         "unicodedata": unicodedata,
+        "copy": copy,
         "difflib": difflib,
     }
     nested_globals = globals_.pop("globals_", {})
@@ -561,6 +563,7 @@ def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
         counts = ns["count_location_scene_occurrences"](bible, scenes)
         assert counts["LOC_2"] == 4 and bible["locations"][0]["scene_occurrences"] == 4
         assert ns["resolve_location_for_scene"](bible, "dilapidated hut interior")["id"] == "LOC_2"
+        assert ns["resolve_location_for_scene"](bible, "weathered adobe dwelling")["id"] == "LOC_2"
         assert ns["resolve_location_for_scene"](bible, "LOCATION=LOC_2", "generic empty landscape")["id"] == "LOC_2"
         assert ns["location_marker_for_scene"](bible, "adobe hut") == "LOCATION=LOC_2"
         lock = ns["location_lock_for_scene"](bible, "CAST=NONE | LOCATION=LOC_2 | dilapidated hut interior")
@@ -578,7 +581,7 @@ def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
 def test_v8821_whisper_word_split_merge_case_and_ass_object_sync():
     ns = _namespace(
         "_sync_whisper_word_timings", "_sync_whisper_result_word_objects",
-        globals_={"SimpleNamespace": __import__("types").SimpleNamespace},
+        globals_={"SimpleNamespace": __import__("types").SimpleNamespace, "copy": copy},
     )
     sync = ns["_sync_whisper_word_timings"]
     split = sync([{"start": 2.0, "end": 3.0, "word": " настоящего"}], " на стоящего")
