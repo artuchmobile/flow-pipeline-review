@@ -80,7 +80,7 @@ def _function_source(name: str) -> str:
     return ast.get_source_segment(SOURCE, node) or ""
 
 
-def _simple_scene_cast(texts: tuple[str, ...]) -> str | None:
+def _simple_scene_cast(*texts: str) -> str | None:
     for text in texts:
         match = re.search(r"\bCAST\s*=\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\b", str(text), re.I)
         if match:

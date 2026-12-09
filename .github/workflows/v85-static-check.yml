@@ -45,7 +45,7 @@ jobs:
           module = ast.parse(source, filename="flow_pipeline.py")
           wanted = {
               "_normalized_narration_tokens", "_phonetic_merge_key",
-              "_merge_split_whisper_tokens", "proofread_whisper_segments",
+              "_merge_split_whisper_tokens", "_sync_whisper_word_timings", "proofread_whisper_segments",
           }
           nodes = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
           assert {node.name for node in nodes} == wanted
