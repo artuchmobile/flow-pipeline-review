@@ -407,6 +407,7 @@ def test_whisper_chapters_threshold_timecodes_and_description_block():
 
 def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
     ns = _namespace(
+        "_is_minor_character", "apply_minor_full_clothing_guard",
         "get_thumbnail_hero_emotion_prompt",
         "get_thumbnail_dramatic_scene_prompt",
         "get_project_protagonist_reference",
@@ -415,6 +416,7 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
         "prepare_thumbnail_flow_reference_paths",
         globals_={
             "visual_style_description": lambda kind: "cinematic documentary realism",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
             "append_selected_visual_style": lambda prompt, kind: prompt,
             "apply_youtube_content_safety_rules": lambda prompt, kind: prompt,
             "apply_visible_text_language_rule": lambda prompt, lang: prompt,
