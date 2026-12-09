@@ -5,6 +5,7 @@ import asyncio
 import json
 import pathlib
 import re
+import unicodedata
 import uuid
 from typing import Any
 from pathlib import Path
@@ -24,6 +25,9 @@ FUNCTIONS = {
     "_mask_negative_human_phrases",
     "_find_positive_living_match",
     "scene_has_living_subject",
+    "_is_minor_character",
+    "apply_minor_full_clothing_guard",
+    "sanitize_animal_simile_artifacts",
     "generate_image_prompt",
 }
 ASSIGNMENTS = {
@@ -38,6 +42,8 @@ ASSIGNMENTS = {
     "_LIVING_SUBJECT_PATTERN",
     "_LIVING_NEGATION_PATTERN",
     "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+    "MINOR_FULL_CLOTHING_RULE",
+    "ANIMAL_SIMILE_VISUAL_LOCK",
 }
 
 
@@ -79,6 +85,9 @@ def load_helpers():
         "Path": Path,
         "json": json,
         "re": re,
+        "unicodedata": unicodedata,
+        "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+        "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only.",
         "FLOW_FINAL_STYLE_LOCK_START": "[[FLOW_STYLE_LOCK_START]]",
         "FLOW_FINAL_STYLE_LOCK_END": "[[FLOW_STYLE_LOCK_END]]",
         "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 4,
