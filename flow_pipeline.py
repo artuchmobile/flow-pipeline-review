@@ -4361,7 +4361,7 @@ def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corr
 
 
 def _sync_whisper_result_word_objects(result_segments: list[Any], corrected_segments: list[dict[str, Any]]) -> None:
-    """Replace stable-whisper's word objects with corrected tokens, preserving their concrete type."""
+    """Copy original typed word objects when possible so stable-whisper ASS serializers retain their metadata."""
     for index, result_segment in enumerate(result_segments or []):
         if index >= len(corrected_segments):
             break

@@ -57,19 +57,23 @@ jobs:
           class NullLog:
               def info(self, *args, **kwargs): pass
               def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
           narrator = {"id": "THE_NARRATOR", "name": "The Narrator",
                       "narrative_role": "protagonist", "visual_reference_priority": "primary",
                       "kind": "human"}
           ns_bible = {
               "Any": Any, "re": re, "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
+              "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
               "visual_style_label": lambda: "realistic",
               "_repair_character_bible_json": json.loads,
               "call_text_api": lambda prompt: json.dumps({"version": 5, "characters": [narrator]}),
               "log": NullLog(),
           }
+          minor_node = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == "_is_minor_character")
           bible_node = next(node for node in module.body
                             if isinstance(node, ast.FunctionDef) and node.name == "analyze_character_bible")
-          exec(compile(ast.Module(body=[bible_node], type_ignores=[]), "bible_tests.py", "exec"), ns_bible)
+          exec(compile(ast.Module(body=[minor_node, bible_node], type_ignores=[]), "bible_tests.py", "exec"), ns_bible)
           assert ns_bible["analyze_character_bible"]("Сегодня мы отправимся в путешествие.")["characters"] == []
           assert len(ns_bible["analyze_character_bible"]("Я жил там много лет. Я встретил старого друга.")["characters"]) == 1
           assert len(ns_bible["analyze_character_bible"]("Сегодня мы отправимся в прошлое. В детстве я жил там.")["characters"]) == 1
@@ -123,6 +127,7 @@ jobs:
               'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
               'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"',
               'PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"',
+              'PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"',
           ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
@@ -148,6 +153,7 @@ jobs:
           class NullLog:
               def info(self, *args, **kwargs): pass
               def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
           ns_v84 = {
               "Any": Any, "Path": pathlib.Path, "re": re, "unicodedata": unicodedata,
               "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
