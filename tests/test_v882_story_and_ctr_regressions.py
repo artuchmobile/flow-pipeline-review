@@ -416,7 +416,7 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
         "prepare_thumbnail_flow_reference_paths",
         globals_={
             "visual_style_description": lambda kind: "cinematic documentary realism",
-            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants; never bare-legged below a long shirt.",
             "append_selected_visual_style": lambda prompt, kind: prompt,
             "apply_youtube_content_safety_rules": lambda prompt, kind: prompt,
             "apply_visible_text_language_rule": lambda prompt, lang: prompt,
@@ -622,7 +622,7 @@ def test_v8821_minor_full_clothing_guard_applies_only_to_minors():
         globals_={
             "visual_style_description": lambda kind: "cinematic realism",
             "visual_style_rules": lambda kind: "consistent selected style",
-            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants; never bare-legged below a long shirt.",
         },
     )
     guard = ns["apply_minor_full_clothing_guard"]
@@ -652,7 +652,7 @@ def test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer():
         globals_={
             "visual_style_description": lambda kind: "cinematic realism",
             "visual_style_rules": lambda kind: "selected thumbnail style",
-            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants; never bare-legged below a long shirt.",
             "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only.",
             "call_text_api": lambda prompt: "A story-accurate close-up.",
             "append_selected_visual_style": lambda prompt, kind: prompt,

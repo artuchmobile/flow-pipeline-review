@@ -1,4 +1,4 @@
-name: V85 Python 3.12 validation
+name: V85 + V88.2.1 Python 3.12 validation
 on:
   push:
     branches:
@@ -31,7 +31,7 @@ jobs:
               scopes.extend(scope.get_children())
           print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
           PY
-      - name: Isolated Whisper and V84 regression checks
+      - name: Isolated Whisper/V84 and V88.2.1 word-sync checks
         run: |
           python - <<'PY'
           import ast
