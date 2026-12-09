@@ -483,6 +483,10 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
         "setting_era_lock",
         "atomic_write_json",
         "proofread_whisper_segments",
+        "resolve_location_for_scene",
+        "_sync_whisper_word_timings",
+        "MINOR FULL-CLOTHING REQUIREMENT",
+        "ANIMAL-SIMILE NON-MATERIALIZATION",
         "SLIDE_MAX_DUR = 9.5",
         "PARALLAX_FALLBACK_RENDER_VERSION",
         "Unified Look Pass",
@@ -493,8 +497,8 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
     )
     missing = [marker for marker in required_markers if marker not in SOURCE]
     assert not missing, f"V84-V88.1 mechanisms removed: {missing}"
-    assert 'PIPELINE_VERSION = "2026-12-08-V88.2-' in SOURCE
-    assert "V88.2" in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-09-V88.2.1-' in SOURCE
+    assert "V88.2.1" in SOURCE
     assert "telegram_notification" not in SOURCE.casefold()
     process_project = _function_source("process_project")
     assert "await ensure_location_reference_images" in process_project
@@ -511,6 +515,153 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
         assert retained in workflow, retained
 
 
+
+def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
+    ns = _namespace(
+        "_location_alias_values", "resolve_location_for_scene", "location_marker_for_scene",
+        "count_location_scene_occurrences", "location_lock_for_scene", "apply_location_prompt_lock",
+        "location_reference_for_scene", "references_for_scene",
+        globals_={
+            "LOCATION_REFERENCE_MAX_COUNT": 2, "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
+            "_scene_subject_text": lambda value: str(value or ""),
+            "_scene_reference_subject_text": lambda *values: " ".join(str(v or "") for v in values),
+            "_scene_cast_mode": _simple_scene_cast,
+            "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
+            "log": _Log(),
+        },
+    )
+    with tempfile.TemporaryDirectory(prefix="v8821-location-") as directory:
+        ref = Path(directory) / "MATEO_FAMILY_HUT.jpg"
+        ref.write_bytes(b"location ref")
+        bible = {"locations": [{
+            "id": "LOC_2", "name": "Mateo's Family Hut",
+            "aliases": ["adobe hut", "hut interior", "clay hut", "dilapidated hut", "хижина"],
+            "architecture": "low adobe walls and timber rafters",
+            "materials": "sun-dried clay and rough wood",
+            "location_lock": "Low adobe walls, timber rafters, a single narrow doorway.",
+            "scene_occurrences": 0, "reference_image_path": str(ref),
+        }]}
+        scenes = [
+            "CAST=NONE | LOCATION=NONE | A dilapidated hut interior with low rafters.",
+            "CAST=NONE | LOCATION=NONE | An empty adobe hut with a clay floor.",
+            "CAST=NONE | LOCATION=LOC_2 | Warm light falls across the hut interior.",
+            "CAST=NONE | LOCATION=LOC_2 | A view of Mateo's Family Hut at dusk.",
+        ]
+        counts = ns["count_location_scene_occurrences"](bible, scenes)
+        assert counts["LOC_2"] == 4 and bible["locations"][0]["scene_occurrences"] == 4
+        assert ns["resolve_location_for_scene"](bible, "dilapidated hut interior")["id"] == "LOC_2"
+        assert ns["resolve_location_for_scene"](bible, "LOCATION=LOC_2", "generic empty landscape")["id"] == "LOC_2"
+        assert ns["location_marker_for_scene"](bible, "adobe hut") == "LOCATION=LOC_2"
+        lock = ns["location_lock_for_scene"](bible, "CAST=NONE | LOCATION=LOC_2 | dilapidated hut interior")
+        assert "Mateo's Family Hut" in lock and "adobe walls" in lock
+        prompt = ns["apply_location_prompt_lock"]("An empty room.", bible, "LOCATION=NONE", "dilapidated hut interior")
+        assert "V88.2.1 LOCATION LOCK:" in prompt
+        path = ns["location_reference_for_scene"](bible, "CAST=NONE", "LOCATION=LOC_2", "generic hut scene")
+        assert path == ref
+        attached = ns["references_for_scene"](
+            {"characters": []}, "CAST=NONE", "LOCATION=LOC_2", "empty hut", location_bible=bible
+        )
+        assert attached == [ref]
+
+
+def test_v8821_whisper_word_split_merge_case_and_ass_object_sync():
+    ns = _namespace(
+        "_sync_whisper_word_timings", "_sync_whisper_result_word_objects",
+        globals_={"SimpleNamespace": __import__("types").SimpleNamespace},
+    )
+    sync = ns["_sync_whisper_word_timings"]
+    split = sync([{"start": 2.0, "end": 3.0, "word": " настоящего"}], " на стоящего")
+    assert [item["word"].strip() for item in split] == ["на", "стоящего"], split
+    assert split[0]["start"] == 2.0 and split[-1]["end"] == 3.0
+    assert abs(split[0]["end"] - split[1]["start"]) < 1e-9
+    assert split[0]["start"] <= split[0]["end"] <= split[1]["start"] <= split[1]["end"]
+    merged = sync([
+        {"start": 4.0, "end": 4.4, "word": " на"},
+        {"start": 4.4, "end": 5.0, "word": " стоящего"},
+    ], " настоящего")
+    assert len(merged) == 1 and merged[0]["word"].strip() == "настоящего"
+    assert merged[0]["start"] == 4.0 and merged[0]["end"] == 5.0
+    case_fixed = sync([{"start": 6.0, "end": 6.5, "word": " Марева"}], " марева")
+    assert len(case_fixed) == 1 and case_fixed[0]["word"].strip() == "марева"
+    assert case_fixed[0]["start"] == 6.0 and case_fixed[0]["end"] == 6.5
+    segment = __import__("types").SimpleNamespace(words=[])
+    ns["_sync_whisper_result_word_objects"]([segment], [{"words": split}])
+    assert [word.word.strip() for word in segment.words] == ["на", "стоящего"]
+    assert segment.words[0].start == 2.0 and segment.words[1].end == 3.0
+    ass_text = "[Events]\n" + "\n".join(
+        f"Dialogue: 0,{word.start:.3f},{word.end:.3f},Default,,0,0,0,,{word.word.strip()}"
+        for word in segment.words
+    ) + "\n"
+    assert "настоящего" not in ass_text
+    assert ",на\n" in ass_text and ",стоящего" in ass_text
+    transcribe_source = _function_source("transcribe_audio")
+    assert "_sync_whisper_result_word_objects(result.segments, segment_data)" in transcribe_source
+    assert "result.to_ass(" in transcribe_source
+
+
+def test_v8821_minor_full_clothing_guard_applies_only_to_minors():
+    ns = _namespace(
+        "_is_minor_character", "apply_minor_full_clothing_guard", "character_reference_prompt",
+        globals_={
+            "visual_style_description": lambda kind: "cinematic realism",
+            "visual_style_rules": lambda kind: "consistent selected style",
+        },
+    )
+    guard = ns["apply_minor_full_clothing_guard"]
+    child = {"name": "Mateo", "kind": "human", "age_or_stage": "12-year-old boy",
+             "wardrobe_or_equipment": "worn linen shirt"}
+    adult = {"name": "Rafael", "kind": "human", "age_or_stage": "34-year-old man",
+             "wardrobe_or_equipment": "linen shirt and trousers"}
+    assert ns["_is_minor_character"](child)
+    assert not ns["_is_minor_character"](adult)
+    child_prompt = guard("A boy wearing a torn linen shirt.", {"Mateo": "12-year-old boy"})
+    assert "MINOR FULL-CLOTHING REQUIREMENT:" in child_prompt
+    assert "full-length trousers/pants" in child_prompt
+    assert "never bare-legged below a long shirt" in child_prompt
+    adult_prompt = guard("A 34-year-old man in a linen shirt.", {"Rafael": "34-year-old man"})
+    assert "MINOR FULL-CLOTHING REQUIREMENT:" not in adult_prompt
+    reference_prompt = ns["character_reference_prompt"](child, {"time_period": "early 1900s"})
+    assert "MINOR FULL-CLOTHING REQUIREMENT:" in reference_prompt
+    assert "apply_minor_full_clothing_guard(final_prompt, main_characters)" in _function_source("generate_video_prompt")
+    assert "apply_minor_full_clothing_guard(final_prompt, main_characters)" in _function_source("generate_image_prompt")
+
+
+def test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer():
+    ns = _namespace(
+        "_is_minor_character", "apply_minor_full_clothing_guard",
+        "get_thumbnail_hero_emotion_prompt", "get_thumbnail_dramatic_scene_prompt",
+        "sanitize_animal_simile_artifacts",
+        globals_={
+            "visual_style_description": lambda kind: "cinematic realism",
+            "visual_style_rules": lambda kind: "selected thumbnail style",
+            "call_text_api": lambda prompt: "A story-accurate close-up.",
+            "append_selected_visual_style": lambda prompt, kind: prompt,
+            "apply_youtube_content_safety_rules": lambda prompt, kind: prompt,
+            "apply_visible_text_language_rule": lambda prompt, lang: prompt,
+        },
+    )
+    bible = {"characters": [{
+        "name": "Mateo", "kind": "human", "narrative_role": "protagonist",
+        "age_or_stage": "12-year-old boy",
+    }]}
+    a = ns["get_thumbnail_hero_emotion_prompt"]("A 12-year-old boy discovers a key.", "The Lost Key", "en", bible)
+    b = ns["get_thumbnail_dramatic_scene_prompt"]("A boy stands by the family hut.", "The Lost Key", "en", bible)
+    assert "MINOR FULL-CLOTHING REQUIREMENT:" in a and "full-length trousers/pants" in a
+    assert "MINOR FULL-CLOTHING REQUIREMENT:" in b and "full-length trousers/pants" in b
+    simile = "His gaze was like a bird of prey."
+    generated = "A red silhouette of a bird painted on the hut wall; warm light crosses the room."
+    sanitized = ns["sanitize_animal_simile_artifacts"](generated, simile)
+    visual = sanitized.split("ANIMAL-SIMILE NON-MATERIALIZATION:", 1)[0].casefold()
+    assert "bird" not in visual and "silhouette" not in visual, sanitized
+    assert "ANIMAL-SIMILE NON-MATERIALIZATION" in sanitized
+    assert "bird of prey" in _function_source("generate_scene_plan")
+    assert "bird of prey" in _function_source("generate_image_prompt")
+    assert "bird of prey" in _function_source("generate_video_prompt")
+
+
+
+def main():
 def main():
     test_cast_none_environment_guard_does_not_invent_people()
     test_secondary_character_reference_wins_over_protagonist_fallback()
@@ -521,7 +672,11 @@ def main():
     test_whisper_chapters_threshold_timecodes_and_description_block()
     test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility()
     test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained()
-    print("V88.2 story continuity, TTS, chapters, setting text and CTR thumbnail regressions: PASS")
+    test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference()
+    test_v8821_whisper_word_split_merge_case_and_ass_object_sync()
+    test_v8821_minor_full_clothing_guard_applies_only_to_minors()
+    test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer()
+    print("V88.2.1 location aliases, Whisper word sync, minor clothing and animal simile regressions: PASS")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-name: V88.2 story continuity and thumbnail regressions
+name: V88.2.1 location, word-sync and visual-safety regressions
 on:
   push:
     branches:
@@ -30,9 +30,9 @@ jobs:
             sudo apt-get install -y fonts-dejavu-core
           fi
           python -m pip install --disable-pip-version-check pillow numpy psutil requests
-      - name: Compile and validate symbol table
+      - name: Compile pipeline and tests; validate symbol table
         run: |
-          python -m py_compile flow_pipeline.py
+          python -m py_compile flow_pipeline.py tests/test_v882_story_and_ctr_regressions.py
           python - <<'PY'
           import pathlib
           import symtable
@@ -46,7 +46,7 @@ jobs:
               pending.extend(scope.get_children())
           print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
           PY
-      - name: Run retained V84-V88.1 and new V88.2 regressions, including FFmpeg
+      - name: Run retained V84-V88.2 and new V88.2.1 regressions, including FFmpeg
         run: |
           python tests/test_v87_2_regressions.py
           python tests/test_v875_regressions.py

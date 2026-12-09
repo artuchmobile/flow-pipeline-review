@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 import unicodedata
 import uuid
+from types import SimpleNamespace
 import numpy as np
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -90,7 +91,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
+PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -136,7 +137,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v10-cast-none-environment-guard-location-lock-literal-visuals"
+SCENE_PLAN_VERSION = "contextual-action-priority-v11-explicit-location-id-alias-resolver-minor-clothing"
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -522,7 +523,7 @@ INTRO_CLIP_TARGET_SECONDS = 7.0
 INTRO_CLIP_MIN_SECONDS = 6.5
 INTRO_CLIP_MAX_SECONDS = 7.3
 INTRO_PLAN_VERSION = "floating-intro-6p5-7p3-target7-no-freeze-v87.4"
-INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v6-era-lock-concrete-subjects-v87.5"
+INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v7-location-id-minor-clothing-v88.2.1"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -4298,6 +4299,84 @@ def _merge_split_whisper_tokens(
     return len(merges), changed_segments
 
 
+
+def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corrected_text: str) -> list[dict[str, Any]]:
+    """Rebuild word entries from corrected text while preserving/interpolating original intervals."""
+    token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
+    old_tokens: list[dict[str, Any]] = []
+    for word_item in original_words or []:
+        if not isinstance(word_item, dict):
+            continue
+        for match in token_pattern.finditer(str(word_item.get("word", "") or "")):
+            try:
+                start, end = float(word_item.get("start", 0.0)), float(word_item.get("end", 0.0))
+            except (TypeError, ValueError):
+                start, end = 0.0, 0.0
+            old_tokens.append({"norm": unicodedata.normalize("NFKC", match.group(0)).casefold(),
+                               "start": start, "end": max(start, end)})
+    text = str(corrected_text or "")
+    new_matches = list(token_pattern.finditer(text))
+    if not new_matches:
+        return []
+    new_norms = [unicodedata.normalize("NFKC", item.group(0)).casefold() for item in new_matches]
+    timings: list[tuple[float, float] | None] = [None] * len(new_matches)
+    if old_tokens:
+        matcher = difflib.SequenceMatcher(None, [item["norm"] for item in old_tokens], new_norms, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if j1 == j2:
+                continue
+            if tag == "equal":
+                for oi, ni in zip(range(i1, i2), range(j1, j2)):
+                    timings[ni] = (old_tokens[oi]["start"], old_tokens[oi]["end"])
+            elif tag in {"replace", "delete"} and i1 < i2:
+                start, end = old_tokens[i1]["start"], max(old_tokens[i1]["start"], old_tokens[i2 - 1]["end"])
+                weights = [max(1, len(match.group(0))) for match in new_matches[j1:j2]]
+                total, cursor = float(sum(weights)), start
+                for offset, weight in enumerate(weights):
+                    nxt = end if offset == len(weights) - 1 else cursor + (end - start) * weight / total
+                    timings[j1 + offset] = (cursor, nxt)
+                    cursor = nxt
+            elif tag == "insert":
+                anchor = old_tokens[i1]["start"] if i1 < len(old_tokens) else (
+                    timings[j1 - 1][1] if j1 and timings[j1 - 1] else 0.0
+                )
+                for ni in range(j1, j2):
+                    timings[ni] = (anchor, anchor)
+    previous_end = old_tokens[0]["start"] if old_tokens else 0.0
+    for index, timing in enumerate(timings):
+        if timing is None:
+            timing = (previous_end, previous_end)
+        start, end = max(previous_end, float(timing[0])), max(float(timing[0]), float(timing[1]))
+        timings[index] = (start, max(start, end))
+        previous_end = max(start, end)
+    result: list[dict[str, Any]] = []
+    previous_char_end = 0
+    for index, match in enumerate(new_matches):
+        word_text = text[previous_char_end:(new_matches[index + 1].start() if index + 1 < len(new_matches) else len(text))]
+        previous_char_end = match.end()
+        start, end = timings[index] or (0.0, 0.0)
+        result.append({"start": start, "end": end, "word": word_text})
+    return result
+
+
+def _sync_whisper_result_word_objects(result_segments: list[Any], corrected_segments: list[dict[str, Any]]) -> None:
+    """Replace stable-whisper's word objects with corrected tokens before Result.to_ass()."""
+    for index, result_segment in enumerate(result_segments or []):
+        if index >= len(corrected_segments):
+            break
+        corrected_words = corrected_segments[index].get("words")
+        if not isinstance(corrected_words, list):
+            continue
+        result_segment.words = [
+            SimpleNamespace(
+                start=float(item.get("start", 0.0) or 0.0),
+                end=float(item.get("end", item.get("start", 0.0)) or 0.0),
+                word=str(item.get("word", "") or ""),
+            )
+            for item in corrected_words if isinstance(item, dict)
+        ]
+
+
 def proofread_whisper_segments(
         segments: list[dict[str, Any]],
         source_text: str,
@@ -4305,6 +4384,11 @@ def proofread_whisper_segments(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Align Whisper tokens to source text conservatively without changing timestamps."""
     corrected = []
+    original_word_arrays = [
+        [dict(word) for word in item.get("words", []) if isinstance(word, dict)]
+        if isinstance(item.get("words"), list) else []
+        for item in segments
+    ]
     for item in segments:
         copied = dict(item)
         if isinstance(item.get("words"), list):
@@ -4543,6 +4627,14 @@ def proofread_whisper_segments(
                 current = current[:start] + replacement + current[end:]
             corrected[segment_index]["text"] = current
 
+    for segment_index, segment in enumerate(corrected):
+        if original_word_arrays[segment_index]:
+            segment["words"] = _sync_whisper_word_timings(
+                original_word_arrays[segment_index], str(segment.get("text", "") or ""),
+            )
+            if segment_index in changed_segments:
+                segment["text"] = "".join(str(word.get("word", "") or "") for word in segment["words"])
+
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
 
 def transcribe_audio(
@@ -4600,12 +4692,7 @@ def transcribe_audio(
 
         if source_text:
             segment_data, proofreading = proofread_whisper_segments(segment_data, source_text)
-            for index, segment in enumerate(result.segments):
-                if index < len(segment_data):
-                    seg_words = segment_data[index].get("words") or []
-                    if hasattr(segment, "words") and segment.words and len(segment.words) == len(seg_words):
-                        for w_obj, w_dict in zip(segment.words, seg_words):
-                            w_obj.word = w_dict["word"]
+            _sync_whisper_result_word_objects(result.segments, segment_data)
             log.info(
                 "[Whisper Proofread] source narration alignment: segments_changed=%s | token_edits=%s | timestamps_preserved=yes",
                 proofreading["segments_changed"], proofreading["token_edits"],
@@ -4858,12 +4945,114 @@ def apply_setting_era_prompt_lock(prompt: str, setting_era_lock: str = "") -> st
 
 
 LOCATION_REFERENCE_DIR_NAME = "location_references"
-LOCATION_BIBLE_VERSION = 1
+LOCATION_BIBLE_VERSION = 2
 LOCATION_REFERENCE_MIN_SCENES = 4
 LOCATION_REFERENCE_MAX_COUNT = 2
-STORY_LITERAL_VISUAL_RULE_MARKER = "V88.2 LITERAL VISUAL SEMANTICS:"
-LOCATION_PROMPT_LOCK_MARKER = "V88.2 LOCATION LOCK:"
+STORY_LITERAL_VISUAL_RULE_MARKER = "V88.2.1 LITERAL VISUAL SEMANTICS:"
+LOCATION_PROMPT_LOCK_MARKER = "V88.2.1 LOCATION LOCK:"
 SETTING_TEXT_LANGUAGE_MARKER = "SETTING-BASED VISIBLE TEXT LANGUAGE:"
+
+
+
+MINOR_FULL_CLOTHING_RULE = (
+    "MINOR FULL-CLOTHING REQUIREMENT: every child or teenager is fully clothed in modest, complete, "
+    "era-appropriate attire, including a complete shirt or tunic AND knee-length or full-length "
+    "trousers/pants or a skirt with secure full coverage. Never show a minor bare-legged below a "
+    "long shirt/tunic, in underwear, missing trousers/shorts/skirt, partially dressed, or with exposed "
+    "lower-body clothing gaps. Keep the outfit practical, dignified, non-sexualized and consistent "
+    "with the canonical story wardrobe and period."
+)
+ANIMAL_SIMILE_VISUAL_LOCK = (
+    "ANIMAL-SIMILE NON-MATERIALIZATION: expressions such as 'like a bird of prey', 'like a predator', "
+    "'like a beast', 'like a shadow creature', 'как хищная птица', 'как зверь', or 'словно ворон' "
+    "describe only the real subject's gaze, light, shadow, posture or atmosphere. Never materialize "
+    "the comparison target as an animal, animal silhouette, projected shadow, wall mural, drawing, "
+    "painting, stencil, emblem, carving, decoration or symbol. Do not put an animal image on a wall "
+    "or object unless the narration explicitly says that a real animal or such artwork is physically present."
+)
+
+
+def _is_minor_character(character: Any) -> bool:
+    """Detect an explicitly identified child/teen character or a canonical age below 18."""
+    if isinstance(character, dict):
+        if str(character.get("kind", "human")).casefold() == "animal":
+            return False
+        blob = " ".join(
+            str(character.get(key, "") or "")
+            for key in ("name", "aliases", "age_or_stage", "build_or_body",
+                        "continuity_lock", "wardrobe_or_equipment", "description")
+        )
+    elif isinstance(character, (list, tuple, set)):
+        blob = " ".join(str(value or "") for value in character)
+    else:
+        blob = str(character or "")
+    markers = (
+        r"\bboy\b", r"\bgirl\b", r"\bchild\b", r"\bchildren\b", r"\bkid\b",
+        r"\bteen(?:ager|age)?\b", r"\bminor\b", r"\bмальчик\b", r"\bдевочк\w*\b",
+        r"\bреб[её]нок\b", r"\bдети\b", r"\bподрост\w*\b",
+    )
+    if any(re.search(pattern, blob, flags=re.I | re.UNICODE) for pattern in markers):
+        return True
+    age_patterns = (
+        r"\b(?:age|aged)\s*(?:of\s*)?[:=]?\s*(?:[1-9]|1[0-7])\b",
+        r"\b(?:[1-9]|1[0-7])[- ]?year[- ]old\b",
+        r"\b(?:[1-9]|1[0-7])[- ]?летн\w*\b",
+        r"\b(?:[1-9]|1[0-7])\s*(?:лет|года|год)\b",
+        r"\b(?:возраст|лет)\s*[:=]?\s*(?:[1-9]|1[0-7])\b",
+    )
+    return any(re.search(pattern, blob, flags=re.I | re.UNICODE) for pattern in age_patterns)
+
+
+def apply_minor_full_clothing_guard(prompt: str, character_data: Any) -> str:
+    """Add the explicit modest full-clothing lock only when a visible canonical character is a minor."""
+    base = str(prompt or "").strip()
+    if "MINOR FULL-CLOTHING REQUIREMENT:" in base:
+        return base
+    if isinstance(character_data, dict) and isinstance(character_data.get("characters"), list):
+        candidates = character_data["characters"]
+    elif isinstance(character_data, dict):
+        candidates = [{"name": name, "description": desc} for name, desc in character_data.items()]
+    elif isinstance(character_data, (list, tuple, set)):
+        candidates = list(character_data)
+    elif character_data:
+        candidates = [character_data]
+    else:
+        candidates = []
+    if not any(_is_minor_character(item) for item in candidates):
+        return base
+    return f"{base}\n\n{MINOR_FULL_CLOTHING_RULE}".strip()
+
+
+def sanitize_animal_simile_artifacts(prompt: str, scene_text: str = "") -> str:
+    """Remove literal animal artwork/silhouette artifacts only when the narration uses an animal simile."""
+    base = str(prompt or "").strip()
+    scene = str(scene_text or "")
+    simile = re.search(
+        r"(?i)(?:\blike\s+(?:a\s+)?(?:bird\s+of\s+prey|bird|predator|beast|shadow\s+creature|raven|crow)\b"
+        r"|\bas\s+(?:a\s+)?(?:predator|beast|bird)\b"
+        r"|\b(?:как|словно|будто)\s+(?:хищн\w+\s+птиц\w*|птиц\w*|звер\w*|ворон\w*|хищник\w*))",
+        scene,
+    )
+    if not simile:
+        return base
+    patterns = (
+        r"\b(?:a|an|the)?\s*(?:red|black|dark|shadowy|large|small)?\s*"
+        r"(?:bird(?:\s+of\s+prey)?|raven|crow|predator|beast|wolf|hawk|eagle|animal)\s+"
+        r"(?:silhouette|shadow|mural|drawing|painting|image|stencil|emblem|symbol|carving|decoration)\b",
+        r"\b(?:red|black|dark)?\s*(?:silhouette|shadow|mural|drawing|painting|image|stencil|emblem|symbol|carving|decoration)"
+        r"\s+of\s+(?:a|an|the)?\s*(?:red|black|dark)?\s*"
+        r"(?:bird(?:\s+of\s+prey)?|raven|crow|predator|beast|wolf|hawk|eagle|animal)\b"
+        r"(?:\s+(?:painted|drawn|carved|stencilled)\s+(?:on|onto)\s+[^.;,!]{0,70})?",
+        r"\b(?:bird|raven|crow|predator|beast|wolf|hawk|eagle)\s+"
+        r"(?:painted|drawn|carved|stencilled|projected)\s+(?:on|onto|across)\s+[^.;,!]{0,70}",
+    )
+    for pattern in patterns:
+        base = re.sub(pattern, " ", base, flags=re.I | re.UNICODE)
+    base = re.sub(r"\s+([,.;:])", r"\1", base)
+    base = re.sub(r"\s{2,}", " ", base).strip()
+    if ANIMAL_SIMILE_VISUAL_LOCK.casefold() not in base.casefold():
+        base += "\n\n" + ANIMAL_SIMILE_VISUAL_LOCK
+    return base
 
 
 def enforce_story_literal_visual_rules(prompt: str, scene_text: str = "") -> str:
@@ -4878,6 +5067,7 @@ def enforce_story_literal_visual_rules(prompt: str, scene_text: str = "") -> str
         "Phrases such as 'thin as a thread', 'like a beast', 'like a bird on a bone', or 'a tall figure grew' must resolve to the actual "
         "person, animal, emotion, physical action or event. Never substitute a hanging thread, unrelated animal, bird, stone monolith, "
         "statue or abstract black shape for a real character.\n"
+        f"- {ANIMAL_SIMILE_VISUAL_LOCK}\n"
         "- When a person is the subject, depict a recognizable real human body and face with the narrated age, posture, emotion and action; "
         "do not turn a person into a vague floating silhouette or inanimate object.\n"
         "- NATURAL FACE SHADOW: a hat brim, hood, doorway or dim light may cast a natural soft half-shadow, but a visible face must retain "
@@ -4968,25 +5158,87 @@ def _location_alias_values(location: dict[str, Any]) -> list[str]:
     return result
 
 
-def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> str:
-    """Find a canonical location only when its specific name/alias occurs in this scene."""
+_LOCATION_STOPWORDS = frozenset({
+    "the", "and", "of", "to", "in", "on", "at", "a", "an", "by", "from", "with",
+    "road", "place", "location", "scene", "area", "near", "old", "new", "small",
+    "и", "в", "во", "на", "у", "к", "ко", "от", "до", "из", "с", "со", "по",
+    "для", "над", "под", "около", "рядом", "этот", "эта", "это", "там", "где",
+})
+
+
+def _location_tokens(value: Any) -> set[str]:
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("ё", "е")
+    return {
+        token for token in re.findall(r"[a-zа-я0-9]+", normalized, flags=re.I | re.UNICODE)
+        if len(token) >= 3 and token not in _LOCATION_STOPWORDS
+    }
+
+
+def resolve_location_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> dict[str, Any] | None:
+    """Resolve explicit canonical LOCATION IDs first, then normalized phrase/token aliases."""
+    bible = location_bible if isinstance(location_bible, dict) else {}
+    entries = [
+        item for item in (bible.get("locations", []) if isinstance(bible.get("locations", []), list) else [])
+        if isinstance(item, dict)
+    ][:LOCATION_REFERENCE_MAX_COUNT]
+    if not entries:
+        return None
+    by_id = {str(item.get("id", "") or "").strip().upper(): item for item in entries}
+    combined = " ".join(str(value or "") for value in context_texts)
+    for marker in re.findall(r"\bLOCATION\s*=\s*(LOC_[A-Z0-9_-]+|NONE)\b", combined, flags=re.I):
+        marker = marker.upper()
+        if marker != "NONE" and marker in by_id:
+            return by_id[marker]
+    scene_tokens = _location_tokens(combined)
+    ranked: list[tuple[int, int, dict[str, Any]]] = []
+    for order, entry in enumerate(entries):
+        score = 0
+        for alias in _location_alias_values(entry):
+            if _alias_count(combined, alias) > 0:
+                score = max(score, 100 + len(_location_tokens(alias)))
+                continue
+            alias_tokens = _location_tokens(alias)
+            overlap = len(alias_tokens & scene_tokens)
+            if overlap:
+                score = max(score, 10 + overlap * 3 + min(len(alias_tokens), 3))
+        if score:
+            ranked.append((score, -order, entry))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return ranked[0][2]
+
+
+def location_marker_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> str:
+    entry = resolve_location_for_scene(location_bible, *context_texts)
+    location_id = str((entry or {}).get("id", "") or "").strip().upper()
+    return f"LOCATION={location_id if re.fullmatch(r'LOC_[A-Z0-9_-]+', location_id) else 'NONE'}"
+
+
+def count_location_scene_occurrences(location_bible: dict[str, Any] | None, scene_texts: list[str] | None) -> dict[str, int]:
+    """Count unique scene rows using the same resolver used by prompt locks and reference attachment."""
     bible = location_bible if isinstance(location_bible, dict) else {}
     entries = bible.get("locations", []) if isinstance(bible.get("locations", []), list) else []
-    scene = " ".join(_scene_subject_text(str(value or "")) for value in context_texts)
-    normalized = re.sub(r"\s+", " ", scene).casefold()
+    counts: dict[str, int] = {}
     for entry in entries[:LOCATION_REFERENCE_MAX_COUNT]:
         if not isinstance(entry, dict):
             continue
-        matched = False
-        for alias in _location_alias_values(entry):
-            try:
-                matched = _alias_count(scene, alias) > 0
-            except Exception:
-                matched = re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", normalized, re.I) is not None
-            if matched:
-                break
-        if not matched:
-            continue
+        location_id = str(entry.get("id", "") or "").strip().upper()
+        count = sum(
+            1 for scene in (scene_texts or [])
+            if (resolved := resolve_location_for_scene(bible, str(scene or "")))
+            and str(resolved.get("id", "") or "").strip().upper() == location_id
+        )
+        entry["scene_occurrences"] = count
+        counts[location_id] = count
+    return counts
+
+
+def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> str:
+    """Resolve a canonical location by explicit ID first, then normalized aliases."""
+    entry = resolve_location_for_scene(location_bible, *context_texts)
+    if not isinstance(entry, dict):
+        return ""
         # Keep the compact LLM-authored lock, but do not let it silently omit
         # structured continuity fields. These fields are the canonical source for
         # architecture, construction materials, lighting, palette and fixed layout.
@@ -5031,10 +5283,12 @@ def analyze_location_bible(story_text: str, setting_context: dict[str, Any] | No
         return {"version": LOCATION_BIBLE_VERSION, "locations": []}
     prompt = f'''
 Analyze this complete story only for recurring physical locations that materially affect visual continuity.
-Return JSON only: {{"locations":[{{"id":"short_stable_id","name":"canonical place name","aliases":["explicit alternate names"],"architecture":"specific architecture","materials":"surfaces and construction materials","lighting":"characteristic light","palette":"stable colour palette","environment_details":"fixed landmarks and layout","location_lock":"one compact 45-80 word visual continuity lock","reference_prompt":"empty establishing-shot prompt for this exact location, no characters and no writing","country":"country if explicitly established"}}]}}.
+Return JSON only: {{"locations":[{{"id":"LOC_1 or LOC_2","name":"canonical place name","aliases":["3-6 short characteristic noun phrases in English and the story language"],"architecture":"specific architecture","materials":"surfaces and construction materials","lighting":"characteristic light","palette":"stable colour palette","environment_details":"fixed landmarks and layout","location_lock":"one compact 45-80 word visual continuity lock","reference_prompt":"empty establishing-shot prompt for this exact location, no characters and no writing","country":"country if explicitly established"}}]}}.
 Rules:
 - Return zero, one or two locations only. A location qualifies when it recurs in at least 4 distinct story beats or is an unmistakable key setting revisited repeatedly.
 - Never invent country, architecture, materials, era, lighting or palette. Use only evidence in the story and setting context.
+- Assign stable IDs exactly LOC_1 and LOC_2 in returned order.
+- Add 3-6 short, distinctive physical noun phrases as aliases in English AND the script language where possible (e.g. mountain road, dirt road, arid road, горная дорога; adobe hut, hut interior, clay hut, хижина). Avoid broad stop-words.
 - Prefer stable physical place identity. Do not include passing streets, rooms or generic nouns as aliases.
 SETTING CONTEXT: {json.dumps(setting_context or {}, ensure_ascii=False)[:2200]}
 STORY:
@@ -5062,7 +5316,7 @@ STORY:
         seen.add(name.casefold())
         aliases = item.get("aliases", []) if isinstance(item.get("aliases", []), list) else []
         entry = {
-            "id": re.sub(r"[^a-z0-9]+", "-", str(item.get("id") or name).casefold()).strip("-")[:48] or f"location-{index + 1}",
+            "id": f"LOC_{index + 1}",
             "name": name, "aliases": [str(v).strip()[:100] for v in aliases if str(v).strip()][:10],
             "architecture": str(item.get("architecture", "") or "")[:360],
             "materials": str(item.get("materials", "") or "")[:300],
@@ -5107,10 +5361,8 @@ async def ensure_location_reference_images(
     for location in locations[:LOCATION_REFERENCE_MAX_COUNT]:
         if not isinstance(location, dict):
             continue
-        aliases = _location_alias_values(location)
-        occurrence_count = sum(1 for scene in (scene_texts or [])
-                               if any(_alias_count(str(scene or ""), alias) > 0 for alias in aliases))
-        location["scene_occurrences"] = occurrence_count
+        counts = count_location_scene_occurrences({"locations": [location]}, scene_texts)
+        occurrence_count = counts.get(str(location.get("id", "") or "").upper(), 0)
         if occurrence_count < LOCATION_REFERENCE_MIN_SCENES:
             log.info("[Location Reference] %s встречается в %s сценах; эталон не создаю.",
                      location.get("name", "location"), occurrence_count)
@@ -5291,7 +5543,7 @@ Rules:
 - Use narrative_role="narrator" only when a real first-person narrator is not the central protagonist; otherwise use "protagonist". Other entries must be supporting, antagonist, or background.
 - For visual_reference_priority, mark the central protagonist primary. Supporting for recurring secondary characters; minor for brief/background characters. Mark no more than 10 recurring, visually important characters as primary. Prefer the central protagonist plus only frequently recurring named characters whose faces must remain consistent. This field is for reference-image generation, not for deciding whether a character appears in the story.
 - Prioritize explicit facts from the story. Do not contradict stated age, hair colour, clothing details, animal coat or markings.
-- AGE IS A HARD IDENTITY LOCK: write an explicit numeric age or narrow range and concrete age-appropriate build in age_or_stage, build_or_body and continuity_lock. For a child, state e.g. "11–12-year-old boy, narrow childlike shoulders, youthful face, never a young adult"; never age a child into an adult-looking body.
+- AGE IS A HARD IDENTITY LOCK: write an explicit numeric age or narrow range and concrete age-appropriate build in age_or_stage, build_or_body and continuity_lock. For a child, state e.g. "11–12-year-old boy, narrow childlike shoulders, youthful face, never a young adult"; never age a child into an adult-looking body. Every child/teen wardrobe_or_equipment MUST explicitly include a complete shirt/tunic AND knee-length or full-length trousers/pants or a skirt; never bare-legged below a long shirt or omit lower-body garments.
 - For every recurring animal, lock exact species and unique coat/markings in continuity_lock (e.g. a large black horse with a white forehead star remains that exact horse, never a mule or donkey).
 - When visual facts are unstated, choose one plausible, naturalistic design and use that exact choice consistently thereafter. Do not write alternatives such as "brown or blond".
 - Lock identity and base wardrobe/equipment: preserve the exact clothing, layers, colours, accessories and equipment stated by the story. A wardrobe change is allowed only when the story explicitly describes it; do not invent changes merely because weather, location, occupation or activity might suggest them. Keep clothing identical across adjacent shots in the same continuous event. For animals, species, coat and markings are fixed; tack or equipment changes also require story support.
@@ -5363,6 +5615,10 @@ STORY:
                     "eyes", "build_or_body", "wardrobe_or_equipment", "distinctive_features", "continuity_lock"
                 )
             }
+            if _is_minor_character(entry):
+                wardrobe = str(fields.get("wardrobe_or_equipment", "") or "").strip()
+                if "MINOR FULL-CLOTHING REQUIREMENT:" not in wardrobe:
+                    fields["wardrobe_or_equipment"] = (wardrobe + "; " + MINOR_FULL_CLOTHING_RULE).strip("; ")
             priority = str(entry.get("visual_reference_priority", "supporting")).strip().casefold()
             if priority not in {"primary", "supporting", "minor"}:
                 priority = "supporting"
@@ -5796,6 +6052,7 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
         "One image with one subject only; prioritize a clearly readable, repeatable face/head identity over dramatic styling. "
         f"\n\n{visual_style_rules('image')}"
     )
+    return apply_minor_full_clothing_guard(prompt, entry)
 
 
 def strip_character_identity_lock_sections(prompt: str) -> str:
@@ -6282,16 +6539,13 @@ def _scene_character_is_explicitly_visible(
 def location_reference_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> Path | None:
     bible = location_bible if isinstance(location_bible, dict) else {}
     locations = bible.get("locations", []) if isinstance(bible.get("locations", []), list) else []
-    scene = _scene_reference_subject_text(*context_texts)
-    for entry in locations[:LOCATION_REFERENCE_MAX_COUNT]:
-        if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
-            continue
-        if not any(_alias_count(scene, alias) > 0 for alias in _location_alias_values(entry)):
-            continue
-        raw = str(entry.get("reference_image_path", "") or "").strip()
-        path = Path(raw) if raw else None
-        if path and is_valid_image(path):
-            return path
+    entry = resolve_location_for_scene(bible, *context_texts)
+    if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
+        return None
+    raw = str(entry.get("reference_image_path", "") or "").strip()
+    path = Path(raw) if raw else None
+    if path and is_valid_image(path):
+        return path
     return None
 
 
@@ -7366,6 +7620,7 @@ def generate_intro_storyboard_gemini(
         target_lang: str = "ru",
         timed_windows: list[dict[str, Any]] | None = None,
         setting_era_lock: str = "",
+        location_bible: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Create linked opening shots matching the persisted floating-intro windows."""
     chars = "\n".join(
@@ -7412,6 +7667,7 @@ ERA & SETTING:
 {setting}
 SETTING ERA LOCK (must be obeyed by every shot):
 {setting_era_lock or build_setting_era_lock(context, opening_text)}
+LOCATION BIBLE — use canonical IDs only: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:1800]}
 {SETTING_ERA_PROMPT_RULES}
 
 CHARACTERS & VISUAL IDENTITY:
@@ -7436,7 +7692,7 @@ RULES:
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light; do not contradict explicit day/night or lighting cues.
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
-- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, and “a tall figure grew” as the actual named person/animal, emotion, posture or action intended in the CURRENT SEGMENT. Never replace a real subject with a hanging thread, unrelated beast/bird, stone monolith, statue or disembodied silhouette.
+- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, “like a bird of prey”, “like a predator”, “like a shadow creature”, “как хищная птица”, “как зверь” and “словно ворон” only as lighting, natural shadows, expression, posture or atmosphere. Never create the comparison animal as a literal animal, animal silhouette, projected shadow, wall mural, drawing, painting, stencil, emblem, carving, decoration or symbol unless the narration explicitly states it exists.
 - FACE-SHADOW FAILURE PREVENTION: a hat brim or hood may create a soft natural half-shadow, but keep the eye sockets, nose, cheeks, mouth, jaw and chin readable with reflected ambient detail. No featureless black oval, opaque black patch, pitch-black face fill or black void unless the story explicitly requires the face to be wholly concealed.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
@@ -7453,7 +7709,8 @@ RULES:
 Return ONLY a valid JSON array containing exactly {shot_count} objects. Every object must contain:
 - `shot`: integer 1 to {shot_count}
 - `cast`: exactly one of `NONE`, `PROTAGONIST`, `SUPPORTING`, `BOTH`
-- `prompt`: a complete Flow video prompt; do not put a CAST marker inside the prompt
+- `LOCATION`: exactly `LOC_1`, `LOC_2`, or `NONE`; use `NONE` only when no listed recurring place is present
+- `prompt`: a complete Flow video prompt; do not put a CAST marker inside the prompt. Select LOCATION using spoken words and the Location Bible aliases.
 Example shape:
 [
   {{"shot": 1, "cast": "NONE", "prompt": "..."}},
@@ -7522,10 +7779,21 @@ Example shape:
                                                                         max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
                                      if cast_mode != "NONE" else raw_prompt)
                     locked_prompt += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
+                    raw_location_id = str(item.get("LOCATION", item.get("location", "NONE")) or "NONE").strip().upper()
+                    valid_location_ids = {str(loc.get("id", "") or "").upper() for loc in ((location_bible or {}).get("locations", []) if isinstance(location_bible, dict) else []) if isinstance(loc, dict)}
+                    if raw_location_id not in valid_location_ids:
+                        raw_location_id = "NONE"
+                    location_entry = resolve_location_for_scene(location_bible, f"LOCATION={raw_location_id}", narration_excerpt, raw_prompt)
+                    location_id = str((location_entry or {}).get("id", "") or "NONE").upper()
+                    locked_prompt = apply_location_prompt_lock(locked_prompt, location_bible, f"LOCATION={location_id}", narration_excerpt)
+                    locked_prompt = sanitize_animal_simile_artifacts(locked_prompt, narration_excerpt)
+                    locked_prompt = apply_minor_full_clothing_guard(locked_prompt, characters or {})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
                     normalized.append({
                         "shot": index,
                         "cast": cast_mode,
+                        "LOCATION": location_id,
+                        "location_id": location_id,
                         "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
                         "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
                         "narration_excerpt": narration_excerpt,
@@ -7568,6 +7836,10 @@ Example shape:
                 "preceding narrated moment. Do not introduce a new character, object, or plot event."
             )
         prompt_core = f"{style_prefix}; {shot_core}"
+        location_id = str((resolve_location_for_scene(location_bible, excerpt) or {}).get("id", "") or "NONE").upper()
+        prompt_core = apply_location_prompt_lock(prompt_core, location_bible, f"LOCATION={location_id}", excerpt)
+        prompt_core = sanitize_animal_simile_artifacts(prompt_core, excerpt)
+        prompt_core = apply_minor_full_clothing_guard(prompt_core, characters or {})
         cast_mode = "NONE"
         if characters and not _is_audience_meta_narration(excerpt):
             first_character = next(iter(characters), "")
@@ -7577,6 +7849,8 @@ Example shape:
         shot = {
             "shot": index + 1,
             "cast": cast_mode,
+            "LOCATION": location_id,
+            "location_id": location_id,
             "narration_start": float(window.get("start", index * FLOW_CLIP_SECONDS)),
             "narration_end": float(window.get("end", (index + 1) * FLOW_CLIP_SECONDS)),
             "narration_excerpt": excerpt,
@@ -8079,7 +8353,8 @@ NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage,
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
-[CLIP 1] CAST=PROTAGONIST | one concise, concrete visual description
+[CLIP 1] CAST=PROTAGONIST | LOCATION=LOC_1 | one concise, concrete visual description
+Use LOCATION=LOC_1 or LOCATION=LOC_2 when a listed recurring place appears; otherwise use LOCATION=NONE. Never invent location IDs.
 Use each input clip's actual number, not the example number. Output no commentary and never merge clips.
 Allowed markers:
 - CAST=PROTAGONIST: the story's main narrator/protagonist is visibly performing or experiencing the current beat.
@@ -8286,10 +8561,15 @@ CLIPS:
                         "show the actual person or people performing the action or dialogue in this exact narration beat; "
                         + description
                 )
-            scene_location_lock = location_lock_for_scene(location_bible, current)
+            location_entry = resolve_location_for_scene(location_bible, description, current)
+            location_id = str((location_entry or {}).get("id", "") or "NONE").upper()
+            if not re.fullmatch(r"LOC_[A-Z0-9_-]+", location_id):
+                location_id = "NONE"
+            description = re.sub(r"^LOCATION\s*=\s*(?:LOC_[A-Z0-9_-]+|NONE)\s*(?:\|\s*)?", "", description, flags=re.I).strip()
+            scene_location_lock = location_lock_for_scene(location_bible, f"LOCATION={location_id}", current, description)
             if scene_location_lock:
                 description += f" LOCATION CONTINUITY: {scene_location_lock}"
-            plans[global_index] = f"CAST={mode} | {description}"
+            plans[global_index] = f"CAST={mode} | LOCATION={location_id} | {description}"
 
         log.info(
             "[Scene Plan] Storyboard batch %s/%s processed: clips %s-%s, valid %s rows=%s/%s.",
@@ -8354,7 +8634,7 @@ RULES:
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
-- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, and “a tall figure grew” as the actual named person/animal, emotion, posture or action intended in the CURRENT SEGMENT. Never replace a real subject with a hanging thread, unrelated beast/bird, stone monolith, statue or disembodied silhouette.
+- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, “like a bird of prey”, “like a predator”, “like a shadow creature”, “как хищная птица”, “как зверь” and “словно ворон” only as lighting, natural shadows, expression, posture or atmosphere. Never create the comparison animal as a literal animal, animal silhouette, projected shadow, wall mural, drawing, painting, stencil, emblem, carving, decoration or symbol unless the narration explicitly states it exists.
 - FACE-SHADOW FAILURE PREVENTION: a hat brim or hood may create a soft natural half-shadow, but keep the eye sockets, nose, cheeks, mouth, jaw and chin readable with reflected ambient detail. No featureless black oval, opaque black patch, pitch-black face fill or black void unless the story explicitly requires the face to be wholly concealed.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
@@ -8393,12 +8673,14 @@ Return ONLY the final video prompt, 70-120 words.
         generated = apply_setting_era_prompt_lock(
             generated, setting_era_lock or build_setting_era_lock(general_context, segment_text)
         )
-        return enforce_flow_ambience_only_audio(
+        final_prompt = enforce_flow_ambience_only_audio(
             apply_setting_text_language_rule(
-                enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(generated, "video"), segment_text),
-                general_context, segment_text,
+                sanitize_animal_simile_artifacts(
+                    enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(generated, "video"), segment_text), segment_text,
+                ), general_context, segment_text,
             )
         )
+        return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
@@ -8422,12 +8704,14 @@ Return ONLY the final video prompt, 70-120 words.
     fallback = apply_setting_era_prompt_lock(
         fallback, setting_era_lock or build_setting_era_lock(general_context, segment_text)
     )
-    return enforce_flow_ambience_only_audio(
+    final_prompt = enforce_flow_ambience_only_audio(
         apply_setting_text_language_rule(
-            enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(fallback, "video"), segment_text),
-            general_context, segment_text,
+            sanitize_animal_simile_artifacts(
+                enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(fallback, "video"), segment_text), segment_text,
+            ), general_context, segment_text,
         )
     )
+    return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
 def generate_image_prompt(
@@ -8486,7 +8770,7 @@ RULES:
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
 - TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
 - NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
-- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, and “a tall figure grew” as the actual named person/animal, emotion, posture or action intended in the CURRENT SEGMENT. Never replace a real subject with a hanging thread, unrelated beast/bird, stone monolith, statue or disembodied silhouette.
+- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, “like a bird of prey”, “like a predator”, “like a shadow creature”, “как хищная птица”, “как зверь” and “словно ворон” only as lighting, natural shadows, expression, posture or atmosphere. Never create the comparison animal as a literal animal, animal silhouette, projected shadow, wall mural, drawing, painting, stencil, emblem, carving, decoration or symbol unless the narration explicitly states it exists.
 - FACE-SHADOW FAILURE PREVENTION: a hat brim or hood may create a soft natural half-shadow, but keep the eye sockets, nose, cheeks, mouth, jaw and chin readable with reflected ambient detail. No featureless black oval, opaque black patch, pitch-black face fill or black void unless the story explicitly requires the face to be wholly concealed.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
@@ -8538,10 +8822,12 @@ Return ONLY the final image prompt, 40-75 words.
     base_prompt = apply_location_prompt_lock(base_prompt, location_bible, segment_text, plan_entry)
     base_prompt = enforce_story_literal_visual_rules(base_prompt, segment_text)
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
-    return apply_setting_text_language_rule(
-        enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(formatted, "image"), segment_text),
-        general_context, segment_text,
+    final_prompt = apply_setting_text_language_rule(
+        sanitize_animal_simile_artifacts(
+            enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(formatted, "image"), segment_text), segment_text,
+        ), general_context, segment_text,
     )
+    return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
 def get_thumbnail_prompt_1(text: str, target_lang: str = "ru") -> str | None:
@@ -22186,6 +22472,7 @@ async def build_intro(
         new_prompts = generate_intro_storyboard_gemini(
             timed_opening_text, chars, ctx, target_lang=target_lang, timed_windows=timed_windows,
             setting_era_lock=intro_setting_era_lock,
+            location_bible=state.data.get("analysis", {}).get("location_bible", {}),
         )
         if len(new_prompts) != intro_count:
             raise FlowTechnicalError(
@@ -23086,6 +23373,7 @@ def get_thumbnail_secondary_reference_paths(
 
 def get_thumbnail_hero_emotion_prompt(
         story_text: str, title: str, target_lang: str = "ru",
+        character_bible: dict[str, Any] | None = None,
 ) -> str:
     """Create mobile-readable A concept with the protagonist's front/three-quarter face and key conflict object."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:4200]
@@ -23108,14 +23396,19 @@ def get_thumbnail_hero_emotion_prompt(
         "\n\nA / HERO EMOTION LOCK: protagonist faces the camera or turns three-quarter toward it; face occupies a large readable portion "
         "of the frame; show a clear story-grounded emotion and one key conflict object/companion; never show the hero only from behind."
     )
-    return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
-        target_lang,
+    return apply_minor_full_clothing_guard(
+        apply_visible_text_language_rule(
+            apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
+            target_lang,
+        ),
+        [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
+         if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
     )
 
 
 def get_thumbnail_dramatic_scene_prompt(
         story_text: str, title: str, target_lang: str = "ru",
+        character_bible: dict[str, Any] | None = None,
 ) -> str:
     """Create B concept from the real climax/conflict with a clean visual question and no lettering."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:5200]
@@ -23136,9 +23429,13 @@ def get_thumbnail_dramatic_scene_prompt(
         "\n\nB / DRAMATIC SCENE LOCK: show the strongest narrated climax/conflict only; simple clean silhouette, one obvious visual question, "
         "no text, no collage, no visual clutter, no invented outcome."
     )
-    return apply_visible_text_language_rule(
-        apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
-        target_lang,
+    return apply_minor_full_clothing_guard(
+        apply_visible_text_language_rule(
+            apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
+            target_lang,
+        ),
+        [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
+         if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
     )
 
 
@@ -24683,7 +24980,11 @@ async def process_project(
                     scene_record["prompt"] = ""
             state.save()
 
-        await ensure_location_reference_images(state, analysis, segment_texts, manager, playwright)
+        location_scene_contexts = [
+            f"{scene_text} {state.data.get('scene_plan', [])[index] if index < len(state.data.get('scene_plan', [])) else ''}"
+            for index, scene_text in enumerate(segment_texts)
+        ]
+        await ensure_location_reference_images(state, analysis, location_scene_contexts, manager, playwright)
         state.data["analysis"] = analysis
         state.save()
 
@@ -26379,8 +26680,8 @@ async def process_project(
                     ),
                     project_lang,
                 )
-            hero_prompt = get_thumbnail_hero_emotion_prompt(full_transcription, title, project_lang)
-            dramatic_prompt = get_thumbnail_dramatic_scene_prompt(full_transcription, title, project_lang)
+            hero_prompt = get_thumbnail_hero_emotion_prompt(full_transcription, title, project_lang, analysis.get("character_bible", {}))
+            dramatic_prompt = get_thumbnail_dramatic_scene_prompt(full_transcription, title, project_lang, analysis.get("character_bible", {}))
             hero_etalon_path, hero_etalon_entry = get_project_protagonist_reference(analysis)
             secondary_thumbnail_refs = get_thumbnail_secondary_reference_paths(
                 analysis, full_transcription, hero_etalon_path, limit=1,
