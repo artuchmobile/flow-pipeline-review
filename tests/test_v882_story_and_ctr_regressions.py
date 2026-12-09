@@ -591,6 +591,7 @@ def test_v8821_whisper_word_split_merge_case_and_ass_object_sync():
     assert split[0]["start"] == 2.0 and split[-1]["end"] == 3.0
     assert abs(split[0]["end"] - split[1]["start"]) < 1e-9
     assert split[0]["start"] <= split[0]["end"] <= split[1]["start"] <= split[1]["end"]
+    assert "".join(item["word"] for item in split) == " на стоящего"
     merged = sync([
         {"start": 4.0, "end": 4.4, "word": " на"},
         {"start": 4.4, "end": 5.0, "word": " стоящего"},

@@ -4351,10 +4351,12 @@ def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corr
         timings[index] = (start, max(start, end))
         previous_end = max(start, end)
     result: list[dict[str, Any]] = []
-    previous_char_end = 0
     for index, match in enumerate(new_matches):
-        word_text = text[previous_char_end:(new_matches[index + 1].start() if index + 1 < len(new_matches) else len(text))]
-        previous_char_end = match.end()
+        # Assign leading/inter-word whitespace exactly once: the first token
+        # owns the segment prefix, and every later token starts at its own span.
+        char_start = 0 if index == 0 else match.start()
+        char_end = new_matches[index + 1].start() if index + 1 < len(new_matches) else len(text)
+        word_text = text[char_start:char_end]
         start, end = timings[index] or (0.0, 0.0)
         result.append({"start": start, "end": end, "word": word_text})
     return result
