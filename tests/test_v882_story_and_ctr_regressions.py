@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import json
 import math
@@ -62,6 +63,7 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         "array": array,
         "log": _Log(),
         "unicodedata": unicodedata,
+        "difflib": difflib,
     }
     nested_globals = globals_.pop("globals_", {})
     if isinstance(nested_globals, dict):
@@ -147,10 +149,12 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
         "references_for_scene",
         "location_reference_for_scene",
         "_location_alias_values",
+        "resolve_location_for_scene", "_location_tokens",
         globals_={
             "MAX_PRIMARY_CHARACTER_REFERENCES": 4,
             "LOCATION_REFERENCE_MAX_COUNT": 2,
             "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at", "и", "в", "на", "у"},
             "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
             "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
             "_scene_reference_subject_text": lambda *texts: " ".join(
@@ -246,15 +250,16 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
     }
     ns = _namespace(
         "analyze_location_bible",
-        "_location_alias_values",
+        "_location_alias_values", "_location_tokens", "resolve_location_for_scene",
         "location_reference_filename",
         "location_lock_for_scene",
         "apply_location_prompt_lock",
         globals_={
-            "LOCATION_BIBLE_VERSION": 1,
+            "LOCATION_BIBLE_VERSION": 2,
             "LOCATION_REFERENCE_MAX_COUNT": 2,
             "LOCATION_REFERENCE_MIN_SCENES": 4,
-            "LOCATION_PROMPT_LOCK_MARKER": "V88.2 LOCATION LOCK:",
+            "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at", "и", "в", "на", "у"},
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
             "ACTIVE_VISUAL_STYLE_ID": "realistic",
             "normalize_visual_style": lambda value: "realistic",
             "safe_name": lambda value, fallback="x", max_length=80: re.sub(r"[^A-Za-z0-9_-]+", "_", value)[:max_length] or fallback,
@@ -288,7 +293,7 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
         {"locations": [lighthouse]},
         "The Cliff Lighthouse emerges from sea fog.",
     )
-    assert "V88.2 LOCATION LOCK:" in prompt
+    assert "V88.2.1 LOCATION LOCK:" in prompt
     assert "iron balcony" in prompt
     assert ns["LOCATION_REFERENCE_MIN_SCENES"] == 4 if "LOCATION_REFERENCE_MIN_SCENES" in ns else (
         "LOCATION_REFERENCE_MIN_SCENES = 4" in SOURCE
@@ -521,7 +526,7 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
 
 def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
     ns = _namespace(
-        "_location_alias_values", "resolve_location_for_scene", "location_marker_for_scene",
+        "_location_alias_values", "_location_tokens", "resolve_location_for_scene", "location_marker_for_scene",
         "count_location_scene_occurrences", "location_lock_for_scene", "apply_location_prompt_lock",
         "location_reference_for_scene", "references_for_scene",
         globals_={
