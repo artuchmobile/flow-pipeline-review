@@ -90,8 +90,12 @@ jobs:
               }]
               timestamps = [(w["start"], w["end"]) for w in segments[0]["words"]]
               result, stats = proofread(segments, source_text)
-              assert [(w["start"], w["end"]) for w in result[0]["words"]] == timestamps
+              # Corrected narration may split or merge tokens. Segment bounds stay exact;
+              # resulting word intervals must remain ordered and within the original segment.
               assert (result[0]["start"], result[0]["end"]) == (0.0, 4.0)
+              updated = result[0]["words"]
+              assert all(0.0 <= float(w["start"]) <= float(w["end"]) <= 4.0 for w in updated)
+              assert all(updated[i]["end"] <= updated[i + 1]["start"] for i in range(len(updated) - 1))
               return "".join(w["word"] for w in result[0]["words"]), stats
 
           def tokens(text):

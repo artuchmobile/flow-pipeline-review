@@ -6059,7 +6059,7 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
     else:
         subject = "one person only, head-and-shoulders portrait, face unobstructed and clearly visible"
     selected_style = visual_style_description("image")
-    return (
+    prompt = (
         f"Create a CHARACTER IDENTITY REFERENCE portrait in this project's selected visual style ({selected_style}) for the fictional story character {name}. "
         f"Show {subject}. This is a clean identity reference, not a story scene: centered composition, neutral calm expression, "
         "eyes visible, natural anatomy and skin/fur texture, clear even illumination, plain uncluttered neutral background, "
@@ -24467,6 +24467,22 @@ async def process_project(
             analysis["character_bible_source_sha256"] = story_source_sha256
             log.info("[Character Bible] Сохранено постоянных персонажей: %s", len(bible.get("characters", [])))
 
+        # Resume/checkpoint compatibility: normalize already-saved Character Bibles too,
+        # not only Bibles freshly returned by analyze_character_bible().
+        saved_characters = analysis.get("character_bible", {}).get("characters", []) if isinstance(
+            analysis.get("character_bible"), dict) else []
+        if isinstance(saved_characters, list):
+            for saved_character in saved_characters:
+                if not isinstance(saved_character, dict) or not _is_minor_character(saved_character):
+                    continue
+                saved_wardrobe = str(saved_character.get("wardrobe_or_equipment", "") or "").strip()
+                if (
+                    "full-length trousers/pants" not in saved_wardrobe.casefold()
+                    and "knee-length" not in saved_wardrobe.casefold()
+                ):
+                    saved_character["wardrobe_or_equipment"] = (
+                        saved_wardrobe + "; " + MINOR_FULL_CLOTHING_RULE
+                    ).strip("; ")
         # If the channel has an image in <channel>/etalon/, bind it to the one
         # canonical protagonist. This makes the user's only setup step dropping a picture there.
         hero_reference_path = apply_channel_hero_reference_to_bible(
