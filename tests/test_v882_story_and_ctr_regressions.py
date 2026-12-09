@@ -9,6 +9,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import unicodedata
 import tempfile
 import wave
 from array import array
@@ -60,6 +61,7 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         "wave": wave,
         "array": array,
         "log": _Log(),
+        "unicodedata": unicodedata,
     }
     nested_globals = globals_.pop("globals_", {})
     if isinstance(nested_globals, dict):
@@ -210,7 +212,8 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
 
 def test_metaphor_and_pitch_black_face_sanitizer_is_explicit_and_idempotent():
     ns = _namespace("enforce_story_literal_visual_rules",
-                    globals_={"STORY_LITERAL_VISUAL_RULE_MARKER": "V88.2 LITERAL VISUAL SEMANTICS:"})
+                    globals_={"STORY_LITERAL_VISUAL_RULE_MARKER": "V88.2 LITERAL VISUAL SEMANTICS:",
+                              "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only."})
     sanitize = ns["enforce_story_literal_visual_rules"]
     result = sanitize("A dramatic close-up of a traveller.", "His silhouette was thin as a thread; like a bird on a bone.")
     lowered = result.casefold()
@@ -524,11 +527,13 @@ def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
         globals_={
             "LOCATION_REFERENCE_MAX_COUNT": 2, "LOCATION_REFERENCE_MIN_SCENES": 4,
             "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
+            "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at", "и", "в", "на", "у"},
             "_scene_subject_text": lambda value: str(value or ""),
             "_scene_reference_subject_text": lambda *values: " ".join(str(v or "") for v in values),
             "_scene_cast_mode": _simple_scene_cast,
             "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
             "log": _Log(),
+            "unicodedata": unicodedata,
         },
     )
     with tempfile.TemporaryDirectory(prefix="v8821-location-") as directory:
@@ -606,6 +611,7 @@ def test_v8821_minor_full_clothing_guard_applies_only_to_minors():
         globals_={
             "visual_style_description": lambda kind: "cinematic realism",
             "visual_style_rules": lambda kind: "consistent selected style",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
         },
     )
     guard = ns["apply_minor_full_clothing_guard"]
@@ -635,6 +641,8 @@ def test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer():
         globals_={
             "visual_style_description": lambda kind: "cinematic realism",
             "visual_style_rules": lambda kind: "selected thumbnail style",
+            "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+            "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only.",
             "call_text_api": lambda prompt: "A story-accurate close-up.",
             "append_selected_visual_style": lambda prompt, kind: prompt,
             "apply_youtube_content_safety_rules": lambda prompt, kind: prompt,
@@ -661,7 +669,6 @@ def test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer():
 
 
 
-def main():
 def main():
     test_cast_none_environment_guard_does_not_invent_people()
     test_secondary_character_reference_wins_over_protagonist_fallback()

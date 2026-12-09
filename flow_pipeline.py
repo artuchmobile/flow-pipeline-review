@@ -5194,7 +5194,10 @@ def resolve_location_for_scene(location_bible: dict[str, Any] | None, *context_t
     for order, entry in enumerate(entries):
         score = 0
         for alias in _location_alias_values(entry):
-            if _alias_count(combined, alias) > 0:
+            alias_normalized = unicodedata.normalize("NFKC", str(alias or "")).casefold().replace("ё", "е")
+            scene_normalized = unicodedata.normalize("NFKC", combined).casefold().replace("ё", "е")
+            alias_pattern = r"(?<![\w])" + re.escape(alias_normalized).replace(r"\ ", r"\s+") + r"(?![\w])"
+            if re.search(alias_pattern, scene_normalized, flags=re.I | re.UNICODE):
                 score = max(score, 100 + len(_location_tokens(alias)))
                 continue
             alias_tokens = _location_tokens(alias)
@@ -5239,30 +5242,29 @@ def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_text
     entry = resolve_location_for_scene(location_bible, *context_texts)
     if not isinstance(entry, dict):
         return ""
-        # Keep the compact LLM-authored lock, but do not let it silently omit
-        # structured continuity fields. These fields are the canonical source for
-        # architecture, construction materials, lighting, palette and fixed layout.
-        lock = re.sub(r"\\s+", " ", str(entry.get("location_lock", "") or "")).strip(" ;")
-        structured_fields = (
-            ("architecture", "architecture"),
-            ("materials", "materials"),
-            ("lighting", "lighting"),
-            ("palette", "palette"),
-            ("environment_details", "fixed environment details"),
-        )
-        for field_name, label in structured_fields:
-            value = re.sub(r"\\s+", " ", str(entry.get(field_name, "") or "")).strip(" ;")
-            if not value:
-                continue
-            normalized_lock = re.sub(r"\\s+", " ", lock).casefold()
-            if value.casefold() in normalized_lock:
-                continue
-            addition = f"{label}: {value}"
-            lock = f"{lock}; {addition}" if lock else addition
-        if lock:
-            return f"{str(entry.get('name', 'Recurring location')).strip()}: {lock[:850]}"
+    # Keep the compact LLM-authored lock, but do not let it silently omit
+    # structured continuity fields. These fields are the canonical source for
+    # architecture, construction materials, lighting, palette and fixed layout.
+    lock = re.sub(r"\s+", " ", str(entry.get("location_lock", "") or "")).strip(" ;")
+    structured_fields = (
+        ("architecture", "architecture"),
+        ("materials", "materials"),
+        ("lighting", "lighting"),
+        ("palette", "palette"),
+        ("environment_details", "fixed environment details"),
+    )
+    for field_name, label in structured_fields:
+        value = re.sub(r"\s+", " ", str(entry.get(field_name, "") or "")).strip(" ;")
+        if not value:
+            continue
+        normalized_lock = re.sub(r"\s+", " ", lock).casefold()
+        if value.casefold() in normalized_lock:
+            continue
+        addition = f"{label}: {value}"
+        lock = f"{lock}; {addition}" if lock else addition
+    if lock:
+        return f"{str(entry.get('name', 'Recurring location')).strip()}: {lock[:850]}"
     return ""
-
 
 def apply_location_prompt_lock(prompt: str, location_bible: dict[str, Any] | None, *context_texts: str) -> str:
     base = str(prompt or "").strip()
