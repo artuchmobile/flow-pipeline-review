@@ -4388,7 +4388,7 @@ def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corr
         # owns the segment prefix, and each later token owns the whitespace since
         # the previous token's end. This preserves Whisper's original word spacing.
         char_start = 0 if index == 0 else new_matches[index - 1].end()
-        char_end = new_matches[index + 1].start() if index + 1 < len(new_matches) else len(text)
+        char_end = match.end() if index + 1 < len(new_matches) else len(text)
         word_text = text[char_start:char_end]
         start, end = timings[index] or (0.0, 0.0)
         result.append({"start": start, "end": end, "word": word_text})
