@@ -27761,6 +27761,8 @@ def run_gui() -> None:
         )
         root.destroy()
 
+        # Persisted Callouts opt-in is passed as the final run setting so Resume
+        # invalidates Stage 4 when the overlay choice changes.
         asyncio.run(run_pipeline(
             channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
             parallel_workers, callouts_enabled,
