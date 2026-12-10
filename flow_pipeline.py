@@ -6677,14 +6677,20 @@ def references_for_scene(
         ]
         for animal in animal_entries:
             explicitly_named = _scene_character_is_explicitly_visible(animal, combined, pool)
-            species_text = " ".join(str(animal.get(key, "") or "") for key in
-                                    ("kind", "type", "species", "description", "visual_description")).casefold()
+            species_fields = ("kind", "type", "species", "description", "visual_description")
+            species_text = " ".join(str(animal.get(key, "") or "") for key in species_fields).casefold()
             species_markers = [token for token in
                                ("donkey", "horse", "dog", "осел", "лошад", "собак")
                                if token in species_text]
-            unique_species_visible = (
-                len(animal_entries) == 1
-                and any(token in combined.casefold() for token in species_markers)
+            unique_species_visible = any(
+                token in combined.casefold()
+                and sum(
+                    1 for candidate in animal_entries
+                    if token in " ".join(
+                        str(candidate.get(key, "") or "") for key in species_fields
+                    ).casefold()
+                ) == 1
+                for token in species_markers
             )
             if explicitly_named or unique_species_visible:
                 raw_animal_path = str(animal.get("reference_image_path", "") or "").strip()
