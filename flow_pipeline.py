@@ -25419,6 +25419,12 @@ async def process_project(
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                 )
                 if cast_mode == "NONE":
+                    # CAST=NONE may still carry an animal-companion or location-only etalon.
+                    # Apply the matching reference semantics without weakening the no-people rule.
+                    if scene_references:
+                        generation_prompt = add_reference_usage_instruction(
+                            generation_prompt, analysis.get("character_bible", {}), scene_references
+                        )
                     generation_prompt = (
                         generation_prompt
                         + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
