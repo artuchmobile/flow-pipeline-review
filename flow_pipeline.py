@@ -98,6 +98,7 @@ def _flow_upload_button_matches(
 # V88.2.2 final CI gate includes the updated legacy character-reference and Whisper-boundary regressions.
 # Final regression fixture namespaces include the new per-location throttle marker set.
 # V88.2.2 CI also validates preserved Whisper inter-word spacing across merged tokens.
+# Spacing ownership: one token keeps the segment prefix; later tokens keep only their leading separator.
 PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
