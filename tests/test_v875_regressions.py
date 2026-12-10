@@ -27,6 +27,7 @@ FUNCTIONS = {
     "scene_has_living_subject",
     "_is_minor_character",
     "apply_minor_full_clothing_guard",
+    "apply_cast_none_no_people_guard",
     "sanitize_animal_simile_artifacts",
     "generate_image_prompt",
 }
@@ -425,7 +426,7 @@ def test_era_lock_and_anti_metaphor_prompt_rules(ns):
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "PIPELINE_VERSION" for target in node.targets)
     )
-    assert any(tag in version for tag in ("V87.5", "V87.6", "V88.2")), version
+    assert any(tag in version for tag in ("V87.5", "V87.6", "V88.2", "V88.2.3")), version
 
 
 def test_midas_uses_clean_scene_description_not_global_face_locks(ns):
