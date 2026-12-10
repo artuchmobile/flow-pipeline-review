@@ -23690,9 +23690,20 @@ def get_thumbnail_hero_emotion_prompt(
     """Create mobile-readable A concept with the protagonist's front/three-quarter face and key conflict object."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:4200]
     video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+    protagonist_names = [
+        str(entry.get("name", "")).strip() for entry in characters
+        if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"
+        and str(entry.get("name", "")).strip()
+    ]
+    character_name_rule = (
+        "Canonical visible protagonist name(s): " + ", ".join(protagonist_names) +
+        ". Name the protagonist explicitly in the returned prompt when visible; never substitute another character."
+        if protagonist_names else "Name the actual visible protagonist explicitly when the story provides a canonical name."
+    )
     request = (
         f"Create YouTube thumbnail A from the selected title and actual story conflict. TITLE: {video_title}. STORY: {story}. "
-        f"Selected style: {visual_style_description('thumbnail')}. Show the MAIN PROTAGONIST in a tight or medium-close portrait, "
+        f"Selected style: {visual_style_description('thumbnail')}. {character_name_rule} Show the MAIN PROTAGONIST in a tight or medium-close portrait, "
         "face toward camera or in a clear three-quarter view (NEVER facing away or shown only from behind), with eyes and a strong, "
         "specific readable emotion visible at mobile size. Include one key conflict object or the explicitly central companion "
         "animal/person beside the hero. Large foreground subject, strong clean subject/background contrast, simple visual hierarchy, "
@@ -23729,9 +23740,19 @@ def get_thumbnail_dramatic_scene_prompt(
     """Create B concept from the real climax/conflict with a clean visual question and no lettering."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:5200]
     video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+    canonical_names = [
+        str(entry.get("name", "")).strip() for entry in characters
+        if isinstance(entry, dict) and str(entry.get("name", "")).strip()
+    ]
+    character_name_rule = (
+        "Canonical character names available for this scene: " + ", ".join(canonical_names) +
+        ". Name each visible character explicitly and include only characters genuinely present in the selected conflict."
+        if canonical_names else "Name each visible character explicitly when the story provides a canonical name."
+    )
     request = (
         f"Create YouTube thumbnail B from the actual climax or strongest conflict in TITLE: {video_title}. STORY: {story}. "
-        f"Selected style: {visual_style_description('thumbnail')}. Choose the single most important real confrontation, discovery "
+        f"Selected style: {visual_style_description('thumbnail')}. {character_name_rule} Choose the single most important real confrontation, discovery "
         "or decisive turning point supported by the story; do not invent an ending. Make the visual question instantly understandable "
         "using a clean silhouette relationship, one dominant focal action and one key object/location. Separate subjects from the "
         "background, with readable shapes and strong contrast at phone size; no collage, visual clutter, montage or text of any kind."
