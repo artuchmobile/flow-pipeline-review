@@ -8783,6 +8783,23 @@ CLIPS:
     return plans
 
 
+
+
+def apply_cast_none_no_people_guard(prompt: str, plan_entry: str, scene_text: str = "") -> str:
+    if _scene_cast_mode(plan_entry) != "NONE":
+        return str(prompt or "")
+    text = " ".join((str(plan_entry or ""), str(scene_text or ""))).casefold()
+    explicit_human = re.search(
+        r"\b(man|woman|boy|girl|person|people|human|soldier|farmer|worker|child|children|"
+        r"мужчин\w*|женщин\w*|мальчик\w*|девочк\w*|человек\w*|люд\w*|солдат\w*|"
+        r"крестьянин\w*|рабоч\w*|ребён\w*|ребен\w*)\b", text, re.I,
+    )
+    if explicit_human:
+        return str(prompt or "")
+    required = "No human figures, bystanders, or people anywhere in the frame."
+    result = str(prompt or "").strip()
+    return result if required.casefold() in result.casefold() else (result + "\n\n" + required).strip()
+
 def generate_video_prompt(
         clip_index: int,
         segment_text: str,
@@ -8883,6 +8900,7 @@ Return ONLY the final video prompt, 70-120 words.
                 ), general_context, segment_text,
             )
         )
+        final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
         return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
     fallback = (
@@ -8914,6 +8932,7 @@ Return ONLY the final video prompt, 70-120 words.
             ), general_context, segment_text,
         )
     )
+    final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
     return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
@@ -9030,6 +9049,7 @@ Return ONLY the final image prompt, 40-75 words.
             enforce_story_literal_visual_rules(apply_youtube_content_safety_rules(formatted, "image"), segment_text), segment_text,
         ), general_context, segment_text,
     )
+    final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
     return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
@@ -9073,15 +9093,14 @@ def get_thumbnail_prompt_2(
         f"Story context (for factual correction only, not for replacing the composition): {story_excerpt or '(not provided)'}\n"
         f"Original preview filename for reference: {image_name}"
     )
-    res = call_text_api(request)
-    if not res:
-        res = (
+    fallback_prompt = (
             f"Use the attached {reference_label} as the PRIMARY visual template and create a close, recognizably related variation. "
             "Preserve the same camera angle, crop, subject placement and scale, main silhouettes, background layout, dominant colours, lighting direction and visual hierarchy. "
             "Keep the same overall visual idea; only adjust specific props, clothing or minor details that conflict with the actual story. Do not replace it with a different generic scene. "
             f"Story context: {title_text}. {story_excerpt[:500]}. "
             f"Selected style: {visual_style_description('thumbnail')}. Full-colour 16:9, textless, no logos/watermarks."
         )
+    res = _call_thumbnail_prompt_with_retries(request, fallback_prompt, "Preview_Similar_To_Original")
     # Add a deterministic composition lock after the model-written prompt so it cannot be
     # diluted by generic wording. The actual source image will be the first attached reference.
     composition_lock = (
@@ -23605,6 +23624,56 @@ def get_thumbnail_secondary_reference_paths(
     return [item[3] for item in ranked[:max(0, int(limit))]]
 
 
+
+
+def _call_thumbnail_prompt_with_retries(request: str, fallback: str, label: str) -> str:
+    last_length = 0
+    for attempt in range(3):
+        retry_request = str(request or "")
+        if attempt:
+            retry_request += ("\n\nRETRY: Previous response was truncated or too short. Return a complete self-contained "
+                              "image-generation prompt of at least 120 characters, naming the actual visible characters "
+                              "and scene details. No fragment or commentary.")
+        response = call_text_api(retry_request)
+        candidate = re.sub(r"^(prompt|image prompt):\s*", "", str(response or "").strip(), flags=re.I)
+        last_length = len(candidate)
+        if last_length >= 120:
+            return candidate
+        if attempt < 2:
+            log.warning("[Thumbnail Prompt Guard] %s: ответ слишком короткий (%s символов); повторяю запрос.", label, last_length)
+    safe = str(fallback or "").strip()
+    if len(safe) < 120:
+        safe = ("Create a complete story-accurate full-colour 16:9 documentary thumbnail. Show only subjects and details "
+                "supported by the story, with a clear focal subject, accurate identity and environment, natural lighting, "
+                "readable composition, and no text, logos or watermarks.")
+    log.warning("[Thumbnail Prompt Guard] %s: использую безопасный фоллбек после коротких ответов (последний ответ %s символов).", label, last_length)
+    return safe
+
+
+def _thumbnail_character_reference_paths(character_bible: dict[str, Any] | None, prompt_text: str,
+                                          scene_text: str = "", limit: int = 2,
+                                          require_scene_match: bool = False) -> list[Path]:
+    bible = character_bible if isinstance(character_bible, dict) else {}
+    entries = bible.get("characters", [])
+    if not isinstance(entries, list):
+        return []
+    ranked = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        raw = str(entry.get("reference_image_path", "") or "").strip()
+        path = Path(raw) if raw else None
+        if path is None or not is_valid_image(path):
+            continue
+        prompt_mentions = _character_mention_count(prompt_text, entry, entries)
+        scene_mentions = _character_mention_count(scene_text, entry, entries) if scene_text else 0
+        if prompt_mentions <= 0 or (require_scene_match and scene_mentions <= 0):
+            continue
+        ranked.append((1 if str(entry.get("narrative_role", "")).casefold() == "protagonist" else 0,
+                       prompt_mentions, scene_mentions, -index, path.resolve()))
+    ranked.sort(reverse=True)
+    return [item[-1] for item in ranked[:max(0, int(limit))]]
+
 def get_thumbnail_hero_emotion_prompt(
         story_text: str, title: str, target_lang: str = "ru",
         character_bible: dict[str, Any] | None = None,
@@ -23621,7 +23690,11 @@ def get_thumbnail_hero_emotion_prompt(
         "credible expression, no visual clutter. The attached protagonist reference determines identity. No text, logos or watermarks; "
         "do not invent outcomes or events absent from the story."
     )
-    response = call_text_api(request)
+    response = _call_thumbnail_prompt_with_retries(
+        request,
+        f"Mobile-readable close-up of the protagonist in '{video_title}', face toward camera in a clear three-quarter angle, eyes visible and emotionally expressive, with the central conflict object in the foreground and a clean high-contrast background.",
+        "Thumbnail_A_Hero_Emotion",
+    )
     core = str(response or (
         f"Mobile-readable close-up of the protagonist in '{video_title}', face toward camera in a clear three-quarter angle, "
         "eyes visible and emotionally expressive, with the central conflict object in the foreground and a clean high-contrast background."
@@ -23654,7 +23727,11 @@ def get_thumbnail_dramatic_scene_prompt(
         "using a clean silhouette relationship, one dominant focal action and one key object/location. Separate subjects from the "
         "background, with readable shapes and strong contrast at phone size; no collage, visual clutter, montage or text of any kind."
     )
-    response = call_text_api(request)
+    response = _call_thumbnail_prompt_with_retries(
+        request,
+        f"A clean dramatic, story-faithful visual of the central conflict in '{video_title}': one decisive moment, clear silhouettes, one focal action and one key object, strong subject/background separation and mobile-readable composition.",
+        "Thumbnail_B_Dramatic_Scene",
+    )
     core = str(response or (
         f"A clean dramatic, story-faithful visual of the central conflict in '{video_title}': one decisive moment, clear silhouettes, "
         "one focal action and one key object, strong subject/background separation and mobile-readable composition."
@@ -26947,13 +27024,21 @@ async def process_project(
             secondary_thumbnail_refs = get_thumbnail_secondary_reference_paths(
                 analysis, full_transcription, hero_etalon_path, limit=1,
             )
-            hero_reference_paths = ([hero_etalon_path] if hero_etalon_path else []) + secondary_thumbnail_refs
-            dramatic_reference_paths = list(hero_reference_paths)
+            character_bible_for_thumbnails = analysis.get("character_bible", {})
+            hero_reference_paths = _thumbnail_character_reference_paths(
+                character_bible_for_thumbnails, hero_prompt, full_transcription, limit=2,
+            )
+            dramatic_reference_paths = _thumbnail_character_reference_paths(
+                character_bible_for_thumbnails, dramatic_prompt, full_transcription, limit=2,
+            )
             similar_reference_paths: list[Path] = []
             if source_preview_for_reference:
                 # The supplied preview / best selected scene is first so it remains the composition anchor.
                 similar_reference_paths.append(Path(source_preview_for_reference))
-            if hero_etalon_path:
+            hero_etalon_attached = bool(
+                hero_etalon_path and any(Path(p).resolve() == Path(hero_etalon_path).resolve() for p in hero_reference_paths)
+            )
+            if hero_etalon_attached:
                 hero_prompt = append_thumbnail_hero_identity_instruction(
                     hero_prompt, hero_etalon_entry,
                     "attached image 1 is the protagonist identity etalon; show this protagonist facing the camera or in a readable three-quarter view, never from behind",
@@ -26962,16 +27047,22 @@ async def process_project(
                     dramatic_prompt, hero_etalon_entry,
                     "attached image 1 is the protagonist identity etalon; preserve this same identity if the protagonist is visible in the climax scene",
                 )
-                if secondary_thumbnail_refs:
-                    hero_prompt += " Attached image 2 is the explicitly recurring key companion; preserve its identity only if the concept includes it."
-                    dramatic_prompt += " Attached image 2 is the explicitly recurring companion; include it only if central to the actual conflict."
+                if len(hero_reference_paths) > 1:
+                    hero_prompt += " The second attached etalon identifies the other explicitly named visible character only."
+                if len(dramatic_reference_paths) > 1:
+                    dramatic_prompt += " The second attached etalon identifies the other explicitly named participant in this conflict only."
                 similar_prompt = append_thumbnail_hero_identity_instruction(
                     similar_prompt, hero_etalon_entry,
                     "attached image 1 is the original/best-scene composition template when present; the next image is the protagonist identity etalon; any final image is the companion etalon",
                 )
                 similar_prompt += " The protagonist etalon is secondary to the source composition and fixes identity only."
-                similar_reference_paths.append(Path(hero_etalon_path))
-                similar_reference_paths.extend(secondary_thumbnail_refs)
+                similar_base_scene_text = str(
+                    state.data.get("base_scene_text") or state.data.get("selected_base_scene") or full_transcription
+                )
+                similar_reference_paths.extend(_thumbnail_character_reference_paths(
+                    character_bible_for_thumbnails, similar_prompt, similar_base_scene_text,
+                    limit=2, require_scene_match=True,
+                ))
             elif source_preview_for_reference:
                 similar_prompt += " The attached original/best-scene image is the primary composition reference; keep its visual idea."
             state.data["thumbnails"] = build_thumbnail_ab_test_manifest(
