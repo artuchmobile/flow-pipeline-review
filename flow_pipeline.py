@@ -92,6 +92,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
+# V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
