@@ -533,7 +533,8 @@ def test_quic_cli_flags_and_logs(ns):
 
 def test_video_reference_prompt_and_audience_meta_cast(ns):
     prompt = ns["enforce_flow_video_reference_identity_prompt"](
-        "A Wilhelm clip inside a winter trench, carrying a field radio."
+        "A Wilhelm clip inside a winter trench, carrying a field radio.",
+        [Path("WILHELM.jpg")],
     )
     lowered = prompt.casefold()
     for phrase in (
