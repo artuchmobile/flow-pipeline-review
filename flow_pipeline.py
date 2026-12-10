@@ -6608,7 +6608,7 @@ def _is_location_reference_path(path: Path | str) -> bool:
     candidate = Path(path)
     return (
         candidate.name.upper().startswith("LOC_")
-        or candidate.parent.name.casefold() == str(LOCATION_REFERENCE_DIR_NAME).casefold()
+        or candidate.parent.name.casefold() == "location_references"
     )
 
 
