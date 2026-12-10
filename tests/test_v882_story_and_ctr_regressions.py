@@ -747,9 +747,7 @@ def test_location_only_reference_uses_location_suffix_not_character_identity():
 def test_location_reference_throttle_skips_details_and_keeps_text_lock():
     ns = _namespace(
         "references_for_scene", "location_reference_for_scene",
-        "resolve_location_for_scene", "_scene_cast_mode", "_scene_reference_subject_text",
-        "_scene_character_is_explicitly_visible", "_scene_reference_aliases",
-        "_alias_count", "_normalize_character_match_text", "_character_transliteration_aliases",
+        "resolve_location_for_scene",
         "location_lock_for_scene",
         globals_={
             "LOCATION_REFERENCE_MIN_SCENES": 4,
@@ -817,9 +815,7 @@ def test_location_reference_throttle_skips_details_and_keeps_text_lock():
 def test_cast_none_visible_animal_companion_reference_precedes_location():
     ns = _namespace(
         "references_for_scene", "location_reference_for_scene",
-        "resolve_location_for_scene", "_scene_cast_mode", "_scene_reference_subject_text",
-        "_scene_character_is_explicitly_visible", "_scene_reference_aliases",
-        "_alias_count", "_normalize_character_match_text", "_character_transliteration_aliases",
+        "resolve_location_for_scene",
         globals_={
             "LOCATION_REFERENCE_MIN_SCENES": 4,
             "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at"},
