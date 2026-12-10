@@ -961,3 +961,15 @@ def test_v8823_cast_none_guard_excludes_people_with_animal_companion():
 
 if __name__ == "__main__":
     main()
+
+
+def test_v8824_callouts_gui_opt_in_and_location_images_text_only_defaults():
+    assert 'CALLOUTS_GUI_ENABLED = False' in SOURCE
+    assert 'saved_settings.get("callouts", False)' in SOURCE
+    assert 'ENABLE_LOCATION_IMAGE_REFERENCES = False' in SOURCE
+    assert '"callouts_enabled": bool(CALLOUTS_GUI_ENABLED)' in SOURCE
+    assert "if not globals().get(\"CALLOUTS_GUI_ENABLED\", False)" in _function_source("plan_programmatic_callouts")
+    assert "if not globals().get(\"ENABLE_LOCATION_IMAGE_REFERENCES\", True)" in _function_source("location_reference_for_scene")
+    assert "Image references disabled; using text-only location_lock." in _function_source("ensure_location_reference_images")
+    assert "apply_location_prompt_lock" in SOURCE
+    assert "companion/animal reference takes priority" in _function_source("references_for_scene")
