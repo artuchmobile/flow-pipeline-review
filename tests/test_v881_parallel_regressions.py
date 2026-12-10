@@ -291,7 +291,7 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
     assert isinstance(constant.value, ast.Constant) and constant.value.value == 2
     assert "parallel_workers: int | None = None" in SOURCE
     assert '"parallel_workers": parallel_workers' in SOURCE
-    assert "parallel_workers))" in SOURCE
+    assert "parallel_workers, callouts_enabled" in SOURCE
     pool = _class("ParallelFlowWorkerPool")
     pool_text = ast.get_source_segment(SOURCE, pool) or ""
     assert "process_project" not in pool_text
