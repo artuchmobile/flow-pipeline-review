@@ -6619,8 +6619,9 @@ def location_reference_for_scene(
     if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
         return None
     combined = " ".join(str(value or "") for value in context_texts).casefold()
-    if any(marker in combined for marker in LOCATION_REFERENCE_DETAIL_MARKERS):
-        return None
+    # Count every scene at this location, including close-ups that intentionally do
+    # not receive the image etalon; duplicate video/image lookups for one scene count once.
+    scene_counter = None
     if scene_index is not None:
         scene_index = int(scene_index)
         last_seen_index = entry.get("_location_reference_last_seen_scene_index")
@@ -6630,13 +6631,16 @@ def location_reference_for_scene(
             ) + 1
             entry["_location_reference_last_seen_scene_index"] = scene_index
         scene_counter = int(entry.get("_location_reference_scene_counter", 0) or 0)
+    if any(marker in combined for marker in LOCATION_REFERENCE_DETAIL_MARKERS):
+        return None
+    if scene_index is not None:
         last_attached_index = entry.get("_last_location_reference_scene_index")
         last_attached_counter = entry.get("_last_location_reference_scene_counter")
         if last_attached_index is None:
             if not any(marker in combined for marker in LOCATION_REFERENCE_WIDE_MARKERS):
                 return None
         elif scene_index != int(last_attached_index) and (
-            scene_counter - int(last_attached_counter or 0) < 3
+            int(scene_counter or 0) - int(last_attached_counter or 0) < 3
         ):
             return None
     raw = str(entry.get("reference_image_path", "") or "").strip()
