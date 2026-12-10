@@ -6611,17 +6611,31 @@ def location_reference_for_scene(
     if any(marker in combined for marker in LOCATION_REFERENCE_DETAIL_MARKERS):
         return None
     if scene_index is not None:
-        last_index = entry.get("_last_location_reference_scene_index")
-        if last_index is None:
+        scene_index = int(scene_index)
+        last_seen_index = entry.get("_location_reference_last_seen_scene_index")
+        if last_seen_index is None or int(last_seen_index) != scene_index:
+            entry["_location_reference_scene_counter"] = int(
+                entry.get("_location_reference_scene_counter", 0) or 0
+            ) + 1
+            entry["_location_reference_last_seen_scene_index"] = scene_index
+        scene_counter = int(entry.get("_location_reference_scene_counter", 0) or 0)
+        last_attached_index = entry.get("_last_location_reference_scene_index")
+        last_attached_counter = entry.get("_last_location_reference_scene_counter")
+        if last_attached_index is None:
             if not any(marker in combined for marker in LOCATION_REFERENCE_WIDE_MARKERS):
                 return None
-        elif int(scene_index) != int(last_index) and int(scene_index) - int(last_index) < 3:
+        elif scene_index != int(last_attached_index) and (
+            scene_counter - int(last_attached_counter or 0) < 3
+        ):
             return None
     raw = str(entry.get("reference_image_path", "") or "").strip()
     path = Path(raw) if raw else None
     if path and is_valid_image(path):
         if scene_index is not None:
             entry["_last_location_reference_scene_index"] = int(scene_index)
+            entry["_last_location_reference_scene_counter"] = int(
+                entry.get("_location_reference_scene_counter", 0) or 0
+            )
         return path
     return None
 
