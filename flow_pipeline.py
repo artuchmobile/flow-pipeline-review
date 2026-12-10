@@ -25917,7 +25917,12 @@ async def process_project(
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                 )
                 if cast_mode == "NONE":
-                    # Do not append the character bible/ref map to an object-only scene.
+                    # Apply only the relevant companion/location reference instruction, then
+                    # preserve the explicit no-people constraint for this environment shot.
+                    if scene_reference_images:
+                        generation_prompt = add_reference_usage_instruction(
+                            generation_prompt, analysis.get("character_bible", {}), scene_reference_images
+                        )
                     generation_prompt = (
                             generation_prompt
                             + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
