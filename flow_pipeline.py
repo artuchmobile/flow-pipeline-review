@@ -27051,20 +27051,21 @@ async def process_project(
                     hero_prompt += " The second attached etalon identifies the other explicitly named visible character only."
                 if len(dramatic_reference_paths) > 1:
                     dramatic_prompt += " The second attached etalon identifies the other explicitly named participant in this conflict only."
-                similar_prompt = append_thumbnail_hero_identity_instruction(
-                    similar_prompt, hero_etalon_entry,
-                    "attached image 1 is the original/best-scene composition template when present; the next image is the protagonist identity etalon; any final image is the companion etalon",
-                )
-                similar_prompt += " The protagonist etalon is secondary to the source composition and fixes identity only."
-                similar_base_scene_text = str(
-                    state.data.get("base_scene_text") or state.data.get("selected_base_scene") or full_transcription
-                )
-                similar_reference_paths.extend(_thumbnail_character_reference_paths(
-                    character_bible_for_thumbnails, similar_prompt, similar_base_scene_text,
-                    limit=2, require_scene_match=True,
-                ))
             elif source_preview_for_reference:
                 similar_prompt += " The attached original/best-scene image is the primary composition reference; keep its visual idea."
+            similar_base_scene_text = str(
+                state.data.get("base_scene_text") or state.data.get("selected_base_scene") or full_transcription
+            )
+            similar_character_refs = _thumbnail_character_reference_paths(
+                character_bible_for_thumbnails, similar_prompt, similar_base_scene_text,
+                limit=2, require_scene_match=True,
+            )
+            similar_reference_paths.extend(similar_character_refs)
+            if hero_etalon_path and any(Path(p).resolve() == Path(hero_etalon_path).resolve() for p in similar_character_refs):
+                similar_prompt = append_thumbnail_hero_identity_instruction(
+                    similar_prompt, hero_etalon_entry,
+                    "attached character etalon is identity-only; preserve this protagonist only if present in the base scene",
+                )
             state.data["thumbnails"] = build_thumbnail_ab_test_manifest(
                 final_render_dir,
                 hero_prompt, dramatic_prompt, similar_prompt,
