@@ -25206,7 +25206,10 @@ async def process_project(
             segments, float(audio_duration), project_lang, story_source_sha256,
         )
         saved_callouts = state.data.get("programmatic_callouts", {})
-        if (
+        if not CALLOUTS_GUI_ENABLED:
+            log.info("[Callouts] Disabled in GUI settings; skipping callout planning and overlay.")
+            callout_plan = []
+        elif (
             isinstance(saved_callouts, dict)
             and saved_callouts.get("version") == PROGRAMMATIC_CALLOUT_VERSION
             and saved_callouts.get("input_signature") == callout_input_signature
