@@ -4695,6 +4695,7 @@ def proofread_whisper_segments(
                 if boundary in segments[segment_index]:
                     segment[boundary] = segments[segment_index][boundary]
 
+    print("V88.2.2 DEBUG WHISPER BOUNDS", [(item.get("start"), item.get("end")) for item in corrected], [(item.get("start"), item.get("end")) for item in segments])
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
 
 def transcribe_audio(
