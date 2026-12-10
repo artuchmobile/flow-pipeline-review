@@ -893,6 +893,14 @@ def test_v8823_location_bible_retries_short_and_empty_long_story():
     assert len(calls) == 2 and "LOC_1" in calls[1] and "aliases" in calls[1]
     assert result["locations"][0]["name"] == "Recurring stone bridge"
 
+    empty_calls = []
+    def empty_then_valid(prompt):
+        empty_calls.append(prompt)
+        return json.dumps({"locations": []}) if len(empty_calls) == 1 else json.dumps(valid)
+    ns["call_text_api"] = empty_then_valid
+    second_result = ns["analyze_location_bible"]("A long story " + ("The old stone bridge appears repeatedly. " * 40))
+    assert len(empty_calls) == 2 and second_result["locations"][0]["name"] == "Recurring stone bridge"
+
 
 def test_v8823_flow_video_guard_rejects_early_stale_cards_only():
     ns = _namespace("_flow_should_ignore_early_video_card", "_flow_video_generation_confirmation_seen")
@@ -920,6 +928,9 @@ def test_v8823_thumbnail_retry_and_exact_character_reference_selection():
     })
     prompt = ns["_call_thumbnail_prompt_with_retries"]("write prompt", "A sufficiently long safe fallback prompt " * 5, "test")
     assert len(calls) == 2 and len(prompt) >= 120
+    assert "_call_thumbnail_prompt_with_retries" in _function_source("get_thumbnail_hero_emotion_prompt")
+    assert "_call_thumbnail_prompt_with_retries" in _function_source("get_thumbnail_dramatic_scene_prompt")
+    assert "_call_thumbnail_prompt_with_retries" in _function_source("get_thumbnail_prompt_2")
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         mateo, nube, senior = root / "MATEO.jpg", root / "NUBE.jpg", root / "THE_MYSTERIOUS_SENIOR.jpg"
