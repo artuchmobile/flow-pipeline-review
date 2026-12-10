@@ -999,6 +999,7 @@ def test_v8824_callouts_opt_in_skips_llm_and_enabled_path_calls_it():
         "CALLOUT_MAX_PER_MINUTE": 1.2,
         "CALLOUT_MIN_GAP_SEC": 18.0,
         "call_text_api": lambda prompt: calls.append(prompt) or '{"cards":[]}',
+        "defaultdict": __import__("collections").defaultdict,
         "log": _Log(),
     })
     assert enabled["plan_programmatic_callouts"](segments, 30.0, "en") == []
