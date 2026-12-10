@@ -896,7 +896,7 @@ def test_v8823_location_bible_retries_short_and_empty_long_story():
     empty_calls = []
     def empty_then_valid(prompt):
         empty_calls.append(prompt)
-        return json.dumps({"locations": []}) if len(empty_calls) == 1 else json.dumps(valid)
+        return json.dumps({"locations": [], "reason": "No recurring places were found in the supplied long story."}) if len(empty_calls) == 1 else json.dumps(valid)
     ns["call_text_api"] = empty_then_valid
     second_result = ns["analyze_location_bible"]("A long story " + ("The old stone bridge appears repeatedly. " * 40))
     assert len(empty_calls) == 2 and second_result["locations"][0]["name"] == "Recurring stone bridge"
