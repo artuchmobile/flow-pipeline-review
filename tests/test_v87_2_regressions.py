@@ -147,6 +147,7 @@ def load_helpers():
         "CALLOUT_MAX_PER_MINUTE": 1.2,
         "CALLOUT_MIN_GAP_SEC": 18.0,
         "ENABLE_PROGRAMMATIC_CALLOUTS": True,
+        "CALLOUTS_GUI_ENABLED": True,  # legacy mechanism tests explicitly exercise the enabled path
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "v87_2_isolated.py", "exec"), ns)
     return ns
