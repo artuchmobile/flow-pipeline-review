@@ -550,6 +550,7 @@ def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
         "location_reference_for_scene", "references_for_scene",
         globals_={
             "LOCATION_REFERENCE_MAX_COUNT": 2, "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "ENABLE_LOCATION_IMAGE_REFERENCES": True,
             "LOCATION_REFERENCE_DETAIL_MARKERS": ("close-up", "close up", "extreme close-up", "extreme close up", "detail shot", "macro", "roof", "ceiling", "hearth", "stove", "table", "basket", "hands", "object", "texture", "doorway close", "крыша", "потолок", "очаг", "печь", "стол", "корзина", "руки", "предмет", "текстура", "крупный план", "макро", "детальный кадр"),
             "LOCATION_REFERENCE_WIDE_MARKERS": ("establishing", "wide shot", "wide view", "long shot", "общий план", "дальний план", "установочный кадр", "панорамный план"),
             "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
@@ -768,6 +769,7 @@ def test_location_reference_throttle_skips_details_and_keeps_text_lock():
         "location_lock_for_scene",
         globals_={
             "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "ENABLE_LOCATION_IMAGE_REFERENCES": True,
             "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at"},
             "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
             "_scene_reference_subject_text": lambda *texts: " ".join(
@@ -876,6 +878,13 @@ def test_cast_none_visible_animal_companion_reference_precedes_location():
             location_bible=location_bible, scene_index=0,
         )
         assert selected == [nube], [path.name for path in selected]
+        # With image etalons disabled, no LOC image may be attached when there is
+        # no visible animal; the text-only location lock is handled separately.
+        no_animal = ns["references_for_scene"](
+            {"characters": []}, "CAST=NONE", "LOCATION=LOC_2",
+            "An empty Clay Hut interior.", location_bible=location_bible, scene_index=1,
+        )
+        assert no_animal == [], [path.name for path in no_animal]
 
 
 
