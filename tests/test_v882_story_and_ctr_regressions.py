@@ -156,6 +156,8 @@ def test_secondary_character_reference_wins_over_protagonist_fallback():
             "MAX_PRIMARY_CHARACTER_REFERENCES": 4,
             "LOCATION_REFERENCE_MAX_COUNT": 2,
             "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "LOCATION_REFERENCE_DETAIL_MARKERS": ("close-up", "close up", "extreme close-up", "extreme close up", "detail shot", "macro", "roof", "ceiling", "hearth", "stove", "table", "basket", "hands", "object", "texture", "doorway close", "крыша", "потолок", "очаг", "печь", "стол", "корзина", "руки", "предмет", "текстура", "крупный план", "макро", "детальный кадр"),
+            "LOCATION_REFERENCE_WIDE_MARKERS": ("establishing", "wide shot", "wide view", "long shot", "общий план", "дальний план", "установочный кадр", "панорамный план"),
             "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at", "и", "в", "на", "у"},
             "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
             "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
