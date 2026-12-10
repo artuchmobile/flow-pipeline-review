@@ -701,3 +701,150 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_location_only_reference_uses_location_suffix_not_character_identity():
+    location_prompt = _namespace(
+        "enforce_flow_video_reference_identity_prompt",
+        "location_reference_usage_instruction",
+        "add_reference_usage_instruction",
+        globals_={
+            "FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER": "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —",
+            "LOCATION_REFERENCE_PROMPT_MARKER": "LOCATION REFERENCE ONLY —",
+            "strip_character_identity_lock_sections": lambda value: str(value or ""),
+        },
+    )
+    with tempfile.TemporaryDirectory(prefix="v8822-location-prompt-") as directory:
+        location = Path(directory) / "LOC_ROOM_12345678.jpg"
+        location.write_bytes(b"location")
+        video = location_prompt["enforce_flow_video_reference_identity_prompt"](
+            "A quiet interior, CAST=NONE.", [location]
+        )
+        image = location_prompt["add_reference_usage_instruction"](
+            "A quiet interior, CAST=NONE.", {}, [location]
+        )
+    for prompt in (video, image):
+        lowered = prompt.casefold()
+        assert "preserve face identity and exact wardrobe" not in lowered
+        assert "location reference only" in lowered
+        assert "different camera angle, shot size and composition" in lowered
+        assert "never reproduce, trace, match or copy" in lowered
+        assert "absolutely no people" in lowered
+
+    character = location_prompt["enforce_flow_video_reference_identity_prompt"](
+        "A character walks forward.", [Path("MATEO.jpg")]
+    )
+    assert "Preserve face identity and exact wardrobe" in character
+
+
+def test_location_reference_throttle_skips_details_and_keeps_text_lock():
+    ns = _namespace(
+        "references_for_scene", "location_reference_for_scene",
+        "resolve_location_for_scene", "_scene_cast_mode", "_scene_reference_subject_text",
+        "_scene_character_is_explicitly_visible", "_scene_reference_aliases",
+        "_alias_count", "_normalize_character_match_text", "_character_transliteration_aliases",
+        "location_lock_for_scene",
+        globals_={
+            "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at"},
+            "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
+            "_scene_reference_subject_text": lambda *texts: " ".join(
+                re.sub(r"\\bCAST\\s*=\\s*(?:NONE|PROTAGONIST|SUPPORTING|BOTH)\\b", " ", str(t), flags=re.I)
+                for t in texts
+            ),
+            "_scene_character_is_explicitly_visible": lambda entry, scene, all_entries=None: _alias_visible(entry, scene),
+            "_scene_reference_aliases": lambda entry, all_entries=None: [
+                str(entry.get("name", "")), *entry.get("aliases", [])
+            ],
+            "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
+            "_normalize_character_match_text": lambda value: str(value or "").casefold(),
+            "_character_transliteration_aliases": lambda value: [],
+            "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
+            "log": _Log(),
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
+            "_scene_subject_text": lambda value: str(value or ""),
+            "_location_alias_values": lambda entry: [entry.get("name", ""), *entry.get("aliases", [])],
+            "_location_tokens": lambda value: set(str(value).casefold().split()),
+            "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
+        },
+    )
+    with tempfile.TemporaryDirectory(prefix="v8822-location-throttle-") as directory:
+        root = Path(directory)
+        location_path = root / "LOC_ROOM_12345678.jpg"
+        location_path.write_bytes(b"location")
+        location_entry = {
+            "name": "Clay Hut", "aliases": ["the hut"], "scene_occurrences": 6,
+            "reference_image_path": str(location_path),
+            "location_lock": "Sun-dried clay walls, timber rafters and warm ochre palette.",
+            "architecture": "adobe room", "materials": "clay and timber", "palette": "warm ochre",
+        }
+        location_bible = {"locations": [location_entry]}
+        choose = ns["references_for_scene"]
+        scenes = [
+            (0, "CAST=NONE", "Wide establishing shot of the empty Clay Hut interior."),
+            (1, "CAST=NONE", "Extreme close-up detail shot of the leaking roof and ceiling texture."),
+            (2, "CAST=NONE", "Macro detail of the hearth and stove surface."),
+            (3, "CAST=NONE", "Wide shot of the empty room, showing the clay walls."),
+            (4, "CAST=NONE", "Close-up of a basket on the table; hands and object detail."),
+            (5, "CAST=NONE", "Detail shot of the doorway texture."),
+        ]
+        attached = []
+        for index, cast, description in scenes:
+            selected = choose(
+                {"characters": []}, cast, description,
+                location_bible=location_bible, scene_index=index,
+            )
+            attached.append(bool(selected and selected[0] == location_path))
+            # The text continuity lock remains available independently on every shot.
+            lock = ns["location_lock_for_scene"](location_bible, description)
+            assert "Sun-dried clay walls" in lock, (index, lock)
+        assert attached == [True, False, False, True, False, False], attached
+        assert not any(attached[i] and attached[i + 1] for i in range(len(attached) - 1))
+
+
+def test_cast_none_visible_animal_companion_reference_precedes_location():
+    ns = _namespace(
+        "references_for_scene", "location_reference_for_scene",
+        "resolve_location_for_scene", "_scene_cast_mode", "_scene_reference_subject_text",
+        "_scene_character_is_explicitly_visible", "_scene_reference_aliases",
+        "_alias_count", "_normalize_character_match_text", "_character_transliteration_aliases",
+        globals_={
+            "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at"},
+            "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
+            "_scene_reference_subject_text": lambda *texts: " ".join(
+                re.sub(r"\\bCAST\\s*=\\s*(?:NONE|PROTAGONIST|SUPPORTING|BOTH)\\b", " ", str(t), flags=re.I)
+                for t in texts
+            ),
+            "_scene_character_is_explicitly_visible": lambda entry, scene, all_entries=None: _alias_visible(entry, scene),
+            "_scene_reference_aliases": lambda entry, all_entries=None: [
+                str(entry.get("name", "")), *entry.get("aliases", [])
+            ],
+            "_alias_count": lambda text, alias: 1 if str(alias).casefold() in str(text).casefold() else 0,
+            "_normalize_character_match_text": lambda value: str(value or "").casefold(),
+            "_character_transliteration_aliases": lambda value: [],
+            "is_valid_image": lambda path: Path(path).is_file() and Path(path).stat().st_size > 0,
+            "log": _Log(),
+        },
+    )
+    with tempfile.TemporaryDirectory(prefix="v8822-animal-priority-") as directory:
+        root = Path(directory)
+        nube = root / "NUBE.jpg"
+        location = root / "LOC_ROOM_12345678.jpg"
+        nube.write_bytes(b"animal")
+        location.write_bytes(b"location")
+        bible = {"characters": [{
+            "id": "nube", "name": "Nube", "aliases": ["Nube"],
+            "kind": "animal", "type": "donkey", "narrative_role": "animal companion",
+            "reference_image_path": str(nube),
+        }]}
+        location_bible = {"locations": [{
+            "name": "Clay Hut", "aliases": ["the hut"], "scene_occurrences": 6,
+            "reference_image_path": str(location),
+        }]}
+        selected = ns["references_for_scene"](
+            bible, "CAST=NONE",
+            "A lone donkey named Nube stands inside the empty hut.",
+            location_bible=location_bible, scene_index=0,
+        )
+        assert selected == [nube], [path.name for path in selected]
