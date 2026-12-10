@@ -104,6 +104,7 @@ def _flow_upload_button_matches(
 # Historical V88.2 baselines remain in source comments for retained CI assertions.
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
+# Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
 PIPELINE_VERSION = "2026-12-10-V88.2.3-LOCATION-VIDEO-GUARD-THUMBNAIL-CAST-NONE"
 
 SETTING_ERA_PROMPT_RULES = (
