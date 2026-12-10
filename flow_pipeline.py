@@ -103,7 +103,7 @@ def _flow_upload_button_matches(
 # V88.2.2 regression fixtures execute with stubbed scene text helpers and real location resolver.
 # Historical V88.2 baselines remain in source comments for retained CI assertions.
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
-PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
+PIPELINE_VERSION = "2026-12-10-V88.2.3-LOCATION-VIDEO-GUARD-THUMBNAIL-CAST-NONE"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -292,6 +292,22 @@ def _flow_select_verified_card_index(
             matches.append(index)
     return matches[0] if len(matches) == 1 else None
 
+
+
+
+def _flow_video_generation_confirmation_seen(current_text: str, baseline_text: str = "") -> bool:
+    current = re.sub(r"\s+", " ", str(current_text or "")).casefold()
+    baseline = re.sub(r"\s+", " ", str(baseline_text or "")).casefold()
+    markers = ("veo", "video generation has started", "i'll generate", "i will generate",
+               "generating", "queued", "генерация видео началась", "начинаю генерацию видео",
+               "видео генерируется", "в очереди")
+    return any(marker in current and current.count(marker) > baseline.count(marker) for marker in markers)
+
+
+def _flow_should_ignore_early_video_card(elapsed_seconds: float, asset_id: str | None,
+                                         current_chat_text: str, baseline_chat_text: str = "") -> bool:
+    return (float(elapsed_seconds or 0.0) < 20.0 and not str(asset_id or "").strip()
+            and not _flow_video_generation_confirmation_seen(current_chat_text, baseline_chat_text))
 
 def _flow_profile_quic_toggle_count(profile_attempts: dict[str, int], profile_name: str) -> int:
     """Return only this profile's QUIC-restart count; never consume another profile's reserve."""
@@ -5346,7 +5362,7 @@ def apply_location_prompt_lock(prompt: str, location_bible: dict[str, Any] | Non
 
 
 def analyze_location_bible(story_text: str, setting_context: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Extract no more than two source-grounded, recurring physical locations."""
+    """Extract recurring physical locations and retry incomplete LLM responses."""
     story = str(story_text or "").strip()
     if not story:
         return {"version": LOCATION_BIBLE_VERSION, "locations": []}
@@ -5357,53 +5373,74 @@ Rules:
 - Return zero, one or two locations only. A location qualifies when it recurs in at least 4 distinct story beats or is an unmistakable key setting revisited repeatedly.
 - Never invent country, architecture, materials, era, lighting or palette. Use only evidence in the story and setting context.
 - Assign stable IDs exactly LOC_1 and LOC_2 in returned order.
-- Add 3-6 short, distinctive physical noun phrases as aliases in English AND the script language where possible (e.g. mountain road, dirt road, arid road, горная дорога; adobe hut, hut interior, clay hut, хижина). Avoid broad stop-words.
+- Add 3-6 short, distinctive physical noun phrases as aliases in English AND the script language where possible. Avoid broad stop-words.
 - Prefer stable physical place identity. Do not include passing streets, rooms or generic nouns as aliases.
 SETTING CONTEXT: {json.dumps(setting_context or {}, ensure_ascii=False)[:2200]}
 STORY:
 {story[:22000]}
 '''.strip()
-    response = call_text_api(prompt)
-    if not response:
-        return {"version": LOCATION_BIBLE_VERSION, "locations": []}
-    match = re.search(r"\{.*\}", str(response), flags=re.DOTALL)
-    try:
-        payload = json.loads(match.group(0) if match else str(response))
-    except Exception:
-        log.warning("[Location Bible] Не удалось разобрать JSON; продолжаю без неподтверждённых локаций.")
-        return {"version": LOCATION_BIBLE_VERSION, "locations": []}
-    raw_locations = payload.get("locations", []) if isinstance(payload, dict) else []
-    cleaned, seen = [], set()
-    if not isinstance(raw_locations, list):
-        raw_locations = []
-    for index, item in enumerate(raw_locations):
-        if not isinstance(item, dict):
-            continue
-        name = re.sub(r"\s+", " ", str(item.get("name", "") or "")).strip()[:100]
-        if not name or name.casefold() in seen:
-            continue
-        seen.add(name.casefold())
-        aliases = item.get("aliases", []) if isinstance(item.get("aliases", []), list) else []
-        entry = {
-            "id": f"LOC_{index + 1}",
-            "name": name, "aliases": [str(v).strip()[:100] for v in aliases if str(v).strip()][:10],
-            "architecture": str(item.get("architecture", "") or "")[:360],
-            "materials": str(item.get("materials", "") or "")[:300],
-            "lighting": str(item.get("lighting", "") or "")[:260],
-            "palette": str(item.get("palette", "") or "")[:220],
-            "environment_details": str(item.get("environment_details", "") or "")[:300],
-            "location_lock": str(item.get("location_lock", "") or "")[:850],
-            "reference_prompt": str(item.get("reference_prompt", "") or "")[:1000],
-            "country": str(item.get("country", "") or "")[:100],
-        }
-        if not entry["location_lock"]:
-            entry["location_lock"] = "; ".join(v for v in
-                (entry["architecture"], entry["materials"], entry["lighting"], entry["palette"],
-                 entry["environment_details"]) if v)[:850]
-        cleaned.append(entry)
-        if len(cleaned) >= LOCATION_REFERENCE_MAX_COUNT:
+    for attempt in range(3):
+        current_prompt = prompt
+        if attempt:
+            current_prompt += (
+                "\n\nRETRY REQUIREMENT: The previous answer was empty, truncated, malformed, or omitted all locations. "
+                "Explicitly extract 1–2 MAIN RECURRING PHYSICAL PLACES when supported. Use stable IDs LOC_1/LOC_2 "
+                "and 3–6 distinctive aliases per place. Return complete valid JSON with a non-empty locations array "
+                "when recurring places are present; no commentary."
+            )
+        response = str(call_text_api(current_prompt) or "").strip()
+        if len(response) < 40:
+            if attempt < 2:
+                log.warning("[Location Bible] Пустой/слишком короткий ответ (%s символов); повторяю запрос", len(response))
+                continue
             break
-    return {"version": LOCATION_BIBLE_VERSION, "locations": cleaned}
+        match = re.search(r"\{.*\}", response, flags=re.DOTALL)
+        try:
+            payload = json.loads(match.group(0) if match else response)
+        except Exception:
+            if attempt < 2:
+                log.warning("[Location Bible] Невалидный JSON; повторяю запрос")
+                continue
+            break
+        raw = payload.get("locations", []) if isinstance(payload, dict) else []
+        cleaned, seen = [], set()
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            name = re.sub(r"\s+", " ", str(item.get("name", "") or "")).strip()[:100]
+            if not name or name.casefold() in seen:
+                continue
+            seen.add(name.casefold())
+            aliases = item.get("aliases", []) if isinstance(item.get("aliases", []), list) else []
+            entry = {
+                "id": f"LOC_{len(cleaned) + 1}", "name": name,
+                "aliases": [str(v).strip()[:100] for v in aliases if str(v).strip()][:10],
+                "architecture": str(item.get("architecture", "") or "")[:360],
+                "materials": str(item.get("materials", "") or "")[:300],
+                "lighting": str(item.get("lighting", "") or "")[:260],
+                "palette": str(item.get("palette", "") or "")[:220],
+                "environment_details": str(item.get("environment_details", "") or "")[:300],
+                "location_lock": str(item.get("location_lock", "") or "")[:850],
+                "reference_prompt": str(item.get("reference_prompt", "") or "")[:1000],
+                "country": str(item.get("country", "") or "")[:100],
+            }
+            if not entry["location_lock"]:
+                entry["location_lock"] = "; ".join(v for v in (
+                    entry["architecture"], entry["materials"], entry["lighting"],
+                    entry["palette"], entry["environment_details"],
+                ) if v)[:850]
+            cleaned.append(entry)
+            if len(cleaned) >= LOCATION_REFERENCE_MAX_COUNT:
+                break
+        if len(story) >= 1000 and not cleaned:
+            if attempt < 2:
+                log.warning("[Location Bible] Валидный JSON содержит 0 локаций для длинного сценария; повторяю запрос")
+                continue
+            break
+        return {"version": LOCATION_BIBLE_VERSION, "locations": cleaned}
+    log.warning("[Location Bible] После 3 попыток локации не получены; продолжаю без неподтверждённых локаций.")
+    return {"version": LOCATION_BIBLE_VERSION, "locations": []}
+
 
 
 def location_reference_filename(location: dict[str, Any]) -> str:
@@ -13540,6 +13577,7 @@ class FlowController:
         last_report = 0
         wrong_image_candidate_sightings: dict[str, int] = {}
         stall_state_refreshed = False
+        early_chat_body = ""
         # Preserve the gallery/chat scroll positions. Global scroll resets can expose old
         # cards after the baseline snapshot and cause both wrong-media detections and
         # download clicks to target the wrong row.
@@ -13555,6 +13593,13 @@ class FlowController:
         ]
 
         while time.time() - started < timeout:
+            elapsed_since_submit = (max(0.0, time.monotonic() - submission_started_at)
+                                    if submission_started_at is not None else max(0.0, time.time() - started))
+            if elapsed_since_submit < 20.0:
+                try:
+                    early_chat_body = await self.body_text()
+                except Exception:
+                    early_chat_body = ""
             # Quota banners are terminal for this profile. Check before the slower DOM scan
             # so a translated Agent-limit card cannot burn the full generation timeout.
             await self.check_for_block_or_quota()
@@ -13577,6 +13622,11 @@ class FlowController:
                         src = (await item.get_attribute("src") or "").strip()
                         if not src or src in old_srcs:
                             continue
+                        asset_id = str((state or {}).get("assetId", "") or "").strip()
+                        if _flow_should_ignore_early_video_card(elapsed_since_submit, asset_id, early_chat_body, baseline_body):
+                            old_srcs.add(src)
+                            log.warning("[Flow Video Guard] Игнорирую раннюю/старую карточку без подтверждения генерации (elapsed=%.1fs, asset_id=(none), src=%s…); добавлена в baseline.", elapsed_since_submit, src[:90])
+                            continue
                         box = await item.bounding_box()
                         if not box or box["width"] < 200 or box["height"] < 110:
                             continue
@@ -13592,7 +13642,8 @@ class FlowController:
                                 readyState: Number(el.readyState || 0),
                                 width: Number(el.videoWidth || 0),
                                 height: Number(el.videoHeight || 0),
-                                currentSrc: String(el.currentSrc || el.src || '')
+                                currentSrc: String(el.currentSrc || el.src || ''),
+                                assetId: (() => { let n = el, id = ''; for (let d = 0; n && d < 8 && !id; d++, n = n.parentElement) { for (const a of ['data-asset-id','data-media-id','data-video-id','data-id','data-node-id']) { const v = String(n.getAttribute?.(a) || '').trim(); if (v) { id = v; break; } } } return id; })()
                             })""")
                         except Exception:
                             state = {"readyState": 0, "width": 0, "height": 0, "currentSrc": src}
@@ -13700,6 +13751,24 @@ class FlowController:
                             continue
                         src = (await item.get_attribute("src") or "").strip()
                         if not src or src in old_srcs:
+                            continue
+                        try:
+                            thumb_identity = await item.evaluate("""el => {
+                                let node = el, assetId = '';
+                                for (let depth = 0; node && depth < 8 && !assetId; depth++, node = node.parentElement) {
+                                    for (const attr of ['data-asset-id','data-media-id','data-video-id','data-id','data-node-id']) {
+                                        const value = String(node.getAttribute?.(attr) || '').trim();
+                                        if (value) { assetId = value; break; }
+                                    }
+                                }
+                                return {assetId};
+                            }""")
+                        except Exception:
+                            thumb_identity = {}
+                        thumb_asset_id = str((thumb_identity or {}).get("assetId", "") or "").strip()
+                        if _flow_should_ignore_early_video_card(elapsed_since_submit, thumb_asset_id, early_chat_body, baseline_body):
+                            old_srcs.add(src)
+                            log.warning("[Flow Video Guard] Игнорирую раннюю/старую карточку без подтверждения генерации (elapsed=%.1fs, asset_id=(none), src=%s…); добавлена в baseline.", elapsed_since_submit, src[:90])
                             continue
                         box = await item.bounding_box()
                         if not box or box["x"] > 900 or box["width"] < 250 or box["height"] < 130:
