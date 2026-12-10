@@ -9107,7 +9107,7 @@ def get_thumbnail_prompt_2(
         f"\n\nSOURCE COMPOSITION LOCK: Attached image 1 is the {reference_label} and is the PRIMARY visual reference. "
         "Create a close variation of that image, not a new concept. Keep the same camera viewpoint, crop, subject count and placement, subject size, key silhouettes, background geometry, dominant palette, light direction and overall balance. "
         "Story context may change only the details that are factually wrong; preserve the visual composition as much as possible. "
-        "Attached image 2, if present, is the identity reference for the protagonist only and must not override the original thumbnail's composition."
+        "Any attached character etalons are identity-only for the explicitly named visible characters and must never override the original thumbnail's composition."
     )
     result = apply_visible_text_language_rule(
         apply_youtube_content_safety_rules(append_selected_visual_style(res.strip() + composition_lock, "thumbnail"),
@@ -23652,7 +23652,9 @@ def _call_thumbnail_prompt_with_retries(request: str, fallback: str, label: str)
 
 def _thumbnail_character_reference_paths(character_bible: dict[str, Any] | None, prompt_text: str,
                                           scene_text: str = "", limit: int = 2,
-                                          require_scene_match: bool = False) -> list[Path]:
+                                          require_scene_match: bool = False,
+                                          hero_path: Path | None = None,
+                                          hero_entry: dict[str, Any] | None = None) -> list[Path]:
     bible = character_bible if isinstance(character_bible, dict) else {}
     entries = bible.get("characters", [])
     if not isinstance(entries, list):
@@ -23671,6 +23673,13 @@ def _thumbnail_character_reference_paths(character_bible: dict[str, Any] | None,
             continue
         ranked.append((1 if str(entry.get("narrative_role", "")).casefold() == "protagonist" else 0,
                        prompt_mentions, scene_mentions, -index, path.resolve()))
+    if hero_path is not None and isinstance(hero_entry, dict) and is_valid_image(hero_path):
+        prompt_mentions = _character_mention_count(prompt_text, hero_entry, entries)
+        scene_mentions = _character_mention_count(scene_text, hero_entry, entries) if scene_text else 0
+        if prompt_mentions > 0 and (not require_scene_match or scene_mentions > 0):
+            hero_resolved = Path(hero_path).resolve()
+            if not any(item[-1] == hero_resolved for item in ranked):
+                ranked.append((2, prompt_mentions, scene_mentions, -len(entries) - 1, hero_resolved))
     ranked.sort(reverse=True)
     return [item[-1] for item in ranked[:max(0, int(limit))]]
 
@@ -27027,9 +27036,11 @@ async def process_project(
             character_bible_for_thumbnails = analysis.get("character_bible", {})
             hero_reference_paths = _thumbnail_character_reference_paths(
                 character_bible_for_thumbnails, hero_prompt, full_transcription, limit=2,
+                hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
             )
             dramatic_reference_paths = _thumbnail_character_reference_paths(
                 character_bible_for_thumbnails, dramatic_prompt, full_transcription, limit=2,
+                hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
             )
             similar_reference_paths: list[Path] = []
             if source_preview_for_reference:
@@ -27058,7 +27069,7 @@ async def process_project(
             )
             similar_character_refs = _thumbnail_character_reference_paths(
                 character_bible_for_thumbnails, similar_prompt, similar_base_scene_text,
-                limit=2, require_scene_match=True,
+                limit=2, require_scene_match=True, hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
             )
             similar_reference_paths.extend(similar_character_refs)
             if hero_etalon_path and any(Path(p).resolve() == Path(hero_etalon_path).resolve() for p in similar_character_refs):
