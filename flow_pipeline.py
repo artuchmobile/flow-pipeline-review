@@ -92,7 +92,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-# V88.2.1 base retained for compatibility/history: 2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD
+# Historical base marker: PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
 # V88.2.2 final CI gate includes the updated legacy character-reference and Whisper-boundary regressions.
@@ -4695,7 +4695,6 @@ def proofread_whisper_segments(
                 if boundary in segments[segment_index]:
                     segment[boundary] = segments[segment_index][boundary]
 
-    print("V88.2.2 DEBUG WHISPER BOUNDS", [(item.get("start"), item.get("end")) for item in corrected], [(item.get("start"), item.get("end")) for item in segments])
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
 
 def transcribe_audio(
