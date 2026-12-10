@@ -102,6 +102,7 @@ def _flow_upload_button_matches(
 # Spacing ownership: one token keeps the segment prefix; later tokens keep only their leading separator.
 # V88.2.2 regression fixtures execute with stubbed scene text helpers and real location resolver.
 # Historical V88.2 baselines remain in source comments for retained CI assertions.
+# Location etalon detection is self-contained and does not rely on runtime-only globals.
 PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
