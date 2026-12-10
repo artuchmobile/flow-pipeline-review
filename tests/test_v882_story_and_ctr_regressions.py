@@ -537,6 +537,8 @@ def test_v8821_location_alias_resolver_counts_locks_and_cast_none_reference():
         "location_reference_for_scene", "references_for_scene",
         globals_={
             "LOCATION_REFERENCE_MAX_COUNT": 2, "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "LOCATION_REFERENCE_DETAIL_MARKERS": ("close-up", "close up", "extreme close-up", "extreme close up", "detail shot", "macro", "roof", "ceiling", "hearth", "stove", "table", "basket", "hands", "object", "texture", "doorway close", "крыша", "потолок", "очаг", "печь", "стол", "корзина", "руки", "предмет", "текстура", "крупный план", "макро", "детальный кадр"),
+            "LOCATION_REFERENCE_WIDE_MARKERS": ("establishing", "wide shot", "wide view", "long shot", "общий план", "дальний план", "установочный кадр", "панорамный план"),
             "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
             "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at", "и", "в", "на", "у"},
             "_scene_subject_text": lambda value: str(value or ""),
