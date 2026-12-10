@@ -706,7 +706,11 @@ def enforce_flow_video_reference_identity_prompt(
     """Apply character identity rules only to character refs; location refs get a separate camera rule."""
     base = str(prompt or "").strip()
     refs = list(reference_images or [])
-    location_only = bool(refs) and all(_is_location_reference_path(path) for path in refs)
+    location_only = bool(refs) and all(
+        Path(path).name.upper().startswith("LOC_")
+        or Path(path).parent.name.casefold() == "location_references"
+        for path in refs
+    )
     for marker in (FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER, "LOCATION REFERENCE ONLY —"):
         marker_pos = base.casefold().find(marker.casefold())
         if marker_pos >= 0:
