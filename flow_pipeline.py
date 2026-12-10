@@ -27064,9 +27064,6 @@ async def process_project(
             hero_prompt = get_thumbnail_hero_emotion_prompt(full_transcription, title, project_lang, analysis.get("character_bible", {}))
             dramatic_prompt = get_thumbnail_dramatic_scene_prompt(full_transcription, title, project_lang, analysis.get("character_bible", {}))
             hero_etalon_path, hero_etalon_entry = get_project_protagonist_reference(analysis)
-            secondary_thumbnail_refs = get_thumbnail_secondary_reference_paths(
-                analysis, full_transcription, hero_etalon_path, limit=1,
-            )
             character_bible_for_thumbnails = analysis.get("character_bible", {})
             hero_reference_paths = _thumbnail_character_reference_paths(
                 character_bible_for_thumbnails, hero_prompt, full_transcription, limit=2,
@@ -27086,12 +27083,17 @@ async def process_project(
             if hero_etalon_attached:
                 hero_prompt = append_thumbnail_hero_identity_instruction(
                     hero_prompt, hero_etalon_entry,
-                    "attached image 1 is the protagonist identity etalon; show this protagonist facing the camera or in a readable three-quarter view, never from behind",
+                    "attached character etalon identifies the named protagonist; show this protagonist facing the camera or in a readable three-quarter view, never from behind",
                 )
+            hero_etalon_in_dramatic = bool(
+                hero_etalon_path and any(Path(p).resolve() == Path(hero_etalon_path).resolve() for p in dramatic_reference_paths)
+            )
+            if hero_etalon_in_dramatic:
                 dramatic_prompt = append_thumbnail_hero_identity_instruction(
                     dramatic_prompt, hero_etalon_entry,
-                    "attached image 1 is the protagonist identity etalon; preserve this same identity if the protagonist is visible in the climax scene",
+                    "attached character etalon identifies the named protagonist; preserve this same identity only if visible in the climax scene",
                 )
+            if hero_etalon_attached:
                 if len(hero_reference_paths) > 1:
                     hero_prompt += " The second attached etalon identifies the other explicitly named visible character only."
                 if len(dramatic_reference_paths) > 1:
