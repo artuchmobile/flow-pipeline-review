@@ -5379,6 +5379,7 @@ SETTING CONTEXT: {json.dumps(setting_context or {}, ensure_ascii=False)[:2200]}
 STORY:
 {story[:22000]}
 '''.strip()
+    excluded_models: set[str] = set()
     for attempt in range(3):
         current_prompt = prompt
         if attempt:
@@ -5388,7 +5389,18 @@ STORY:
                 "and 3–6 distinctive aliases per place. Return complete valid JSON with a non-empty locations array "
                 "when recurring places are present; no commentary."
             )
-        response = str(call_text_api(current_prompt) or "").strip()
+        try:
+            raw_response = call_text_api(current_prompt, exclude_models=excluded_models)
+        except TypeError:
+            # Keep deterministic test doubles and legacy adapters compatible with the router signature.
+            raw_response = call_text_api(current_prompt)
+        response = str(raw_response or "").strip()
+        try:
+            used_model = str(getattr(_gemini_call_context, "last_model", "") or "").strip()
+            if used_model:
+                excluded_models.add(used_model)
+        except Exception:
+            pass
         if len(response) < 40:
             if attempt < 2:
                 log.warning("[Location Bible] Пустой/слишком короткий ответ (%s символов); повторяю запрос", len(response))
