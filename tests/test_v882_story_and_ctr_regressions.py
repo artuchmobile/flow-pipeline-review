@@ -707,15 +707,19 @@ def test_location_only_reference_uses_location_suffix_not_character_identity():
     location_prompt = _namespace(
         "enforce_flow_video_reference_identity_prompt",
         "location_reference_usage_instruction",
+        "_is_location_reference_path",
         "add_reference_usage_instruction",
         globals_={
             "FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER": "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —",
             "LOCATION_REFERENCE_PROMPT_MARKER": "LOCATION REFERENCE ONLY —",
+            "LOCATION_REFERENCE_DIR_NAME": "location_references",
             "strip_character_identity_lock_sections": lambda value: str(value or ""),
         },
     )
     with tempfile.TemporaryDirectory(prefix="v8822-location-prompt-") as directory:
-        location = Path(directory) / "LOC_ROOM_12345678.jpg"
+        location_dir = Path(directory) / "location_references"
+        location_dir.mkdir()
+        location = location_dir / "Clay_Hut_12345678.jpg"
         location.write_bytes(b"location")
         video = location_prompt["enforce_flow_video_reference_identity_prompt"](
             "A quiet interior, CAST=NONE.", [location]
@@ -773,7 +777,9 @@ def test_location_reference_throttle_skips_details_and_keeps_text_lock():
     )
     with tempfile.TemporaryDirectory(prefix="v8822-location-throttle-") as directory:
         root = Path(directory)
-        location_path = root / "LOC_ROOM_12345678.jpg"
+        location_dir = root / "location_references"
+        location_dir.mkdir()
+        location_path = location_dir / "Clay_Hut_12345678.jpg"
         location_path.write_bytes(b"location")
         location_entry = {
             "name": "Clay Hut", "aliases": ["the hut"], "scene_occurrences": 6,
@@ -833,7 +839,9 @@ def test_cast_none_visible_animal_companion_reference_precedes_location():
     with tempfile.TemporaryDirectory(prefix="v8822-animal-priority-") as directory:
         root = Path(directory)
         nube = root / "NUBE.jpg"
-        location = root / "LOC_ROOM_12345678.jpg"
+        location_dir = root / "location_references"
+        location_dir.mkdir()
+        location = location_dir / "Clay_Hut_12345678.jpg"
         nube.write_bytes(b"animal")
         location.write_bytes(b"location")
         bible = {"characters": [{
