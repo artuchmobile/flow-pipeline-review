@@ -4678,6 +4678,12 @@ def proofread_whisper_segments(
             )
             if segment_index in changed_segments:
                 segment["text"] = "".join(str(word.get("word", "") or "") for word in segment["words"])
+        # Segment boundaries are immutable narration timing anchors. Restore them
+        # explicitly from the input even if a future token-merge helper mutates a copy.
+        if segment_index < len(segments) and isinstance(segments[segment_index], dict):
+            for boundary in ("start", "end"):
+                if boundary in segments[segment_index]:
+                    segment[boundary] = segments[segment_index][boundary]
 
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
 
