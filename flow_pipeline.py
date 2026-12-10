@@ -707,7 +707,7 @@ def enforce_flow_video_reference_identity_prompt(
     base = str(prompt or "").strip()
     refs = list(reference_images or [])
     location_only = bool(refs) and all(_is_location_reference_path(path) for path in refs)
-    for marker in (FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER, LOCATION_REFERENCE_PROMPT_MARKER):
+    for marker in (FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER, "LOCATION REFERENCE ONLY —"):
         marker_pos = base.casefold().find(marker.casefold())
         if marker_pos >= 0:
             base = base[:marker_pos].rstrip()
