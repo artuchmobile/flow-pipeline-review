@@ -4452,6 +4452,13 @@ def proofread_whisper_segments(
                 len(corrected_again), merge_stats["segments_changed"] + len(merged_segments),
             )
             merge_stats["token_edits"] += merge_count
+            # The merge helper only edits token payloads. Reassert immutable segment
+            # boundaries on this early-return path as well as the normal return path.
+            for segment_index, segment in enumerate(corrected_again):
+                if segment_index < len(segments) and isinstance(segments[segment_index], dict):
+                    for boundary in ("start", "end"):
+                        if boundary in segments[segment_index]:
+                            segment[boundary] = segments[segment_index][boundary]
             return corrected_again, merge_stats
 
     token_pattern = re.compile(r"[\w]+(?:[’'][\w]+)*", flags=re.UNICODE)
