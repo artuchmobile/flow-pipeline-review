@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 import difflib
 import hashlib
@@ -834,6 +835,7 @@ def test_cast_none_visible_animal_companion_reference_precedes_location():
         "resolve_location_for_scene",
         globals_={
             "LOCATION_REFERENCE_MIN_SCENES": 4,
+            "ENABLE_LOCATION_IMAGE_REFERENCES": False,
             "_LOCATION_STOPWORDS": {"the", "and", "of", "a", "an", "to", "in", "on", "at"},
             "_scene_cast_mode": lambda *texts: _simple_scene_cast(texts),
             "_scene_reference_subject_text": lambda *texts: " ".join(
@@ -973,3 +975,60 @@ def test_v8824_callouts_gui_opt_in_and_location_images_text_only_defaults():
     assert "Image references disabled; using text-only location_lock." in _function_source("ensure_location_reference_images")
     assert "apply_location_prompt_lock" in SOURCE
     assert "companion/animal reference takes priority" in _function_source("references_for_scene")
+
+
+def test_v8824_callouts_opt_in_skips_llm_and_enabled_path_calls_it():
+    assert 'CALLOUTS_GUI_ENABLED = False' in SOURCE
+    assert 'saved_settings.get("callouts", False)' in SOURCE
+    assert 'text="Инфо-плашки в углу (Callouts)"' in SOURCE
+    assert '"callouts": callouts_enabled' in SOURCE
+
+    calls = []
+    disabled = _namespace("plan_programmatic_callouts", globals_={
+        "CALLOUTS_GUI_ENABLED": False,
+        "ENABLE_PROGRAMMATIC_CALLOUTS": True,
+        "log": _Log(),
+    })
+    segments = [{"start": 2.0, "end": 5.0, "text": "In 1914 the bridge was built."}]
+    assert disabled["plan_programmatic_callouts"](segments, 30.0, "en") == []
+    assert calls == []
+
+    enabled = _namespace("plan_programmatic_callouts", globals_={
+        "CALLOUTS_GUI_ENABLED": True,
+        "ENABLE_PROGRAMMATIC_CALLOUTS": True,
+        "CALLOUT_MAX_PER_MINUTE": 1.2,
+        "CALLOUT_MIN_GAP_SEC": 18.0,
+        "call_text_api": lambda prompt: calls.append(prompt) or '{"cards":[]}',
+        "log": _Log(),
+    })
+    assert enabled["plan_programmatic_callouts"](segments, 30.0, "en") == []
+    assert len(calls) == 1 and "Whisper transcript" in calls[0]
+
+
+def test_v8824_location_images_default_off_keeps_text_lock_and_animal_reference():
+    assert "ENABLE_LOCATION_IMAGE_REFERENCES = False" in SOURCE
+    assert "V88.2.1 LOCATION LOCK:" in _function_source("apply_location_prompt_lock")
+
+    class State:
+        project_folder = Path(".")
+        data = {}
+
+    generated = []
+    loc = _namespace("ensure_location_reference_images", globals_={
+        "ENABLE_LOCATION_IMAGE_REFERENCES": False,
+        "log": _Log(),
+        "generate_flow_with_failover": lambda *args, **kwargs: generated.append(args),
+    })
+    result = asyncio.run(loc["ensure_location_reference_images"](
+        State(), {"location_bible": {"locations": [{"id": "LOC_1", "name": "Stone bridge"}]}},
+        ["LOCATION=LOC_1"], None, None,
+    ))
+    assert result == [] and generated == []
+
+    resolver = _namespace("location_reference_for_scene", "resolve_location_for_scene",
+        globals_={"ENABLE_LOCATION_IMAGE_REFERENCES": False})
+    assert resolver["location_reference_for_scene"](
+        {"locations": [{"id": "LOC_1", "name": "Stone bridge", "scene_occurrences": 9,
+                        "reference_image_path": "LOC_1_12345678.jpg"}]},
+        "LOCATION=LOC_1",
+    ) is None
