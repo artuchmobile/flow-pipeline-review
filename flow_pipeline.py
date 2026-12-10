@@ -101,6 +101,7 @@ def _flow_upload_button_matches(
 # V88.2.2 CI also validates preserved Whisper inter-word spacing across merged tokens.
 # Spacing ownership: one token keeps the segment prefix; later tokens keep only their leading separator.
 # V88.2.2 regression fixtures execute with stubbed scene text helpers and real location resolver.
+# Historical V88.2 baselines remain in source comments for retained CI assertions.
 PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
