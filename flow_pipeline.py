@@ -105,7 +105,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-10-V88.2.3-LOCATION-VIDEO-GUARD-THUMBNAIL-CAST-NONE"
+PIPELINE_VERSION = "2026-12-10-V88.2.4-CALLOUTS-GUI-LOCATION-TEXT-ONLY"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -659,6 +659,8 @@ CONTEXT_AMBIENT_VERSION = "context-ambient-macro-acts-soft-eq-sidechain-v87"
 TRANSITION_SFX_ASSET_VERSION = "local-transition-sfx-v1"
 
 ENABLE_PROGRAMMATIC_CALLOUTS = True
+# Startup-GUI opt-in; disabled unless explicitly selected for this run.
+CALLOUTS_GUI_ENABLED = False
 CALLOUT_MAX_PER_MINUTE = 1.2
 CALLOUT_MIN_GAP_SEC = 18.0
 PROGRAMMATIC_CALLOUT_VERSION = "programmatic-png-callouts-look-overlay-ass-v87"
@@ -681,7 +683,7 @@ UNIFIED_LOOK_PASS_VERSION = "lookpass-before-ass-style-aware-v1"
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-06-stage4-macro-ambient-callouts-v87"
+STAGE4_VERSION = "2026-12-10-stage4-callouts-opt-in-v88.2.4"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -5031,6 +5033,8 @@ def apply_setting_era_prompt_lock(prompt: str, setting_era_lock: str = "") -> st
 
 LOCATION_REFERENCE_DIR_NAME = "location_references"
 LOCATION_BIBLE_VERSION = 2
+# Textual location_lock remains active; image etalons are an explicit opt-in.
+ENABLE_LOCATION_IMAGE_REFERENCES = False
 LOCATION_REFERENCE_MIN_SCENES = 4
 LOCATION_REFERENCE_MAX_COUNT = 2
 STORY_LITERAL_VISUAL_RULE_MARKER = "V88.2.1 LITERAL VISUAL SEMANTICS:"
@@ -5472,6 +5476,9 @@ async def ensure_location_reference_images(
         manager: "FlowAccountManager", playwright,
 ) -> list[dict[str, Any]]:
     """Create/reuse up to two empty establishing references for locations present in four or more scenes."""
+    if not globals().get("ENABLE_LOCATION_IMAGE_REFERENCES", True):
+        log.info("[Location Reference] Image references disabled; using text-only location_lock.")
+        return []
     bible = analysis.get("location_bible", {}) if isinstance(analysis, dict) else {}
     locations = bible.get("locations", []) if isinstance(bible, dict) else []
     if not isinstance(locations, list) or not locations:
@@ -6681,6 +6688,8 @@ def location_reference_for_scene(
         scene_index: int | None = None,
 ) -> Path | None:
     """Attach a location etalon sparingly; its text lock remains active on every shot."""
+    if not globals().get("ENABLE_LOCATION_IMAGE_REFERENCES", True):
+        return None
     bible = location_bible if isinstance(location_bible, dict) else {}
     entry = resolve_location_for_scene(bible, *context_texts)
     if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
@@ -20261,6 +20270,7 @@ def programmatic_callout_input_signature(
         "version": PROGRAMMATIC_CALLOUT_VERSION, "segments": payload,
         "duration": round(float(duration), 3), "language": str(narration_language or "").casefold(),
         "story": str(story_sha256 or ""), "enabled": bool(ENABLE_PROGRAMMATIC_CALLOUTS),
+        "gui_enabled": bool(globals().get("CALLOUTS_GUI_ENABLED", False)),
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -20269,6 +20279,9 @@ def plan_programmatic_callouts(
 ) -> list[dict[str, Any]]:
     """Extract sparse cards and softly ground significant title facts in nearby Whisper speech."""
     total = max(0.0, float(duration or 0.0))
+    if not globals().get("CALLOUTS_GUI_ENABLED", False):
+        log.info("[Callouts] Disabled in GUI settings; skipping callout planning and overlay.")
+        return []
     if not ENABLE_PROGRAMMATIC_CALLOUTS or total < 12.0 or not segments:
         return []
     valid_segments, transcript_rows = [], []
@@ -25170,6 +25183,7 @@ async def process_project(
             "timeline": timeline_signature,
             "chapters": chapter_plan,
             "visual_style": project_style,
+            "callouts_enabled": bool(CALLOUTS_GUI_ENABLED),
             "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS),
             "sfx_events": sfx_events,
             "sfx_enabled": bool(ENABLE_MICRO_SFX),
@@ -25205,7 +25219,7 @@ async def process_project(
             )
         callout_cards = render_programmatic_callout_assets(
             callout_plan, state.work_dir / "programmatic_callouts", project_style,
-        ) if ENABLE_PROGRAMMATIC_CALLOUTS else []
+        ) if (ENABLE_PROGRAMMATIC_CALLOUTS and CALLOUTS_GUI_ENABLED) else []
         callout_signature = hashlib.sha256(json.dumps({
             "version": PROGRAMMATIC_CALLOUT_VERSION,
             "input": callout_input_signature,
@@ -27681,11 +27695,17 @@ def run_gui() -> None:
 
     intro_default = saved_settings.get("intro_enabled", ENABLE_FLOW_INTRO_DEFAULT)
     intro_var = tk.BooleanVar(value=bool(intro_default))
+    callouts_var = tk.BooleanVar(value=bool(saved_settings.get("callouts", False)))
     ttk.Checkbutton(
         root,
         text="Генерировать Flow intro (полная длительность, без обрезки до 20с)",
         variable=intro_var,
     ).pack(pady=12)
+    ttk.Checkbutton(
+        root,
+        text="Инфо-плашки в углу (Callouts)",
+        variable=callouts_var,
+    ).pack(pady=(0, 10))
 
     ttk.Label(
         root,
@@ -27705,6 +27725,7 @@ def run_gui() -> None:
         lang = language_map.get(combo_lang.get(), "ru")
         preferred = combo_profile.get().strip() or None
         intro_enabled = intro_var.get()
+        callouts_enabled = bool(callouts_var.get())
         parallel_workers = int(combo_parallel_workers.get() or "2")
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = text_provider_map.get(combo_text_provider.get(), "gemini")
@@ -27726,17 +27747,21 @@ def run_gui() -> None:
             "visual_style_id": visual_style_id,
             "visual_styles_by_channel": updated_styles_by_channel,
             "intro_enabled": intro_enabled,
+            "callouts": callouts_enabled,
             "parallel_workers": parallel_workers,
             "text_provider": text_provider,
             "saved_at": now_iso(),
         })
         log.info(
-            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s text_provider=%s parallel_workers=%s",
-            channel, lang.upper(), visual_style_id, intro_enabled, text_provider, parallel_workers,
+            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s callouts=%s text_provider=%s parallel_workers=%s",
+            channel, lang.upper(), visual_style_id, intro_enabled, callouts_enabled, text_provider, parallel_workers,
         )
         root.destroy()
 
-        asyncio.run(run_pipeline(channel, lang, intro_enabled, preferred, visual_style_id, text_provider, parallel_workers))
+        asyncio.run(run_pipeline(
+            channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
+            parallel_workers, callouts_enabled,
+        ))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
         pady=18, ipadx=25, ipady=6
@@ -27956,8 +27981,10 @@ async def run_pipeline(
         visual_style_id: str = "realistic",
         text_provider: str = "gemini",
         parallel_workers: int | None = None,
+        callouts_enabled: bool = False,
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS
+    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED
+    CALLOUTS_GUI_ENABLED = bool(callouts_enabled)
     if parallel_workers is not None:
         FLOW_PARALLEL_WORKERS = int(parallel_workers)
     if FLOW_PARALLEL_WORKERS not in {1, 2}:
