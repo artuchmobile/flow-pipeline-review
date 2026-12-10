@@ -95,6 +95,7 @@ def _flow_upload_button_matches(
 # V88.2.1 base retained for compatibility/history: 2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
+# V88.2.2 final CI gate includes the updated legacy character-reference and Whisper-boundary regressions.
 PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
