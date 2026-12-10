@@ -4384,8 +4384,9 @@ def _sync_whisper_word_timings(original_words: list[dict[str, Any]] | None, corr
     result: list[dict[str, Any]] = []
     for index, match in enumerate(new_matches):
         # Assign leading/inter-word whitespace exactly once: the first token
-        # owns the segment prefix, and every later token starts at its own span.
-        char_start = 0 if index == 0 else match.start()
+        # owns the segment prefix, and each later token owns the whitespace since
+        # the previous token's end. This preserves Whisper's original word spacing.
+        char_start = 0 if index == 0 else new_matches[index - 1].end()
         char_end = new_matches[index + 1].start() if index + 1 < len(new_matches) else len(text)
         word_text = text[char_start:char_end]
         start, end = timings[index] or (0.0, 0.0)
