@@ -696,11 +696,10 @@ def main():
     test_v8821_whisper_word_split_merge_case_and_ass_object_sync()
     test_v8821_minor_full_clothing_guard_applies_only_to_minors()
     test_v8821_thumbnail_a_b_minors_and_animal_simile_sanitizer()
-    print("V88.2.1 location aliases, Whisper word sync, minor clothing and animal simile regressions: PASS")
-
-
-if __name__ == "__main__":
-    main()
+    test_location_only_reference_uses_location_suffix_not_character_identity()
+    test_location_reference_throttle_skips_details_and_keeps_text_lock()
+    test_cast_none_visible_animal_companion_reference_precedes_location()
+    print("V88.2.2 location-reference, camera-throttle and companion regressions: PASS")
 
 
 def test_location_only_reference_uses_location_suffix_not_character_identity():
@@ -859,3 +858,7 @@ def test_cast_none_visible_animal_companion_reference_precedes_location():
             location_bible=location_bible, scene_index=0,
         )
         assert selected == [nube], [path.name for path in selected]
+
+
+if __name__ == "__main__":
+    main()
