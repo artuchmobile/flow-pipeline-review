@@ -705,7 +705,7 @@ def enforce_flow_video_reference_identity_prompt(
     """Apply character identity rules only to character refs; location refs get a separate camera rule."""
     base = str(prompt or "").strip()
     refs = list(reference_images or [])
-    location_only = bool(refs) and all(Path(path).name.upper().startswith("LOC_") for path in refs)
+    location_only = bool(refs) and all(_is_location_reference_path(path) for path in refs)
     for marker in (FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER, LOCATION_REFERENCE_PROMPT_MARKER):
         marker_pos = base.casefold().find(marker.casefold())
         if marker_pos >= 0:
@@ -6577,6 +6577,14 @@ def _scene_character_is_explicitly_visible(
 
 
 
+def _is_location_reference_path(path: Path | str) -> bool:
+    candidate = Path(path)
+    return (
+        candidate.name.upper().startswith("LOC_")
+        or candidate.parent.name.casefold() == str(LOCATION_REFERENCE_DIR_NAME).casefold()
+    )
+
+
 LOCATION_REFERENCE_DETAIL_MARKERS = (
     "close-up", "close up", "extreme close-up", "extreme close up", "detail shot", "macro",
     "roof", "ceiling", "hearth", "stove", "table", "basket", "hands", "object", "texture",
@@ -6856,7 +6864,7 @@ def add_reference_usage_instruction(
 ) -> str:
     """Rebuild only visible characters' text locks and map ordered attachments to distinct identities."""
     base = strip_character_identity_lock_sections(prompt or "")
-    if image_paths and all(Path(path).name.upper().startswith("LOC_") for path in image_paths):
+    if image_paths and all(_is_location_reference_path(path) for path in image_paths):
         marker_pos = base.casefold().find(LOCATION_REFERENCE_PROMPT_MARKER.casefold())
         if marker_pos >= 0:
             base = base[:marker_pos].rstrip()
