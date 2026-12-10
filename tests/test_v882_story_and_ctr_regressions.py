@@ -703,7 +703,11 @@ def main():
     test_location_only_reference_uses_location_suffix_not_character_identity()
     test_location_reference_throttle_skips_details_and_keeps_text_lock()
     test_cast_none_visible_animal_companion_reference_precedes_location()
-    print("V88.2.2 location-reference, camera-throttle and companion regressions: PASS")
+    test_v8823_location_bible_retries_short_and_empty_long_story()
+    test_v8823_flow_video_guard_rejects_early_stale_cards_only()
+    test_v8823_thumbnail_retry_and_exact_character_reference_selection()
+    test_v8823_cast_none_guard_excludes_people_with_animal_companion()
+    print("V88.2.3 location, video guard, thumbnail and CAST=NONE regressions: PASS")
 
 
 def test_location_only_reference_uses_location_suffix_not_character_identity():
@@ -858,6 +862,78 @@ def test_cast_none_visible_animal_companion_reference_precedes_location():
             location_bible=location_bible, scene_index=0,
         )
         assert selected == [nube], [path.name for path in selected]
+
+
+
+
+def test_v8823_location_bible_retries_short_and_empty_long_story():
+    calls = []
+    valid = {"locations": [{"name": "Recurring stone bridge", "aliases": ["stone bridge", "old bridge"],
+                           "architecture": "rough stone arches"}]}
+    def fake_api(prompt):
+        calls.append(prompt)
+        return "x" * 16 if len(calls) == 1 else json.dumps(valid)
+    ns = _namespace("analyze_location_bible", globals_={
+        "LOCATION_BIBLE_VERSION": "test", "LOCATION_REFERENCE_MAX_COUNT": 2,
+        "call_text_api": fake_api, "log": _Log(),
+    })
+    result = ns["analyze_location_bible"]("A long story " + ("The old stone bridge appears repeatedly. " * 40))
+    assert len(calls) == 2 and "LOC_1" in calls[1] and "aliases" in calls[1]
+    assert result["locations"][0]["name"] == "Recurring stone bridge"
+
+
+def test_v8823_flow_video_guard_rejects_early_stale_cards_only():
+    ns = _namespace("_flow_should_ignore_early_video_card", "_flow_video_generation_confirmation_seen")
+    guard = ns["_flow_should_ignore_early_video_card"]
+    assert guard(13.2, None, "old video card", "user prompt")
+    assert not guard(21.0, None, "old video card", "user prompt")
+    assert not guard(13.2, None, "Veo video generation has started", "user prompt")
+    assert not guard(13.2, "asset-123", "old video card", "user prompt")
+
+
+def test_v8823_thumbnail_retry_and_exact_character_reference_selection():
+    responses = iter(["x" * 80, "A complete and detailed prompt of more than one hundred and twenty characters describing Mateo confronting the mysterious senior beside the old horse."])
+    calls = []
+    def fake_api(prompt):
+        calls.append(prompt)
+        return next(responses)
+    ns = _namespace("_call_thumbnail_prompt_with_retries", "_thumbnail_character_reference_paths",
+                    globals_={
+        "call_text_api": fake_api, "log": _Log(), "Path": Path, "re": re,
+        "is_valid_image": lambda p: Path(p).is_file(),
+        "_character_mention_count": lambda text, entry, all_entries=None: sum(
+            1 for alias in [entry.get("name", ""), *entry.get("aliases", [])]
+            if alias and str(alias).casefold() in str(text).casefold()
+        ),
+    })
+    prompt = ns["_call_thumbnail_prompt_with_retries"]("write prompt", "A sufficiently long safe fallback prompt " * 5, "test")
+    assert len(calls) == 2 and len(prompt) >= 120
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        mateo, nube, senior = root / "MATEO.jpg", root / "NUBE.jpg", root / "THE_MYSTERIOUS_SENIOR.jpg"
+        for p in (mateo, nube, senior):
+            p.write_bytes(b"ref")
+        bible = {"characters": [
+            {"name": "MATEO", "aliases": ["Mateo"], "narrative_role": "protagonist", "reference_image_path": str(mateo)},
+            {"name": "NUBE", "aliases": ["Nube"], "kind": "animal", "reference_image_path": str(nube)},
+            {"name": "THE_MYSTERIOUS_SENIOR", "aliases": ["mysterious senior"], "reference_image_path": str(senior)},
+        ]}
+        pick = ns["_thumbnail_character_reference_paths"]
+        preview = pick(bible, "Mateo rides the giant horse.", "Mateo rides the giant horse.", 2, True)
+        dramatic = pick(bible, "Mateo confronts the mysterious senior.", "Mateo and the mysterious senior face each other.", 2, False)
+        assert preview == [mateo.resolve()], preview
+        assert dramatic == [mateo.resolve(), senior.resolve()], dramatic
+
+
+def test_v8823_cast_none_guard_excludes_people_with_animal_companion():
+    ns = _namespace("apply_cast_none_no_people_guard", "_scene_cast_mode")
+    prompt = ns["apply_cast_none_no_people_guard"](
+        "A donkey stands alone in a dusty courtyard.", "CAST=NONE", "A donkey stands alone in a dusty courtyard."
+    )
+    assert "No human figures, bystanders, or people anywhere in the frame." in prompt
+    assert "No human figures" not in ns["apply_cast_none_no_people_guard"](
+        "A man stands nearby.", "CAST=NONE", "A man stands nearby."
+    )
 
 
 if __name__ == "__main__":
