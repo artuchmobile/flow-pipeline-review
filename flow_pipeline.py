@@ -27098,7 +27098,7 @@ async def process_project(
                     hero_prompt += " The second attached etalon identifies the other explicitly named visible character only."
                 if len(dramatic_reference_paths) > 1:
                     dramatic_prompt += " The second attached etalon identifies the other explicitly named participant in this conflict only."
-            elif source_preview_for_reference:
+            if source_preview_for_reference:
                 similar_prompt += " The attached original/best-scene image is the primary composition reference; keep its visual idea."
             similar_base_scene_text = str(
                 state.data.get("base_scene_text") or state.data.get("selected_base_scene") or ""
