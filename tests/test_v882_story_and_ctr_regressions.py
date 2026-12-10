@@ -51,6 +51,18 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         else:
             nodes.append(node)
     assert not missing, f"Missing V88.2 helper functions: {missing}"
+    # Production prompt builders gained small shared guards; include those dependencies
+    # when legacy isolated fixtures extract the builders by name.
+    dependencies = set()
+    if any(name in {"generate_image_prompt", "generate_video_prompt"} for name in names):
+        dependencies.add("apply_cast_none_no_people_guard")
+    if any(name in {"get_thumbnail_hero_emotion_prompt", "get_thumbnail_dramatic_scene_prompt", "get_thumbnail_prompt_2"} for name in names):
+        dependencies.add("_call_thumbnail_prompt_with_retries")
+    for dependency in sorted(dependencies):
+        if dependency not in names:
+            node = FUNCTIONS.get(dependency)
+            if node is not None:
+                nodes.append(node)
     ns = {
         "Any": Any,
         "Path": Path,
