@@ -545,7 +545,7 @@ def test_video_reference_prompt_and_audience_meta_cast(ns):
     ):
         assert phrase in lowered, (phrase, prompt)
     assert prompt.count("VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY") == 1
-    assert "prompt = enforce_flow_video_reference_identity_prompt(prompt)" in SOURCE
+    assert "prompt = enforce_flow_video_reference_identity_prompt(prompt, reference_images)" in SOURCE
 
     examples = (
         "Hello everyone, welcome back to the channel.",
