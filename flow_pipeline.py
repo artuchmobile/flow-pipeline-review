@@ -92,7 +92,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
+PIPELINE_VERSION = "2026-12-10-V88.2.2-LOCATION-REFERENCE-ANGLE-THROTTLE-ANIMAL-CAST-GUARD"
 
 SETTING_ERA_PROMPT_RULES = (
     "CONCRETE SUBJECT LOCK: name the actual, specific subject from the current narration in plain literal terms. "
@@ -684,26 +684,48 @@ def enforce_flow_intro_silent_visual_policy(prompt: str) -> str:
 
 
 FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER = "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —"
+LOCATION_REFERENCE_PROMPT_MARKER = "LOCATION REFERENCE ONLY —"
 
 
-def enforce_flow_video_reference_identity_prompt(prompt: str) -> str:
-    """Make attached Veo character references identity-only, never composition/pose templates."""
-    base = str(prompt or "").strip()
-    marker_pos = base.casefold().find(FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER.casefold())
-    if marker_pos >= 0:
-        base = base[:marker_pos].rstrip()
-    instruction = (
-        FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER + " Use every attached character reference solely to preserve "
-        "the same person's recognizable facial identity, head shape, hair, age, body build, and exact canonical "
-        "clothing/wardrobe. The reference is NOT a composition, pose, background, lighting, or eyeline template. "
-        "Do NOT copy its frontal portrait pose, static wall/background, centered head-and-shoulders framing, or "
-        "direct look into the camera. Stage the character naturally performing the concrete action inside the "
-        "current scene's own environment. Deliberately vary the cinematic angle: three-quarter view, side profile, "
-        "over-the-shoulder view, or a medium/wide shot with the character integrated into the environment. "
-        "Direct the character's gaze toward the object/person/action they are interacting with or naturally off-screen; "
-        "never look into the camera. Preserve face identity and exact wardrobe while changing blocking, pose, "
-        "framing, and background to match this shot."
+def location_reference_usage_instruction() -> str:
+    return (
+        LOCATION_REFERENCE_PROMPT_MARKER
+        + " Use the attached location reference ONLY to match architecture, construction materials, "
+        "colour palette and historical era. It is NOT an image-to-image, camera, framing or composition template. "
+        "You MUST choose a DIFFERENT camera angle, shot size and composition. Never reproduce, trace, match or copy "
+        "the reference frame, viewpoint, crop, framing or arrangement. Compose the current scene around its own "
+        "action and subject. When CAST=NONE, show absolutely no people, human figures, silhouettes, hands or reflections."
     )
+
+
+def enforce_flow_video_reference_identity_prompt(
+        prompt: str, reference_images: list[Path] | None = None
+) -> str:
+    """Apply character identity rules only to character refs; location refs get a separate camera rule."""
+    base = str(prompt or "").strip()
+    refs = list(reference_images or [])
+    location_only = bool(refs) and all(Path(path).name.upper().startswith("LOC_") for path in refs)
+    for marker in (FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER, LOCATION_REFERENCE_PROMPT_MARKER):
+        marker_pos = base.casefold().find(marker.casefold())
+        if marker_pos >= 0:
+            base = base[:marker_pos].rstrip()
+    if location_only:
+        instruction = location_reference_usage_instruction()
+    elif refs:
+        instruction = (
+            FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER + " Use every attached character reference solely to preserve "
+            "the same person's recognizable facial identity, head shape, hair, age, body build, and exact canonical "
+            "clothing/wardrobe. The reference is NOT a composition, pose, background, lighting, or eyeline template. "
+            "Do NOT copy its frontal portrait pose, static wall/background, centered head-and-shoulders framing, or "
+            "direct look into the camera. Stage the character naturally performing the concrete action inside the "
+            "current scene's own environment. Deliberately vary the cinematic angle: three-quarter view, side profile, "
+            "over-the-shoulder view, or a medium/wide shot with the character integrated into the environment. "
+            "Direct the character's gaze toward the object/person/action they are interacting with or naturally off-screen; "
+            "never look into the camera. Preserve face identity and exact wardrobe while changing blocking, pose, "
+            "framing, and background to match this shot."
+        )
+    else:
+        return base
     return f"{base}\n\n{instruction}".strip() if base else instruction
 
 
@@ -6554,28 +6576,88 @@ def _scene_character_is_explicitly_visible(
 
 
 
-def location_reference_for_scene(location_bible: dict[str, Any] | None, *context_texts: str) -> Path | None:
+LOCATION_REFERENCE_DETAIL_MARKERS = (
+    "close-up", "close up", "extreme close-up", "extreme close up", "detail shot", "macro",
+    "roof", "ceiling", "hearth", "stove", "table", "basket", "hands", "object", "texture",
+    "doorway close", "крыша", "потолок", "очаг", "печь", "стол", "корзина", "руки",
+    "предмет", "текстура", "крупный план", "макро", "детальный кадр",
+)
+LOCATION_REFERENCE_WIDE_MARKERS = (
+    "establishing", "wide shot", "wide view", "long shot", "общий план", "дальний план",
+    "установочный кадр", "панорамный план",
+)
+
+
+def location_reference_for_scene(
+        location_bible: dict[str, Any] | None, *context_texts: str,
+        scene_index: int | None = None,
+) -> Path | None:
+    """Attach a location etalon sparingly; its text lock remains active on every shot."""
     bible = location_bible if isinstance(location_bible, dict) else {}
-    locations = bible.get("locations", []) if isinstance(bible.get("locations", []), list) else []
     entry = resolve_location_for_scene(bible, *context_texts)
     if not isinstance(entry, dict) or int(entry.get("scene_occurrences", 0) or 0) < LOCATION_REFERENCE_MIN_SCENES:
         return None
+    combined = " ".join(str(value or "") for value in context_texts).casefold()
+    if any(marker in combined for marker in LOCATION_REFERENCE_DETAIL_MARKERS):
+        return None
+    if scene_index is not None:
+        last_index = entry.get("_last_location_reference_scene_index")
+        if last_index is None:
+            if not any(marker in combined for marker in LOCATION_REFERENCE_WIDE_MARKERS):
+                return None
+        elif int(scene_index) != int(last_index) and int(scene_index) - int(last_index) < 3:
+            return None
     raw = str(entry.get("reference_image_path", "") or "").strip()
     path = Path(raw) if raw else None
     if path and is_valid_image(path):
+        if scene_index is not None:
+            entry["_last_location_reference_scene_index"] = int(scene_index)
         return path
     return None
 
 
-def references_for_scene(bible: dict[str, Any], *context_texts: str, location_bible: dict[str, Any] | None = None) -> list[Path]:
+def references_for_scene(
+        bible: dict[str, Any], *context_texts: str,
+        location_bible: dict[str, Any] | None = None,
+        scene_index: int | None = None,
+) -> list[Path]:
     """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
     entries = bible.get("characters", []) if isinstance(bible, dict) else []
     if not isinstance(entries, list):
         return []
     if cast_mode == "NONE":
-        location_path = location_reference_for_scene(location_bible, *context_texts)
-        log.info("[Flow Reference] CAST=NONE; character refs skipped | location=%s",
+        combined = _scene_reference_subject_text(*context_texts)
+        pool = [entry for entry in entries if isinstance(entry, dict)]
+        animal_entries = [
+            entry for entry in pool
+            if str(entry.get("kind", "")).casefold() == "animal"
+            or any(token in " ".join(str(entry.get(key, "") or "") for key in
+                                      ("kind", "type", "species", "narrative_role", "role")).casefold()
+                   for token in ("donkey", "horse", "dog", "animal", "осел", "лошад", "собак"))
+        ]
+        for animal in animal_entries:
+            explicitly_named = _scene_character_is_explicitly_visible(animal, combined, pool)
+            species_text = " ".join(str(animal.get(key, "") or "") for key in
+                                    ("kind", "type", "species", "description", "visual_description")).casefold()
+            species_markers = [token for token in
+                               ("donkey", "horse", "dog", "осел", "лошад", "собак")
+                               if token in species_text]
+            unique_species_visible = (
+                len(animal_entries) == 1
+                and any(token in combined.casefold() for token in species_markers)
+            )
+            if explicitly_named or unique_species_visible:
+                raw_animal_path = str(animal.get("reference_image_path", "") or "").strip()
+                animal_path = Path(raw_animal_path) if raw_animal_path else None
+                if animal_path and is_valid_image(animal_path):
+                    log.info("[Flow Reference] CAST=NONE; companion/animal reference takes priority: %s",
+                             animal_path.name)
+                    return [animal_path]
+        location_path = location_reference_for_scene(
+            location_bible, *context_texts, scene_index=scene_index
+        )
+        log.info("[Flow Reference] CAST=NONE; throttled location reference=%s",
                  location_path.name if location_path else "none")
         return [location_path] if location_path else []
 
@@ -6773,6 +6855,11 @@ def add_reference_usage_instruction(
 ) -> str:
     """Rebuild only visible characters' text locks and map ordered attachments to distinct identities."""
     base = strip_character_identity_lock_sections(prompt or "")
+    if image_paths and all(Path(path).name.upper().startswith("LOC_") for path in image_paths):
+        marker_pos = base.casefold().find(LOCATION_REFERENCE_PROMPT_MARKER.casefold())
+        if marker_pos >= 0:
+            base = base[:marker_pos].rstrip()
+        return (base + "\n\n" + location_reference_usage_instruction()).strip()
     # A portrait reference/face lock is counterproductive for a tight crop of hands,
     # fabric, tools or an object. Keep the scene prompt literal and avoid adding face cues.
     if _is_detail_only_scene(base) and not image_paths:
@@ -14344,9 +14431,8 @@ class FlowController:
                     # Keep this as the last intro-specific rule at the actual submit boundary.
                     prompt = enforce_flow_intro_silent_visual_policy(prompt)
                 if reference_images:
-                    # Repeat after every rewrite/retry so the final submitted Veo prompt
-                    # cannot fall back to copying the attached reference composition.
-                    prompt = enforce_flow_video_reference_identity_prompt(prompt)
+                    # Character and location assets have mutually exclusive prompt semantics.
+                    prompt = enforce_flow_video_reference_identity_prompt(prompt, reference_images)
             prompt = _sanitize_flow_prompt_composition(prompt)
             self._last_effective_prompt = prompt
             attempt += 1
@@ -25260,7 +25346,7 @@ async def process_project(
                 video_cast_mode = _scene_cast_mode(scene_plan_video)
                 video_references = references_for_scene(
                     character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
-                    location_bible=analysis.get("location_bible", {}),
+                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                 ) if video_cast_mode else []
                 video_prompt = enforce_single_shot_multi_reference_prompt(video_prompt, len(video_references))
                 parallel_jobs.append({
@@ -25330,7 +25416,7 @@ async def process_project(
                     analysis.get("character_bible", {}),
                     f"CAST={cast_mode}" if cast_mode else "",
                     scene_record.get("prompt", ""),
-                    location_bible=analysis.get("location_bible", {}),
+                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                 )
                 if cast_mode == "NONE":
                     generation_prompt = (
@@ -25527,7 +25613,7 @@ async def process_project(
                     video_cast_mode = _scene_cast_mode(scene_plan_video)
                     video_references = references_for_scene(
                         character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
-                        location_bible=analysis.get("location_bible", {}),
+                        location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                     ) if video_cast_mode else []
                     video_prompt = enforce_single_shot_multi_reference_prompt(
                         video_prompt, len(video_references),
@@ -25812,7 +25898,7 @@ async def process_project(
                     analysis.get("character_bible", {}),
                     f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
-                    location_bible=analysis.get("location_bible", {}),
+                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                 )
                 if cast_mode == "NONE":
                     # Do not append the character bible/ref map to an object-only scene.
