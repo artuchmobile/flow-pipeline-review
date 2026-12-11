@@ -149,12 +149,13 @@ def test_proofread_restores_initial_and_internal_short_function_words_without_ti
     ]
     for segments, source_text, expected in cases:
         start, end = segments[0]["start"], segments[0]["end"]
-        corrected, stats = ns["proofread_whisper_segments"](segments, source_text)
+        corrected, stats = ns["proofread_whisper_segments"](segments, source_text, _allow_fragment_merge=False)
         assert corrected[0]["text"] == expected, corrected[0]["text"]
         assert corrected[0]["start"] == start and corrected[0]["end"] == end
         assert stats["token_edits"] >= 1
     first, _stats = ns["proofread_whisper_segments"](
-        [{"start": 0.0, "end": 2.0, "text": "Тёплого сияния..."}], "От тёплого сияния..."
+        [{"start": 0.0, "end": 2.0, "text": "Тёплого сияния..."}], "От тёплого сияния...",
+        _allow_fragment_merge=False,
     )
     assert first[0]["text"].startswith("От тёплого")
     assert not first[0]["text"].startswith("От Тёплого")

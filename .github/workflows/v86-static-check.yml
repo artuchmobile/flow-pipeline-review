@@ -499,7 +499,7 @@ jobs:
               "def build_transition_sfx_event_records", "def select_transition_sfx_assets",
               "def _run_transition_sfx_asset_mix", "def build_media_generation_order",
               "def build_slide_cutin_plan", "cut_in_enabled=bool(cutin_plan.get(\"enabled\"))",
-              "def build_unified_look_filter", "vf = f\"{look_filter},{subtitle_vf}\"",
+              "def build_unified_look_filter", "if burn_subtitles:", "subtitles=filename=",
               "def _estimate_sfx_peak_offset", "peak_offset = _estimate_sfx_peak_offset(asset)",
               "def build_audio_mix_filter", "filter_complex = build_audio_mix_filter(",
               "ambient_path=ambient_path", "transition_sfx_events=sfx_asset_events",
