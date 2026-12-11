@@ -19947,6 +19947,8 @@ def prepare_context_ambient_track(
                 catalog_rows.append(f"{category}/{path.name}:missing")
     catalog_signature = hashlib.sha256("\\n".join(catalog_rows).encode("utf-8")).hexdigest()
     audio_state = state.data.setdefault("audio_mix", {})
+    project_profile = state.data.get("variety_profile", {}) if isinstance(state.data.get("variety_profile"), dict) else {}
+    ambient_gain_db = min(-14.5, max(-16.5, float(project_profile.get("ambient_gain_db", -15.5))))
     channel_id = str(state.data.get("channel_id", "") or "")
     recent_ambient_order = channel_history_recent_asset_order(
         channel_id, "used_ambients", CHANNEL_HISTORY_AUDIO_COOLDOWN,
@@ -20016,7 +20018,7 @@ def prepare_context_ambient_track(
         "context_ambient_output": str(output_path),
         "context_ambient_catalog_signature": catalog_signature,
         "context_ambient_version": CONTEXT_AMBIENT_VERSION,
-        "context_ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
+        "context_ambient_gain_db": ambient_gain_db,
     })
     audio_state.pop("context_ambient_skipped", None)
     state.save()
@@ -20068,7 +20070,7 @@ def prepare_context_ambient_track(
         os.replace(temp_path, output_path)
         log.info(
             "[Ambient] Ready | category=%s | file=%s | gain=%.1fdB | duration=%.3fs | loops=%s",
-            category, selected_file.name, CONTEXT_AMBIENT_GAIN_DB, actual, input_count,
+            category, selected_file.name, ambient_gain_db, actual, input_count,
         )
         return output_path
     except Exception as exc:
@@ -20354,6 +20356,8 @@ def _prepare_ambient_macro_track(
     if not blocks:
         return None
     audio_state = state.data.setdefault("audio_mix", {})
+    project_profile = state.data.get("variety_profile", {}) if isinstance(state.data.get("variety_profile"), dict) else {}
+    ambient_gain_db = min(-14.5, max(-16.5, float(project_profile.get("ambient_gain_db", -15.5))))
     input_signature = hashlib.sha256(json.dumps({
         "blocks": blocks, "duration": round(float(target_duration), 3),
         "categories": sorted(name for name, files in categories.items() if files),
@@ -20406,7 +20410,7 @@ def _prepare_ambient_macro_track(
         "context_ambient_output": str(output_path),
         "context_ambient_catalog_signature": catalog_signature,
         "context_ambient_version": CONTEXT_AMBIENT_VERSION,
-        "context_ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
+        "context_ambient_gain_db": ambient_gain_db,
         "context_ambient_macro_acts": resolved,
         "context_ambient_macro_input_signature": input_signature,
         "context_ambient_macro_signature": plan_signature,
@@ -20508,7 +20512,7 @@ def _prepare_ambient_macro_track(
     ))
     log.info(
         "[Ambient] Macro-acts ready | gain=%.1fdB | xfade=%.1fs | duration=%.3fs | acts=%s",
-        CONTEXT_AMBIENT_GAIN_DB, AMBIENT_ACT_XFADE_SEC, actual, len(resolved),
+        ambient_gain_db, AMBIENT_ACT_XFADE_SEC, actual, len(resolved),
     )
     return output_path
 
@@ -21840,10 +21844,12 @@ def build_audio_mix_filter(
         music_input_index: int | None = None,
         ambient_input_index: int | None = None,
         music_gain: float = 0.20,
+        ambient_gain_db: float | None = None,
 ) -> str:
     """Build the finite voice-led FFmpeg filter graph used by the final audio mix."""
     duration_value = max(0.001, float(duration))
     duration_text = f"{duration_value:.6f}"
+    resolved_ambient_gain_db = float(CONTEXT_AMBIENT_GAIN_DB if ambient_gain_db is None else ambient_gain_db)
     chains: list[str] = []
     mix_labels: list[str] = []
     if ambient_input_index is not None:
@@ -21855,7 +21861,7 @@ def build_audio_mix_filter(
             f"[{int(ambient_input_index)}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"atrim=duration={duration_text},asetpts=PTS-STARTPTS,"
             "highpass=f=65,lowpass=f=4200,equalizer=f=2000:t=q:w=1.2:g=-3.5,"
-            f"volume={float(CONTEXT_AMBIENT_GAIN_DB):.2f}dB[ambient_preduck]"
+            f"volume={resolved_ambient_gain_db:.2f}dB[ambient_preduck]"
         )
         chains.append(
             "[ambient_preduck][voice_sidechain]"
@@ -21907,6 +21913,7 @@ def add_audio_to_video(
         micro_sfx_times: list[float] | None = None,
         ambient_path: Path | None = None,
         transition_sfx_events: list[dict[str, Any]] | None = None,
+        ambient_gain_db: float | None = None,
 ) -> bool:
     """Mix narration, intro ambience, optional music and context ambience on the exact video clock."""
     video_duration = get_duration(video_path)
@@ -21937,10 +21944,11 @@ def add_audio_to_video(
         next_input += 1
 
     music_gain = round(random.uniform(*MUSIC_VOLUME_RANGE), 3) if music_input is not None else 0.20
+    resolved_ambient_gain_db = float(CONTEXT_AMBIENT_GAIN_DB if ambient_gain_db is None else ambient_gain_db)
     filter_complex = build_audio_mix_filter(
         float(video_duration), voice_gain, has_source_audio,
         music_input_index=music_input, ambient_input_index=ambient_input,
-        music_gain=music_gain,
+        music_gain=music_gain, ambient_gain_db=resolved_ambient_gain_db,
     )
     command = input_args + [
         "-filter_complex", filter_complex,
@@ -21960,7 +21968,7 @@ def add_audio_to_video(
         log.info(
             "[Ambient] EQ=65Hz-4.2kHz, 2kHz=-3.5dB, gain=%.1fdB; "
             "sidechaincompress threshold=0.02 ratio=2.5 attack=100ms release=700ms",
-            CONTEXT_AMBIENT_GAIN_DB,
+            resolved_ambient_gain_db,
         )
     try:
         temp.unlink(missing_ok=True)
@@ -22096,7 +22104,10 @@ def _stage_subtitle_file_for_ffmpeg(subtitle_file: Path) -> Path:
     raise RuntimeError(f"Не удалось создать временную копию ASS без апострофов: {last_error}")
 
 
-def build_unified_look_filter(visual_style_id: str | None = None) -> str:
+def build_unified_look_filter(
+        visual_style_id: str | None = None,
+        variety_profile: dict[str, Any] | None = None,
+) -> str:
     """Return one subtle style-aware finishing filter, deliberately placed before ASS subtitles."""
     if not ENABLE_UNIFIED_LOOK_PASS:
         return ""
@@ -22105,7 +22116,7 @@ def build_unified_look_filter(visual_style_id: str | None = None) -> str:
         return "eq=contrast=1.015:saturation=1.0"
     if style != "realistic":
         return "eq=contrast=1.02:saturation=0.98,noise=alls=3:allf=t+u"
-    profile = globals().get("ACTIVE_VARIETY_PROFILE", {})
+    profile = variety_profile if isinstance(variety_profile, dict) else globals().get("ACTIVE_VARIETY_PROFILE", {})
     if not isinstance(profile, dict):
         profile = {}
     look = profile.get("look_pass", {}) if isinstance(profile.get("look_pass", {}), dict) else {}
@@ -22123,6 +22134,7 @@ def add_subtitles_to_video(
         chapter_cards: list[dict[str, Any]] | None = None,
         visual_style_id: str = "realistic",
         callout_cards: list[dict[str, Any]] | None = None,
+        variety_profile: dict[str, Any] | None = None,
 ) -> Path | None:
     """Burn captions into the video. A silent copy is never treated as a subtitle success."""
     ensure_directory(output_dir)
@@ -22157,7 +22169,7 @@ def add_subtitles_to_video(
             "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
         )
         subtitle_vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
-        look_filter = build_unified_look_filter(visual_style_id)
+        look_filter = build_unified_look_filter(visual_style_id, variety_profile=variety_profile)
         vf = f"{look_filter},{subtitle_vf}" if look_filter else subtitle_vf
         usable_callouts = [
             card for card in (callout_cards or [])
@@ -24866,7 +24878,7 @@ async def process_project(
         )
 
     global ACTIVE_VISUAL_STYLE_ID, _DEPTH_MODEL, _DEPTH_TRANSFORM, _DEPTH_DEVICE
-    global ACTIVE_CHANNEL_HISTORY_ID, ACTIVE_VARIETY_PROFILE, CONTEXT_AMBIENT_GAIN_DB
+    global ACTIVE_CHANNEL_HISTORY_ID
     state = ProjectState(folder)
     manager.current_project_state = state
     channel_id = resolve_channel_history_id(channel_name, state.data)
@@ -25091,8 +25103,6 @@ async def process_project(
     state.data["channel_name"] = str(channel_name or "")
     state.data["narration_language"] = project_lang
     variety_profile = initialize_channel_variety_profile(state, channel_id, folder.name, story_source_sha256)
-    ACTIVE_VARIETY_PROFILE = dict(variety_profile)
-    CONTEXT_AMBIENT_GAIN_DB = float(variety_profile.get("ambient_gain_db", -15.5))
     saved_cue = str(state.data.get("thumbnail_cue", "") or "")
     if saved_cue and state.data.get("thumbnail_cue_script_sha256") == story_source_sha256:
         thumbnail_cue = saved_cue
@@ -25661,7 +25671,7 @@ async def process_project(
             "ambient_output": Path(str(ambient_path)).name if ambient_path else "",
             "ambient_macro_acts": ambient_state.get("context_ambient_macro_acts", []),
             "ambient_macro_enabled": bool(ENABLE_AMBIENT_MACRO_ACTS),
-            "ambient_gain_db": float(CONTEXT_AMBIENT_GAIN_DB),
+            "ambient_gain_db": float(variety_profile.get("ambient_gain_db", -15.5)),
             "variety_profile": variety_profile,
         }
         callout_input_signature = programmatic_callout_input_signature(
@@ -27244,6 +27254,7 @@ async def process_project(
                     micro_sfx_times=sfx_events,
                     ambient_path=ambient_path,
                     transition_sfx_events=sfx_asset_events,
+                    ambient_gain_db=float(variety_profile.get("ambient_gain_db", -15.5)),
             ):
                 raise RuntimeError("Audio mix failed")
 
@@ -27415,6 +27426,7 @@ async def process_project(
                 chapter_cards=chapter_plan,
                 visual_style_id=project_style,
                 callout_cards=callout_cards,
+                variety_profile=variety_profile,
             )
             if rendered is None or not is_valid_video(final_path):
                 state.data["final"]["done"] = False

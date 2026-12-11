@@ -267,6 +267,35 @@ def test_variety_profile_is_bounded_deterministic_and_resume_stable():
     assert state.saves == saves == 1
 
 
+
+def test_variety_profile_is_scoped_to_each_project_without_shared_mutable_globals():
+    functions = FUNCTIONS
+    for function_name, argument in (
+        ("build_unified_look_filter", "variety_profile"),
+        ("add_subtitles_to_video", "variety_profile"),
+        ("build_audio_mix_filter", "ambient_gain_db"),
+        ("add_audio_to_video", "ambient_gain_db"),
+    ):
+        node = functions[function_name]
+        argument_names = {arg.arg for arg in node.args.args + node.args.kwonlyargs}
+        assert argument in argument_names, (function_name, argument)
+
+    process = functions["process_project"]
+    calls = [
+        node for node in ast.walk(process)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    subtitle_calls = [node for node in calls if node.func.id == "add_subtitles_to_video"]
+    audio_calls = [node for node in calls if node.func.id == "add_audio_to_video"]
+    assert subtitle_calls and any(
+        any(item.arg == "variety_profile" for item in call.keywords) for call in subtitle_calls
+    )
+    assert audio_calls and any(
+        any(item.arg == "ambient_gain_db" for item in call.keywords) for call in audio_calls
+    )
+    assert "ACTIVE_VARIETY_PROFILE = dict(variety_profile)" not in SOURCE
+    assert "CONTEXT_AMBIENT_GAIN_DB = float(variety_profile" not in SOURCE
+
 def test_story_overlap_is_a_warning_and_never_raises_a_blocking_result():
     logger = CaptureLog()
     ns = namespace(
@@ -299,6 +328,7 @@ def main():
     test_ambient_and_transition_sfx_rotation_obey_channel_cooldown()
     test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_cues()
     test_variety_profile_is_bounded_deterministic_and_resume_stable()
+    test_variety_profile_is_scoped_to_each_project_without_shared_mutable_globals()
     test_story_overlap_is_a_warning_and_never_raises_a_blocking_result()
     print("V88.3 channel memory, anti-template, thumbnail, audio rotation and variety regressions: PASS")
 
