@@ -1,4 +1,4 @@
-name: V88.2.1 location, word-sync and visual-safety regressions
+name: V88.3.2 hardsub-wiring plus retained location, word-sync and visual-safety regressions
 on:
   push:
     branches:

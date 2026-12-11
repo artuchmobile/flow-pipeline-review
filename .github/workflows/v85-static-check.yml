@@ -1,4 +1,4 @@
-name: V85 + V88.2.1 Python 3.12 validation
+name: V88.3.2 retained V85 + V88.2.1 Python 3.12 validation
 on:
   push:
     branches:
@@ -132,6 +132,7 @@ jobs:
               'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"',
               'PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"',
               'PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"',
+              'PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"',
           ))
           assert "SLIDE_MAX_DUR = 9.5" in source
           for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",

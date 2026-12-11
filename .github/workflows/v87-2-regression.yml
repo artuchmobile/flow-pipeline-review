@@ -1,4 +1,4 @@
-name: V87.5 Python 3.12 regression checks
+name: V88.3.2 retained V87.5 Python 3.12 regression checks
 on:
   push:
     branches:
