@@ -131,7 +131,6 @@ def test_ambient_and_transition_sfx_rotation_obey_channel_cooldown():
         "atomic_write_json", "safe_channel_history_filename", "channel_history_file_path",
         "load_channel_history", "append_channel_history_record", "channel_history_recent_asset_order",
         "_audio_rotation_candidates", "_ambient_asset_for_category", "select_transition_sfx_assets",
-        "get_duration", "_estimate_sfx_peak_offset",
         CHANNEL_HISTORY_AUDIO_COOLDOWN=4,
         get_duration=lambda path: 1.2,
         _estimate_sfx_peak_offset=lambda path: 0.12,
