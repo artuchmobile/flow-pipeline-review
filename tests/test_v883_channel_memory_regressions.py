@@ -114,8 +114,8 @@ def test_ambient_and_transition_sfx_rotation_obey_channel_cooldown():
         "_audio_rotation_candidates", "_ambient_asset_for_category", "select_transition_sfx_assets",
         "get_duration", "_estimate_sfx_peak_offset",
         CHANNEL_HISTORY_AUDIO_COOLDOWN=4,
-        "get_duration": lambda path: 1.2,
-        "_estimate_sfx_peak_offset": lambda path: 0.12,
+        get_duration=lambda path: 1.2,
+        _estimate_sfx_peak_offset=lambda path: 0.12,
     )
     with tempfile.TemporaryDirectory(prefix="v883-rotation-") as directory:
         root = Path(directory)
