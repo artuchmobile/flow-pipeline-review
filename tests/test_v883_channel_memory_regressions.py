@@ -233,10 +233,6 @@ def test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_
     requests = []
     thumb_ns = namespace(
         "get_thumbnail_hero_emotion_prompt", "get_thumbnail_dramatic_scene_prompt",
-        "_call_thumbnail_prompt_with_retries",
-        "visual_style_description", "visual_style_rules",
-        "apply_minor_full_clothing_guard", "apply_visible_text_language_rule",
-        "apply_youtube_content_safety_rules", "append_selected_visual_style",
         _call_thumbnail_prompt_with_retries=lambda request, fallback, label: requests.append((label, request)) or "Generated thumbnail prompt",
         visual_style_description=lambda *_args, **_kwargs: "realistic documentary",
         visual_style_rules=lambda *_args, **_kwargs: "no lettering",
