@@ -202,8 +202,8 @@ def test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_
         "channel_history_prompt_context", "build_youtube_description_prompt",
         "generate_story_title_seed",
         CHANNEL_HISTORY_PROMPT_WINDOW=10,
-        "call_text_api": lambda prompt: prompt_capture.append(prompt) or "The New Story",
-        "clean_title_candidate": lambda value, max_chars=100: str(value)[:max_chars],
+        call_text_api=lambda prompt: prompt_capture.append(prompt) or "The New Story",
+        clean_title_candidate=lambda value, max_chars=100: str(value)[:max_chars],
     )
     prompt_capture = []
     title_ns = text_ns
@@ -238,13 +238,13 @@ def test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_
         "visual_style_description", "visual_style_rules",
         "apply_minor_full_clothing_guard", "apply_visible_text_language_rule",
         "apply_youtube_content_safety_rules", "append_selected_visual_style",
-        "_call_thumbnail_prompt_with_retries": lambda request, fallback, label: requests.append((label, request)) or "Generated thumbnail prompt",
-        "visual_style_description": lambda *_args, **_kwargs: "realistic documentary",
-        "visual_style_rules": lambda *_args, **_kwargs: "no lettering",
-        "apply_minor_full_clothing_guard": lambda prompt, *_args, **_kwargs: prompt,
-        "apply_visible_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
-        "apply_youtube_content_safety_rules": lambda prompt, *_args, **_kwargs: prompt,
-        "append_selected_visual_style": lambda prompt, *_args, **_kwargs: prompt,
+        _call_thumbnail_prompt_with_retries=lambda request, fallback, label: requests.append((label, request)) or "Generated thumbnail prompt",
+        visual_style_description=lambda *_args, **_kwargs: "realistic documentary",
+        visual_style_rules=lambda *_args, **_kwargs: "no lettering",
+        apply_minor_full_clothing_guard=lambda prompt, *_args, **_kwargs: prompt,
+        apply_visible_text_language_rule=lambda prompt, *_args, **_kwargs: prompt,
+        apply_youtube_content_safety_rules=lambda prompt, *_args, **_kwargs: prompt,
+        append_selected_visual_style=lambda prompt, *_args, **_kwargs: prompt,
     )
     bible = {"characters": [{"name": "Mateo", "narrative_role": "protagonist"}]}
     thumb_ns["get_thumbnail_hero_emotion_prompt"]("Mateo finds a sealed archive.", "The Archive", "en", bible, cue)
