@@ -22105,7 +22105,9 @@ def build_unified_look_filter(visual_style_id: str | None = None) -> str:
         return "eq=contrast=1.015:saturation=1.0"
     if style != "realistic":
         return "eq=contrast=1.02:saturation=0.98,noise=alls=3:allf=t+u"
-    profile = ACTIVE_VARIETY_PROFILE if isinstance(ACTIVE_VARIETY_PROFILE, dict) else {}
+    profile = globals().get("ACTIVE_VARIETY_PROFILE", {})
+    if not isinstance(profile, dict):
+        profile = {}
     look = profile.get("look_pass", {}) if isinstance(profile.get("look_pass", {}), dict) else {}
     contrast = min(1.04, max(1.01, float(look.get("contrast", 1.02))))
     saturation = min(1.00, max(0.96, float(look.get("saturation", 0.98))))
