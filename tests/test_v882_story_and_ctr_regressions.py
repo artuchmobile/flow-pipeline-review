@@ -1017,7 +1017,8 @@ def test_v8824_callouts_opt_in_skips_llm_and_enabled_path_calls_it():
 
 def test_v8824_location_images_default_off_keeps_text_lock_and_animal_reference():
     assert "ENABLE_LOCATION_IMAGE_REFERENCES = False" in SOURCE
-    assert "V88.2.1 LOCATION LOCK:" in _function_source("apply_location_prompt_lock")
+    assert 'LOCATION_PROMPT_LOCK_MARKER = "V88.2.1 LOCATION LOCK:"' in SOURCE
+    assert "LOCATION_PROMPT_LOCK_MARKER" in _function_source("apply_location_prompt_lock")
 
     class State:
         project_folder = Path(".")
