@@ -105,7 +105,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-11-V88.3-CHANNEL-MEMORY-AUDIO-ROTATION-VARIETY"
+PIPELINE_VERSION = "2026-12-11-V88.3.1-SUBS-GUI-SRT-PROOFREAD-CALLOUTS-LOGFIX"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -701,7 +701,7 @@ UNIFIED_LOOK_PASS_VERSION = "lookpass-before-ass-style-aware-v1"
 
 # Stage 4 documentary chapter cards and restrained transition micro-SFX.
 # Micro-SFX are deliberately quiet and only mixed when background music is OFF.
-STAGE4_VERSION = "2026-12-10-stage4-callouts-opt-in-v88.2.4"
+STAGE4_VERSION = "2026-12-11-stage4-hardsub-gui-srt-v88.3.1"
 ENABLE_CHAPTER_TITLE_CARDS = False
 ENABLE_MICRO_SFX = True
 MICRO_SFX_GAIN = 0.035  # linear gain (~-29 dB), intentionally far below narration
@@ -4775,6 +4775,10 @@ def _sync_whisper_result_word_objects(result_segments: list[Any], corrected_segm
         if index >= len(corrected_segments):
             break
         corrected_words = corrected_segments[index].get("words")
+        try:
+            result_segment.text = str(corrected_segments[index].get("text", "") or "")
+        except Exception:
+            pass
         if not isinstance(corrected_words, list):
             continue
         original_words = list(getattr(result_segment, "words", None) or [])
@@ -4902,7 +4906,81 @@ def proofread_whisper_segments(
             )
         changed_segments.add(segment_index)
 
+    source_text_value = str(source_text or "")
+    source_matches = list(token_pattern.finditer(source_text_value))
+    short_function_words = {
+        "а", "и", "о", "в", "к", "с", "у", "от", "до", "на", "по", "из", "за",
+        "но", "не", "ни", "вы", "мы", "он", "она", "оно", "то", "же", "ли",
+        "во", "со", "ко", "я", "ты", "его", "её", "ее", "им", "их", "ей",
+        "a", "i", "am", "an", "as", "at", "be", "by", "do", "if", "in", "is",
+        "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we",
+        "he", "she", "the", "and", "but", "for", "nor", "not", "you",
+        "el", "la", "lo", "le", "de", "y", "en", "un", "una", "que", "por",
+        "con", "del", "al", "se", "su", "mi", "tu", "yo", "él", "me", "te",
+        "i", "w", "z", "do", "od", "na", "za", "po", "o", "u", "że",
+        "nie", "się", "to", "we", "ze", "go", "jej", "ich", "nam", "was",
+    }
+
     for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == "delete" and 1 <= i2 - i1 <= 2 and j1 == j2:
+            missing = source_tokens[i1:i2]
+            is_function_gap = bool(missing) and all(
+                len(norm) <= 3 and norm in short_function_words for norm, _raw in missing
+            )
+            if is_function_gap and j1 < len(whisper_tokens):
+                right_anchor = whisper_tokens[j1]
+                right_matches_source = (
+                    i2 < len(source_tokens)
+                    and source_tokens[i2][0] == right_anchor["norm"]
+                )
+                left_matches_source = (
+                    i1 > 0 and j1 > 0
+                    and source_tokens[i1 - 1][0] == whisper_tokens[j1 - 1]["norm"]
+                )
+                same_segment = (
+                    left_matches_source
+                    and int(whisper_tokens[j1 - 1]["segment"]) == int(right_anchor["segment"])
+                )
+                internal_gap = bool(left_matches_source and right_matches_source and same_segment)
+
+                source_prefix = (
+                    source_text_value[:source_matches[i1].start()]
+                    if i1 < len(source_matches) else ""
+                )
+                at_source_sentence_start = (
+                    not source_prefix.strip()
+                    or re.search(r"""[.!?…]["'»”’)\]]*\s*$""", source_prefix) is not None
+                )
+                segment_prefix = seg_joined_texts[int(right_anchor["segment"])][:int(right_anchor["start"])]
+                segment_prefix_without_opening_quotes = re.sub(
+                    r"""^[\s"'«“([{]+""", "", segment_prefix
+                )
+                at_segment_start = not segment_prefix_without_opening_quotes.strip()
+                sentence_boundary_gap = bool(
+                    right_matches_source and not left_matches_source
+                    and at_source_sentence_start and at_segment_start
+                )
+
+                if internal_gap or sentence_boundary_gap:
+                    inserted = " ".join(raw for _norm, raw in missing) + " "
+                    if right_anchor["word_index"] is not None:
+                        word_edits.setdefault(
+                            (int(right_anchor["segment"]), int(right_anchor["word_index"])), []
+                        ).append((int(right_anchor["w_start"]), int(right_anchor["w_start"]), inserted))
+                    else:
+                        text_edits.setdefault(int(right_anchor["segment"]), []).append(
+                            (int(right_anchor["start"]), int(right_anchor["start"]), inserted)
+                        )
+                    changed_segments.add(int(right_anchor["segment"]))
+                    token_edits += len(missing)
+
+                    source_anchor_raw = source_tokens[i2][1] if i2 < len(source_tokens) else ""
+                    if (
+                        source_anchor_raw and source_anchor_raw.islower()
+                        and str(right_anchor["raw"][:1]).isupper()
+                    ):
+                        _add_edit(right_anchor, source_anchor_raw)
+                        token_edits += 1
         if tag == "equal":
             for source_index, whisper_index in zip(range(i1, i2), range(j1, j2)):
                 src_raw = source_tokens[source_index][1]
@@ -5072,6 +5150,51 @@ def proofread_whisper_segments(
                     segment[boundary] = segments[segment_index][boundary]
 
     return corrected, {"segments_changed": len(changed_segments), "token_edits": token_edits}
+
+def _srt_timestamp(seconds: float) -> str:
+    """Format non-negative seconds as an SRT HH:MM:SS,mmm timestamp."""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    hours, remainder = divmod(total_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{milliseconds:03d}"
+
+
+def export_external_srt(segments: list[dict[str, Any]], output_path: Path) -> Path:
+    """Write corrected Whisper segments as UTF-8 (no BOM) SubRip cues."""
+    output_path = Path(output_path)
+    ensure_directory(output_path.parent)
+    cues: list[str] = []
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        try:
+            start = float(segment.get("start", 0.0) or 0.0)
+            end = float(segment.get("end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            continue
+        text_value = str(segment.get("text", "") or "")
+        if not text_value.strip() and isinstance(segment.get("words"), list):
+            text_value = "".join(
+                str(word.get("word", "") or "")
+                for word in segment["words"] if isinstance(word, dict)
+            )
+        text_value = text_value.replace("\r\n", "\n").replace("\r", "\n").strip()
+        text_value = re.sub(r"[ \t]+", " ", text_value)
+        if not text_value:
+            continue
+        cue_number = len(cues) + 1
+        cues.append(
+            f"{cue_number}\n{_srt_timestamp(start)} --> {_srt_timestamp(end)}\n{text_value}"
+        )
+    if not cues:
+        raise ValueError("Whisper produced no valid non-empty subtitle segments for SRT export.")
+    with output_path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n\n".join(cues) + "\n")
+    return output_path
+
 
 def transcribe_audio(
         audio_file: Path,
@@ -11955,7 +12078,7 @@ class FlowController:
             except Exception as exc:
                 last_error = exc
                 log.warning(
-                    "[Flow Connect] Навигация Flow ещё не завершилась (%s/%s): %s. "
+                    "[Flow Connect] Навигация Flow ещё не завершилась (%s/%s): %s: %s. "
                     "Проверяю, не успела ли страница всё-таки открыться.",
                     attempt, FLOW_PAGE_NAVIGATION_ATTEMPTS, type(exc).__name__, str(exc)[:180],
                 )
@@ -16501,7 +16624,10 @@ class ProjectState:
                 "title": "",
                 "video": "",
                 "subtitles": "",
+                "external_srt": "",
                 "subtitles_burned": False,
+                # Legacy completed projects historically had burned-in subtitles.
+                "burn_subtitles_enabled": True,
                 "done": False,
             },
             "thumbnails": [],
@@ -20591,7 +20717,9 @@ _CALLOUT_ABBREVIATION_GROUPS = (
 
 
 def _callout_token_matches(expected: str, spoken: str) -> bool:
-    a, b = str(expected or "").casefold(), str(spoken or "").casefold()
+    # ё/е plus a shared stem of at least four characters tolerates grammatical inflection.
+    a = str(expected or "").casefold().replace("ё", "е")
+    b = str(spoken or "").casefold().replace("ё", "е")
     if not a or not b:
         return False
     if a == b:
@@ -20694,6 +20822,7 @@ def plan_programmatic_callouts(
             "сталинград", "волгоград", "москва", "киев", "берлин", "варшава", "jastarnia",
             "мексика", "mexico", "méxico", "россия", "германия", "швеция", "польша",
             "марианская", "сахара", "амазонка", "атлантический", "тихий", "восточный",
+            "соединенные", "соединённые", "штаты", "antarktida", "antarctica", "antártida",
         }
         geo_prepositions = {
             "в", "во", "из", "на", "к", "ко", "от", "около", "над", "под", "между",
@@ -20728,7 +20857,7 @@ Output language MUST be {language}; do not translate names, dates, places, figur
 Only use information explicitly spoken in the timestamped transcript. Never infer, calculate, embellish or invent a fact. Do not duplicate normal subtitles.
 Allowed type: date, stat, location ONLY. Never emit chapter, quote_fact, slogan, theme, ordinary narration, description or a reworded subtitle.
 JSON fields: type, title, subtitle (optional), start_sec, duration_sec.
-title: 1-4 concise words. A stat MUST contain an explicit Arabic digit; a date MUST contain a specific year or century; a location MUST be a proper geographic name actually spoken in Whisper with proper-name capitalization or a geographic preposition. subtitle: optional, 2-4 words maximum, only a complete concise factual fragment supported by nearby speech.
+title: 1-4 concise words. For EVERY card title/header (location, date and stat), use the nominative/dictionary form (lemma) in Russian and other inflected languages; never copy an oblique case from the transcript. Examples: "Соединённые Штаты" (not "Соединённых Штатах"), "Мексика" (not "Мексике"), "Антарктида"; use a standard nominative country/place name or established abbreviation. Ground nominative title words against spoken inflected forms by their shared lexical stem (at least four initial letters), so spoken "в Соединённых Штатах" supports title "Соединённые Штаты". A stat MUST contain an explicit Arabic digit; a date MUST contain a specific year or century; a location MUST be a proper geographic name actually spoken in Whisper with proper-name capitalization or a geographic preposition. subtitle: optional, 2-4 words maximum, only a complete concise factual fragment supported by nearby speech.
 start_sec must point to the actual mention. duration_sec is normally 3.0-4.2.
 For descriptive, philosophical, nature/science or explanatory narration with no explicit digits, specific year/century or verified geographic proper name, the correct expected result is STRICTLY {{"cards": []}} (zero cards). Never turn a poetic phrase or normal subtitle into a card.
 Return JSON only: {{"cards":[...]}}. Prefer fewer cards; an empty list is correct.
@@ -21048,7 +21177,8 @@ def build_programmatic_callout_filter_graph(
             f"eof_action=pass:repeatlast=0:shortest=0[{overlay_label}]"
         )
         prior = overlay_label
-    parts.append(f"[{prior}]{subtitle_filter}[v]")
+    # Hardsub is an optional final layer; retain the look pass and every timed PNG card.
+    parts.append(f"[{prior}]{subtitle_filter}[v]" if subtitle_filter else f"[{prior}]null[v]")
     return ";".join(parts)
 
 
@@ -22145,16 +22275,19 @@ def add_subtitles_to_video(
         visual_style_id: str = "realistic",
         callout_cards: list[dict[str, Any]] | None = None,
         variety_profile: dict[str, Any] | None = None,
+        burn_subtitles: bool = False,
 ) -> Path | None:
-    """Burn captions into the video. A silent copy is never treated as a subtitle success."""
+    """Render the final video with optional burned-in captions and retained overlays."""
     ensure_directory(output_dir)
     output = output_dir / f"{video_name}.mp4"
     if not is_valid_video(video_path):
         log.error("[Subtitles] Исходное видео не прошло проверку: %s", video_path)
         return None
-    if not subtitle_file.is_file() or subtitle_file.stat().st_size < 20:
+    if burn_subtitles and (not subtitle_file.is_file() or subtitle_file.stat().st_size < 20):
         log.error("[Subtitles] Файл субтитров отсутствует/пустой: %s", subtitle_file)
         return None
+    if not burn_subtitles:
+        log.info("[Subtitles] Hardsub disabled in GUI settings; exporting clean video without burned-in subtitles.")
 
     temp_output = output_dir / f"{video_name}.subtitles_burn.tmp.mp4"
     ffmpeg_log = output_dir / f".{video_name}.subtitle_burn.log"
@@ -22168,19 +22301,21 @@ def add_subtitles_to_video(
     chapter_ass_path: Path | None = None
     failures: list[str] = []
     try:
-        staged_subtitle = _stage_subtitle_file_for_ffmpeg(subtitle_file)
-        subtitle_ref = _ffmpeg_filter_quote(str(staged_subtitle.resolve()))
-        margin = SUBTITLE_MARGIN_V
-        font_size = SUBTITLE_FONT_SIZE
-        style = (
-            "FontName=Roboto Condensed Black,"
-            f"FontSize={font_size},MaxLines=2,WrapStyle=0,MarginV={margin},"
-            "PrimaryColour=&H00FFFFFF,OutlineColour=&HCC101010,BackColour=&H50000000,"
-            "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
-        )
-        subtitle_vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
+        subtitle_vf = ""
+        if burn_subtitles:
+            staged_subtitle = _stage_subtitle_file_for_ffmpeg(subtitle_file)
+            subtitle_ref = _ffmpeg_filter_quote(str(staged_subtitle.resolve()))
+            margin = SUBTITLE_MARGIN_V
+            font_size = SUBTITLE_FONT_SIZE
+            style = (
+                "FontName=Roboto Condensed Black,"
+                f"FontSize={font_size},MaxLines=2,WrapStyle=0,MarginV={margin},"
+                "PrimaryColour=&H00FFFFFF,OutlineColour=&HCC101010,BackColour=&H50000000,"
+                "BorderStyle=1,Outline=2,Shadow=1,Bold=0"
+            )
+            subtitle_vf = f"subtitles=filename={subtitle_ref}:force_style='{style}'"
         look_filter = build_unified_look_filter(visual_style_id, variety_profile=variety_profile)
-        vf = f"{look_filter},{subtitle_vf}" if look_filter else subtitle_vf
+        vf = ",".join(item for item in (look_filter, subtitle_vf) if item) or "null"
         usable_callouts = [
             card for card in (callout_cards or [])
             if str(card.get("png_path", "")).strip() and Path(str(card["png_path"])).is_file()
@@ -22196,7 +22331,8 @@ def add_subtitles_to_video(
             )
         log.info(
             "[Unified Look Pass] enabled=%s | style=%s | before_ass=%s | filter=%s",
-            ENABLE_UNIFIED_LOOK_PASS, normalize_visual_style(visual_style_id), True, look_filter or "OFF",
+            ENABLE_UNIFIED_LOOK_PASS, normalize_visual_style(visual_style_id), bool(burn_subtitles),
+            look_filter or "OFF",
         )
         if False and chapter_cards:
             chapter_ass_path = output_dir / f".{video_name}.chapter_cards.ass"
@@ -22253,7 +22389,7 @@ def add_subtitles_to_video(
                         ffmpeg_log.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    log.info("✅ [Subtitles] Субтитры записаны в видео (%s): %s", strategy_name, output.name)
+                    log.info("[Subtitles] Final video rendered (%s, hardsub=%s): %s", strategy_name, bool(burn_subtitles), output.name)
                     return output
                 detail = (result.stderr or result.stdout or f"returncode={result.returncode}")[-3500:]
                 failures.append(f"{strategy_name}: {detail}")
@@ -24546,7 +24682,12 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
                 log.warning("[Provenance] Не удалось сохранить отчёт в state.json: %s", state_exc)
         final = data.get("final", {}) if isinstance(data, dict) else {}
         thumbs = data.get("thumbnails", []) if isinstance(data, dict) else []
-        if not final.get("done") or not final.get("subtitles_burned"):
+        hardsub_required = bool(final.get("burn_subtitles_enabled", True))
+        if not final.get("done") or (hardsub_required and not final.get("subtitles_burned")):
+            return False
+        external_srt_value = str(final.get("external_srt", "") or "").strip()
+        external_srt_path = Path(external_srt_value) if external_srt_value else final_path.with_suffix(".srt")
+        if not external_srt_path.is_file() or external_srt_path.stat().st_size <= 0:
             return False
         recorded_final = str(final.get("video", "") or "").strip()
         if not recorded_final:
@@ -24596,8 +24737,9 @@ def final_delivery_outputs_ready(folder: Path, final_path: Path) -> bool:
             return False
         # Final video, delivered story text, and images must live outside source folder.
         folder_resolved = folder.resolve()
-        required = [final_path.resolve(), story_text_path.resolve()] + [Path(str(t.get("path", ""))).resolve() for t in
-                                                                        thumbs]
+        required = [final_path.resolve(), external_srt_path.resolve(), story_text_path.resolve()] + [
+            Path(str(t.get("path", ""))).resolve() for t in thumbs
+        ]
         if original_copy:
             required.append(Path(original_copy).resolve())
         if any(p == folder_resolved or folder_resolved in p.parents for p in required):
@@ -25665,7 +25807,8 @@ async def process_project(
             "chapters": chapter_plan,
             "visual_style": project_style,
             "callouts_enabled": bool(CALLOUTS_GUI_ENABLED),
-            "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS),
+            "burn_subtitles_enabled": bool(burn_subtitles),
+            "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS)
             "sfx_events": sfx_events,
             "sfx_enabled": bool(ENABLE_MICRO_SFX),
             "sfx_gain": float(MICRO_SFX_GAIN),
@@ -27425,28 +27568,36 @@ async def process_project(
             except Exception as exc:
                 log.warning("[Titles] Не удалось архивировать старый MP4 с совпавшим именем: %s", exc)
 
-        subtitles_burned = bool(
-            state.data["final"].get("subtitles_burned", False) and state.data["final"].get("done", False))
-        if not is_valid_video(final_path) or not subtitles_burned:
+        final_delivery_state = state.data.setdefault("final", {})
+        prior_burn_choice = bool(final_delivery_state.get("burn_subtitles_enabled", True))
+        final_matches_settings = (
+            is_valid_video(final_path)
+            and bool(final_delivery_state.get("done", False))
+            and prior_burn_choice == bool(burn_subtitles)
+            and (not burn_subtitles or bool(final_delivery_state.get("subtitles_burned", False)))
+        )
+        if not final_matches_settings:
             rendered = add_subtitles_to_video(
-                with_audio,
-                subtitle_path,
-                final_render_dir,
-                final_name,
-                chapter_cards=chapter_plan,
-                visual_style_id=project_style,
-                callout_cards=callout_cards,
-                variety_profile=variety_profile,
+                with_audio, subtitle_path, final_render_dir, final_name,
+                chapter_cards=chapter_plan, visual_style_id=project_style,
+                callout_cards=callout_cards, variety_profile=variety_profile,
+                burn_subtitles=bool(burn_subtitles),
             )
             if rendered is None or not is_valid_video(final_path):
-                state.data["final"]["done"] = False
-                state.data["final"]["subtitles_burned"] = False
+                final_delivery_state["done"] = False
+                final_delivery_state["subtitles_burned"] = False
                 state.save()
-                raise RuntimeError(
-                    "Не удалось встроить субтитры в финальное видео. Финал не будет помечен готовым, "
-                    "исходная папка сохранена для повтора. Проверьте файл .subtitle_burn.log в папке результата."
+                failure = (
+                    "Не удалось встроить субтитры в финальное видео."
+                    if burn_subtitles else "Не удалось подготовить чистое финальное видео без вшитых субтитров."
                 )
-            state.data["final"]["subtitles_burned"] = True
+                raise RuntimeError(
+                    f"{failure} Финал не будет отмечен готовым; исходная папка сохранена для повтора. "
+                    "Проверьте .subtitle_burn.log в папке результата."
+                )
+            final_delivery_state["subtitles_burned"] = bool(burn_subtitles)
+            final_delivery_state["burn_subtitles_enabled"] = bool(burn_subtitles)
+            final_delivery_state["done"] = False
             state.save()
 
         if is_valid_video(final_path):
@@ -27482,8 +27633,13 @@ async def process_project(
 
         state.data["final"]["video"] = str(final_path)
         state.data["final"]["subtitles"] = str(subtitle_path)
-        state.data["final"]["done"] = is_valid_video(final_path) and bool(
-            state.data["final"].get("subtitles_burned", False))
+        external_srt_path = export_external_srt(segments, final_path.with_suffix(".srt"))
+        state.data["final"]["external_srt"] = str(external_srt_path)
+        state.data["final"]["burn_subtitles_enabled"] = bool(burn_subtitles)
+        state.data["final"]["done"] = is_valid_video(final_path) and (
+            not burn_subtitles or bool(state.data["final"].get("subtitles_burned", False))
+        )
+        log.info("[Subtitles] Exported external SRT: %s", external_srt_path)
         state.save()
 
         # Review the assembled output as well as individual generated scenes and intro clips.
@@ -27837,7 +27993,12 @@ async def process_project(
                     log.warning("[Preview] Не удалось убрать устаревшее превью %s: %s", legacy_thumb.name, exc)
 
         # 12. Complete
-        if state.data["final"]["done"] and state.data["final"].get("subtitles_burned"):
+        if (
+            state.data["final"]["done"]
+            and (not state.data["final"].get("burn_subtitles_enabled", True)
+                 or state.data["final"].get("subtitles_burned"))
+            and Path(str(state.data["final"].get("external_srt", "") or final_path.with_suffix(".srt"))).is_file()
+        ):
             state.set_stage("done", "DONE")
             # User explicitly requested that completion must not open a File Explorer window.
             # Folder view can be configured manually in Windows Explorer; do not launch UI here.
@@ -28194,6 +28355,7 @@ def run_gui() -> None:
     intro_default = saved_settings.get("intro_enabled", ENABLE_FLOW_INTRO_DEFAULT)
     intro_var = tk.BooleanVar(value=bool(intro_default))
     callouts_var = tk.BooleanVar(value=bool(saved_settings.get("callouts", False)))
+    burn_subtitles_var = tk.BooleanVar(value=bool(saved_settings.get("burn_subtitles", False)))
     ttk.Checkbutton(
         root,
         text="Генерировать Flow intro (полная длительность, без обрезки до 20с)",
@@ -28203,6 +28365,11 @@ def run_gui() -> None:
         root,
         text="Инфо-плашки в углу (Callouts)",
         variable=callouts_var,
+    ).pack(pady=(0, 4))
+    ttk.Checkbutton(
+        root,
+        text="Вшивать субтитры (Hardsub)",
+        variable=burn_subtitles_var,
     ).pack(pady=(0, 10))
 
     ttk.Label(
@@ -28224,6 +28391,7 @@ def run_gui() -> None:
         preferred = combo_profile.get().strip() or None
         intro_enabled = intro_var.get()
         callouts_enabled = bool(callouts_var.get())
+        burn_subtitles_enabled = bool(burn_subtitles_var.get())
         parallel_workers = int(combo_parallel_workers.get() or "2")
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = text_provider_map.get(combo_text_provider.get(), "gemini")
@@ -28246,21 +28414,22 @@ def run_gui() -> None:
             "visual_styles_by_channel": updated_styles_by_channel,
             "intro_enabled": intro_enabled,
             "callouts": callouts_enabled,
+            "burn_subtitles": burn_subtitles_enabled,
             "parallel_workers": parallel_workers,
             "text_provider": text_provider,
             "saved_at": now_iso(),
         })
         log.info(
-            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s callouts=%s text_provider=%s parallel_workers=%s",
-            channel, lang.upper(), visual_style_id, intro_enabled, callouts_enabled, text_provider, parallel_workers,
+            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s callouts=%s burn_subtitles=%s text_provider=%s parallel_workers=%s",
+            channel, lang.upper(), visual_style_id, intro_enabled, callouts_enabled, burn_subtitles_enabled,
+            text_provider, parallel_workers,
         )
         root.destroy()
 
-        # Persisted Callouts opt-in is passed as the final run setting so Resume
-        # invalidates Stage 4 when the overlay choice changes.
+        # Callouts and hardsub choices participate in the Stage 4 Resume signature.
         asyncio.run(run_pipeline(
             channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
-            parallel_workers, callouts_enabled,
+            parallel_workers, callouts_enabled, burn_subtitles_enabled,
         ))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
@@ -28482,6 +28651,7 @@ async def run_pipeline(
         text_provider: str = "gemini",
         parallel_workers: int | None = None,
         callouts_enabled: bool = False,
+        burn_subtitles: bool = False,
 ) -> None:
     global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED
     CALLOUTS_GUI_ENABLED = bool(callouts_enabled)

@@ -11,6 +11,7 @@ on:
       - tests/test_v881_parallel_regressions.py
       - tests/test_v882_story_and_ctr_regressions.py
       - tests/test_v883_channel_memory_regressions.py
+      - tests/test_v8831_subtitles_regressions.py
       - .github/workflows/v87-6-regression.yml
 jobs:
   v88-2:
@@ -33,7 +34,7 @@ jobs:
           python -m pip install --disable-pip-version-check pytest pillow numpy psutil requests
       - name: Compile pipeline and tests; validate symbol table
         run: |
-          python -m py_compile flow_pipeline.py tests/test_v882_story_and_ctr_regressions.py tests/test_v883_channel_memory_regressions.py
+          python -m py_compile flow_pipeline.py tests/test_v882_story_and_ctr_regressions.py tests/test_v883_channel_memory_regressions.py tests/test_v8831_subtitles_regressions.py
           python - <<'PY'
           import pathlib
           import symtable
@@ -55,3 +56,4 @@ jobs:
           python tests/test_v881_parallel_regressions.py
           python -m pytest -q tests/test_v882_story_and_ctr_regressions.py
           python tests/test_v883_channel_memory_regressions.py
+          python -m pytest -q tests/test_v8831_subtitles_regressions.py
