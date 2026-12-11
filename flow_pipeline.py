@@ -662,6 +662,8 @@ CHANNEL_HISTORY_MAX_ENTRIES = 30
 CHANNEL_HISTORY_OVERLAP_WINDOW = 15
 CHANNEL_HISTORY_PROMPT_WINDOW = 10
 CHANNEL_HISTORY_AUDIO_COOLDOWN = 4
+_CHANNEL_HISTORY_LOCKS: dict[str, Any] = {}
+_CHANNEL_HISTORY_LOCKS_GUARD = threading.Lock()
 ACTIVE_CHANNEL_HISTORY_ID = ""
 ACTIVE_VARIETY_PROFILE: dict[str, Any] = {}
 CHANNEL_THUMBNAIL_CUES = (
@@ -1352,24 +1354,31 @@ def append_channel_history_record(
     if not str(channel_id or "").strip():
         raise ValueError("channel_id is required for channel history")
     path = channel_history_file_path(channel_id, history_dir)
-    current = load_channel_history(channel_id, history_dir).get("entries", [])
-    row = dict(record or {})
-    new_hash, new_project = str(row.get("script_hash", "") or ""), str(row.get("project_name", "") or "")
-    retained = [
-        old for old in current
-        if not (
-            (new_hash and str(old.get("script_hash", "") or "") == new_hash)
-            or (new_project and str(old.get("project_name", "") or "") == new_project)
-        )
-    ]
-    retained.append(row)
-    retained.sort(key=lambda item: str(item.get("completed_at", "")), reverse=True)
-    atomic_write_json(path, {
-        "schema": 1, "channel_id": str(channel_id), "updated_at": now_iso(),
-        "entries": retained[:CHANNEL_HISTORY_MAX_ENTRIES],
-    })
-    log.info("[Channel Memory] Saved completed episode | channel=%s | project=%s | entries=%s",
-             channel_id, new_project, min(len(retained), CHANNEL_HISTORY_MAX_ENTRIES))
+    normalized_path = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _CHANNEL_HISTORY_LOCKS_GUARD:
+        history_lock = _CHANNEL_HISTORY_LOCKS.get(normalized_path)
+        if history_lock is None:
+            history_lock = threading.Lock()
+            _CHANNEL_HISTORY_LOCKS[normalized_path] = history_lock
+    with history_lock:
+        current = load_channel_history(channel_id, history_dir).get("entries", [])
+        row = dict(record or {})
+        new_hash, new_project = str(row.get("script_hash", "") or ""), str(row.get("project_name", "") or "")
+        retained = [
+            old for old in current
+            if not (
+                (new_hash and str(old.get("script_hash", "") or "") == new_hash)
+                or (new_project and str(old.get("project_name", "") or "") == new_project)
+            )
+        ]
+        retained.append(row)
+        retained.sort(key=lambda item: str(item.get("completed_at", "")), reverse=True)
+        atomic_write_json(path, {
+            "schema": 1, "channel_id": str(channel_id), "updated_at": now_iso(),
+            "entries": retained[:CHANNEL_HISTORY_MAX_ENTRIES],
+        })
+        log.info("[Channel Memory] Saved completed episode | channel=%s | project=%s | entries=%s",
+                 channel_id, new_project, min(len(retained), CHANNEL_HISTORY_MAX_ENTRIES))
     return path
 
 

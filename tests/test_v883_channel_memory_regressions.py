@@ -55,6 +55,8 @@ def namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         ),
         "_ATOMIC_WRITE_LOCKS": {},
         "_ATOMIC_WRITE_LOCKS_GUARD": threading.Lock(),
+        "_CHANNEL_HISTORY_LOCKS": {},
+        "_CHANNEL_HISTORY_LOCKS_GUARD": threading.Lock(),
         "now_iso": lambda: "2026-12-11T19:00:00+03:00",
         "log": logger,
     }
@@ -105,6 +107,23 @@ def test_history_atomic_read_write_dedup_and_30_entry_limit():
         assert next(row for row in loaded if row["project_name"] == "project-31")["script_hash"] == "new-hash"
         assert not list(root.glob("*.tmp"))
         assert ns["channel_history_file_path"]("channel/two", root) != path
+        parallel_errors = []
+        def append_parallel(index):
+            try:
+                ns["append_channel_history_record"]("parallel-series", {
+                    "completed_at": f"2026-12-11T19:{index:02d}:00+00:00",
+                    "project_name": f"parallel-{index}", "script_hash": f"parallel-hash-{index}",
+                }, root)
+            except Exception as exc:
+                parallel_errors.append(exc)
+        threads = [threading.Thread(target=append_parallel, args=(index,)) for index in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not parallel_errors, parallel_errors
+        parallel_rows = ns["load_channel_history"]("parallel-series", root)["entries"]
+        assert len(parallel_rows) == 12, len(parallel_rows)
 
 
 def test_ambient_and_transition_sfx_rotation_obey_channel_cooldown():
