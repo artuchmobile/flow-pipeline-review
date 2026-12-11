@@ -22326,7 +22326,7 @@ def add_subtitles_to_video(
         )
         if usable_callouts:
             log.info(
-                "[Callouts] Applied %s programmatic PNG cards after Unified Look Pass and before ASS subtitles.",
+                "[Callouts] Applied %s programmatic PNG cards after Unified Look Pass and before the optional hardsub layer.",
                 len(usable_callouts),
             )
         log.info(
@@ -25808,7 +25808,7 @@ async def process_project(
             "visual_style": project_style,
             "callouts_enabled": bool(CALLOUTS_GUI_ENABLED),
             "burn_subtitles_enabled": bool(burn_subtitles),
-            "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS)
+            "chapter_cards_enabled": bool(ENABLE_CHAPTER_TITLE_CARDS),
             "sfx_events": sfx_events,
             "sfx_enabled": bool(ENABLE_MICRO_SFX),
             "sfx_gain": float(MICRO_SFX_GAIN),
