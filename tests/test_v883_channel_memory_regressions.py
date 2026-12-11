@@ -113,7 +113,7 @@ def test_ambient_and_transition_sfx_rotation_obey_channel_cooldown():
         "load_channel_history", "append_channel_history_record", "channel_history_recent_asset_order",
         "_audio_rotation_candidates", "_ambient_asset_for_category", "select_transition_sfx_assets",
         "get_duration", "_estimate_sfx_peak_offset",
-        "CHANNEL_HISTORY_AUDIO_COOLDOWN": 4,
+        CHANNEL_HISTORY_AUDIO_COOLDOWN=4,
         "get_duration": lambda path: 1.2,
         "_estimate_sfx_peak_offset": lambda path: 0.12,
     )
@@ -182,7 +182,7 @@ def test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_
     text_ns = namespace(
         "channel_history_prompt_context", "build_youtube_description_prompt",
         "generate_story_title_seed",
-        "CHANNEL_HISTORY_PROMPT_WINDOW": 10,
+        CHANNEL_HISTORY_PROMPT_WINDOW=10,
         "call_text_api": lambda prompt: prompt_capture.append(prompt) or "The New Story",
         "clean_title_candidate": lambda value, max_chars=100: str(value)[:max_chars],
     )
@@ -198,12 +198,12 @@ def test_title_description_and_thumbnail_prompts_get_channel_context_and_rotate_
     )
     for marker in ("Mateo And The Hidden Valley", "The Lost Map", "Somewhere beyond the mountains"):
         assert marker in title_prompt and marker in description_prompt, marker
-    assert "do not reuse the same title syntax" in title_prompt
+    assert "do not repeat the same title syntax" in title_prompt
     assert "Do not begin with the same wording" in description_prompt
 
     cue_ns = namespace(
         "choose_channel_thumbnail_cue",
-        "CHANNEL_THUMBNAIL_CUES": (
+        CHANNEL_THUMBNAIL_CUES=(
             "warm amber left", "cool blue right", "slate shadow left",
             "golden hour right", "overcast steel left", "pine morning right",
         ),
@@ -271,7 +271,7 @@ def test_story_overlap_is_a_warning_and_never_raises_a_blocking_result():
     logger = CaptureLog()
     ns = namespace(
         "_channel_story_keywords", "detect_channel_history_overlap",
-        "CHANNEL_HISTORY_OVERLAP_WINDOW": 15,
+        CHANNEL_HISTORY_OVERLAP_WINDOW=15,
         log=logger,
     )
     script = (

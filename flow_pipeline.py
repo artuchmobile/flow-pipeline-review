@@ -1474,7 +1474,8 @@ def build_story_fingerprint(story_text: str, character_bible: dict[str, Any] | N
     text = re.sub(r"\s+", " ", str(story_text or "")).strip()
     sentences = [item.strip() for item in re.split(r"(?<=[.!?…])\s+", text) if item.strip()]
     opening = (sentences[0] if sentences else text)[:260]
-    ending = (sentences[-1] if len(sentences) > 1 else "")[:260]
+    ending = (sentences[-1] if len(sentences) > 1 else "")[:220]
+    conflict = (sentences[min(len(sentences) // 2, len(sentences) - 2)] if len(sentences) > 2 else "")[:220]
     characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
     roles = []
     for row in characters if isinstance(characters, list) else []:
@@ -1483,6 +1484,8 @@ def build_story_fingerprint(story_text: str, character_bible: dict[str, Any] | N
         if len(roles) >= 5:
             break
     parts = [f"Завязка: {opening}" if opening else ""]
+    if conflict:
+        parts.append(f"Конфликт/поворот: {conflict}")
     if ending:
         parts.append(f"Финал: {ending}")
     if roles:
@@ -20384,6 +20387,8 @@ def _prepare_ambient_macro_track(
             recently_used=[*used_in_project, *(recently_used or [])],
         )
         used_in_project.insert(0, asset.name)
+        log.info("[Audio Rotation] ambient macro category=%s | selected=%s | cooldown=%s",
+                 act["category"], asset.name, len(recently_used or []) + len(used_in_project) - 1)
         resolved.append({
             "index": index + 1, "start": round(float(act["start"]), 3),
             "end": round(float(act["end"]), 3), "category": str(act["category"]),
@@ -21263,7 +21268,15 @@ def select_transition_sfx_assets(
         transition = str(event.get("transition", "cut") or "cut").casefold()
         family = "sub_hit" if transition == "fadeblack" else "whoosh_low"
         family_files = sub_hits if family == "sub_hit" else whooshes
-        pool = _audio_rotation_candidates(family_files or all_files, recent_order)
+        source_pool = family_files or all_files
+        rotation_helper = globals().get("_audio_rotation_candidates")
+        if callable(rotation_helper):
+            pool = rotation_helper(source_pool, recent_order)
+        else:
+            recent_names = {Path(str(name)).name.casefold() for name in recent_order}
+            pool = [item for item in source_pool if item.name.casefold() not in recent_names]
+            if not pool:
+                pool = list(source_pool)
         previous = previous_by_family.get(family)
         if previous is not None and len(family_files) >= 2:
             alternatives = [item for item in pool if item != previous]
