@@ -105,7 +105,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-11-V88.3.1-SUBS-GUI-SRT-PROOFREAD-CALLOUTS-LOGFIX"
+PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -25014,6 +25014,7 @@ async def process_project(
         manager: FlowAccountManager,
         playwright,
         selected_visual_style: str = "realistic",
+        burn_subtitles: bool = False,
 ) -> bool:
     manager.last_project_stop_reason = None
     log.info("[TTS Voice] Project=%s | channel=%s | voice=%s", folder.name, channel_name,
@@ -28429,7 +28430,8 @@ def run_gui() -> None:
         # Callouts and hardsub choices participate in the Stage 4 Resume signature.
         asyncio.run(run_pipeline(
             channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
-            parallel_workers, callouts_enabled, burn_subtitles_enabled,
+            parallel_workers, callouts_enabled,
+            burn_subtitles=burn_subtitles_enabled,
         ))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
@@ -28774,7 +28776,8 @@ async def run_pipeline(
 
                 while True:
                     ok = await process_project(
-                        folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id
+                        folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id,
+                        burn_subtitles=bool(burn_subtitles),
                     )
                     print_account_status(manager)
 

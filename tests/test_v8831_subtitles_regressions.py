@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import copy
 import difflib
 import inspect
@@ -12,6 +13,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import symtable
 import tempfile
 import unicodedata
 from collections import defaultdict
@@ -256,4 +258,76 @@ def test_gui_defaults_and_stage4_signature_include_hardsub_setting():
     assert 'saved_settings.get("burn_subtitles", False)' in SOURCE
     assert '"burn_subtitles": burn_subtitles_enabled' in SOURCE
     assert "burn_subtitles=%s" in SOURCE
-    assert "V88.3.1-SUBS-GUI-SRT-PROOFREAD-CALLOUTS-LOGFIX" in SOURCE
+    assert "V88.3.2-BURN-SUBTITLES-WIRING-FIX" in SOURCE
+
+
+
+def test_process_project_hardsub_signature_and_ast_wiring():
+    # Build just the two definitions so inspect.signature checks the actual
+    # callable signatures without importing the heavyweight browser pipeline.
+    signature_namespace = {"Path": Path, "FlowAccountManager": object}
+    signature_nodes = [FUNCTIONS["process_project"], FUNCTIONS["run_pipeline"]]
+    exec(
+        compile(ast.Module(body=signature_nodes, type_ignores=[]), "v8832_signatures.py", "exec"),
+        signature_namespace,
+    )
+    for function_name in ("process_project", "run_pipeline"):
+        parameter = inspect.signature(signature_namespace[function_name]).parameters.get("burn_subtitles")
+        assert parameter is not None, function_name
+        assert parameter.default is False, function_name
+
+    run_pipeline = FUNCTIONS["run_pipeline"]
+    process_calls = [
+        node for node in ast.walk(run_pipeline)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "process_project"
+    ]
+    assert len(process_calls) == 1, f"Unexpected process_project call count: {len(process_calls)}"
+    for call in process_calls:
+        keyword = next((item for item in call.keywords if item.arg == "burn_subtitles"), None)
+        assert keyword is not None, ast.unparse(call)
+        assert ast.unparse(keyword.value) == "bool(burn_subtitles)"
+
+    run_gui = FUNCTIONS["run_gui"]
+    pipeline_calls = [
+        node for node in ast.walk(run_gui)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_pipeline"
+    ]
+    assert len(pipeline_calls) == 1, f"Unexpected run_pipeline call count in GUI: {len(pipeline_calls)}"
+    gui_keyword = next(
+        (item for item in pipeline_calls[0].keywords if item.arg == "burn_subtitles"),
+        None,
+    )
+    assert gui_keyword is not None
+    assert ast.unparse(gui_keyword.value) == "burn_subtitles_enabled"
+    assert 'saved_settings.get("burn_subtitles", False)' in SOURCE
+    assert "burn_subtitles_enabled = bool(burn_subtitles_var.get())" in SOURCE
+    assert '"burn_subtitles": burn_subtitles_enabled' in SOURCE
+
+
+def test_process_project_run_pipeline_and_gui_have_no_unresolved_global_names():
+    module_table = symtable.symtable(SOURCE, "flow_pipeline.py", "exec")
+    module_names = set(module_table.get_identifiers())
+    builtin_names = set(dir(builtins))
+
+    for function_name in ("process_project", "run_pipeline", "run_gui"):
+        function_node = FUNCTIONS[function_name]
+        matching_scopes = [
+            child for child in module_table.get_children()
+            if child.get_name() == function_name and child.get_lineno() == function_node.lineno
+        ]
+        assert len(matching_scopes) == 1, f"Could not identify symtable scope for {function_name}"
+        pending = [matching_scopes[0]]
+        unresolved = []
+        while pending:
+            scope = pending.pop()
+            for symbol in scope.get_symbols():
+                name = symbol.get_name()
+                if symbol.is_global() and symbol.is_referenced():
+                    if name not in module_names and name not in builtin_names:
+                        unresolved.append(f"{scope.get_name()}:{name}")
+            pending.extend(scope.get_children())
+        assert not unresolved, f"{function_name} has unresolved global names: {sorted(set(unresolved))}"
