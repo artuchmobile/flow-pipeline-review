@@ -105,7 +105,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"
+PIPELINE_VERSION = "2026-12-12-V88.4.1-SYNC-BATCH-HUD-PROTAGONIST-GUARD"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -115,6 +115,14 @@ SETTING_ERA_PROMPT_RULES = (
     "COMPARISON AND METAPHOR LOCK: when narration uses a comparison or metaphor (for example, 'the size of a cat', "
     "'like a train', or 'as vast as an ocean'), depict only the real subject being narrated; never draw the comparison target "
     "as a literal second subject. A rat compared to a cat remains a rat, not a cat."
+)
+
+NO_GAME_UI_PROMPT_RULE = (
+    "SCREEN-OVERLAY EXCLUSION: no video game UI, no HUD, no minimap, no radar overlay, "
+    "no compass bar, no on-screen game icons or menus. These prohibitions apply ONLY to "
+    "screen-space gameplay/interface overlays; real physical or printed maps, charts, signs, "
+    "documents and markings that genuinely exist inside the narrated scene remain allowed "
+    "when the current narration requires them."
 )
 
 FULL_BLEED_FRAME_RULES = (
@@ -152,7 +160,17 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v11-explicit-location-id-alias-resolver-minor-clothing"
+SCENE_PLAN_VERSION = "contextual-action-priority-v13-location-scope-shot-framing-crowd-bg-clip-sync-v8841"
+SCENE_PLAN_BATCH_SIZE = 10
+SCENE_PLAN_CLIP_FIDELITY_RULES = (
+    "STRICT CLIP-TO-NARRATION BINDING: each [CLIP n] description must illustrate ONLY the CURRENT NARRATION "
+    "for that exact clip ID. Never borrow, preview, anticipate, or shift a concrete object, person, action, "
+    "event, date, or time-of-day cue from the previous or next clip. PREVIOUS/NEXT CONTEXT is continuity-only "
+    "and may resolve identity/pronouns but must never supply the shot's event. If the current clip is a short, "
+    "abstract, or transitional phrase with no independent visible action, show a restrained atmospheric detail "
+    "grounded in the current beat; do NOT spoil the next clip. A new date, morning, weather, location, or time "
+    "shift starts visually with the sentence/word that first states it, never seconds earlier."
+)
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
@@ -768,17 +786,18 @@ def enforce_flow_video_reference_identity_prompt(
         instruction = (
             FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER + " Use every attached character reference solely to preserve "
             "the same person's recognizable facial identity, head shape, hair, age, body build, and exact canonical "
-            "clothing/wardrobe. The reference is NOT a composition, pose, background, lighting, or eyeline template. "
-            "Do NOT copy its frontal portrait pose, static wall/background, centered head-and-shoulders framing, or "
-            "direct look into the camera. Stage the character naturally performing the concrete action inside the "
-            "current scene's own environment. Deliberately vary the cinematic angle: three-quarter view, side profile, "
-            "over-the-shoulder view, or a medium/wide shot with the character integrated into the environment. "
-            "Direct the character's gaze toward the object/person/action they are interacting with or naturally off-screen; "
-            "never look into the camera. Preserve face identity and exact wardrobe while changing blocking, pose, "
-            "framing, and background to match this shot."
+            "clothing/wardrobe. Match ONLY the character's facial identity and wardrobe from the reference image; "
+            "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
+            "natural candid posture and gaze directed into the scene, never into the lens. The reference is NOT a "
+            "composition, pose, background, lighting, or eyeline template. Do NOT copy its static wall/background or "
+            "centered head-and-shoulders framing. Stage the character naturally performing the concrete action inside "
+            "the current scene's own environment. Follow the explicit SHOT_FRAMING instruction below; preserve face "
+            "identity and exact wardrobe while changing blocking, pose, framing, and background to match this shot."
         )
     else:
         return base
+    if refs and not location_only:
+        instruction += "\n\n" + SHOT_FRAMING_INSTRUCTIONS[scene_shot_framing(base)]
     return f"{base}\n\n{instruction}".strip() if base else instruction
 
 
@@ -970,14 +989,21 @@ def contextual_visual_integrity_rules(
         cast_mode: str | None = None,
         target_lang: str = "ru",
         reference_attached: bool = False,
+        crowd_bg: bool = False,
 ) -> str:
     """Build project-grounded visual rules; never impose a genre or era not present in context."""
     language = narration_language_name(target_lang)
     cast = str(cast_mode or "").strip().upper()
-    if cast == "NONE":
+    if cast == "NONE" and crowd_bg:
+        cast_rule = ("ANONYMOUS BACKGROUND CROWD IS ALLOWED AND REQUIRED WHEN THE CURRENT NARRATION DESCRIBES A GROUP: "
+                     "use distant non-identifiable silhouettes, people seen from behind or in rear three-quarter view, "
+                     "or softly defocused figures in a wide establishing composition. Do not create close-up identifiable "
+                     "hero faces and do not attach main-character etalons. Keep named/recurring story characters out of frame.")
+    elif cast == "NONE":
         cast_rule = ("STRICTLY ZERO PEOPLE: no human figures, background bystanders, hands, human silhouettes "
-                     "or human reflections. Animals, vehicles, machines, natural elements and objects remain "
-                     "allowed whenever they are the actual subject of this scene.")
+                     "or human reflections. Direct the camera to the narration-relevant exterior establishing view "
+                     "or a concrete macro/object/atmospheric detail; do not substitute an empty interior for an "
+                     "object or outdoor beat. Animals, vehicles, machines, natural elements and objects remain allowed.")
     elif not cast:
         cast_rule = ("For every shot marked CAST=NONE, show strictly zero people: no human figures, bystanders, "
                      "hands, human silhouettes or reflections. Do not ban relevant animals, vehicles, machines, "
@@ -1007,13 +1033,21 @@ FLOW_FINAL_STYLE_LOCK_START = "ABSOLUTE FINAL VISUAL STYLE LOCK"
 FLOW_FINAL_STYLE_LOCK_END = "END ABSOLUTE FINAL VISUAL STYLE LOCK"
 
 
+def enforce_no_game_ui_prompt(prompt: str, media_kind: str = "image") -> str:
+    """Append a strict prohibition on screen-space game HUDs without banning physical maps/signs."""
+    base = str(prompt or "").strip()
+    if NO_GAME_UI_PROMPT_RULE.casefold() in base.casefold():
+        return base
+    return (base + "\n\n" + NO_GAME_UI_PROMPT_RULE).strip() if base else NO_GAME_UI_PROMPT_RULE
+
+
 def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str:
     """Move the active project's style lock to the very end of a Flow prompt.
 
     Do not trust a generic style marker that may belong to stale/conflicting text.
     Replace only our own bounded lock and preserve scene/safety/language/audio content.
     """
-    base = enforce_story_literal_visual_rules(str(prompt or "").strip())
+    base = enforce_no_game_ui_prompt(enforce_story_literal_visual_rules(str(prompt or "").strip()), media_kind)
     base = re.sub(
         rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
         "\n\n", base, flags=re.IGNORECASE | re.DOTALL,
@@ -1094,6 +1128,7 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
         f"{FLOW_FINAL_STYLE_LOCK_START} — {style.upper()}\n"
         f"Final style requirement: {medium}. {details}\n"
         f"{FULL_BLEED_FRAME_RULES}\n"
+        f"{NO_GAME_UI_PROMPT_RULE}\n"
         f"{FLOW_FINAL_STYLE_LOCK_END}"
     )
     return f"{base}\n\n{lock}".strip() if base else lock
@@ -5829,7 +5864,21 @@ def location_lock_for_scene(location_bible: dict[str, Any] | None, *context_text
 
 def apply_location_prompt_lock(prompt: str, location_bible: dict[str, Any] | None, *context_texts: str) -> str:
     base = str(prompt or "").strip()
+    # Remove a stale lock from cached/resumed prompts when the current shot has moved
+    # outside PRIMARY. The old lock block is a single marker + one instruction line.
+    applies_to_primary = should_apply_location_lock(*context_texts)
     if LOCATION_PROMPT_LOCK_MARKER.casefold() in base.casefold():
+        if applies_to_primary:
+            return base
+        base = re.sub(
+            rf"(?im)^\s*{re.escape(LOCATION_PROMPT_LOCK_MARKER)}\s*\n- Preserve this exact recurring place across scenes:.*?(?=\n\s*\n|$)",
+            "", base,
+        )
+        base = re.sub(r"\n{3,}", "\n\n", base).strip()
+    # The Location Bible is a continuity anchor only while this beat is physically
+    # inside the canonical primary location. Flashbacks, exterior establishing shots,
+    # and object/atmosphere cutaways must be free to leave that interior.
+    if not applies_to_primary:
         return base
     lock = location_lock_for_scene(location_bible, *context_texts)
     if not lock:
@@ -7203,10 +7252,111 @@ def location_reference_for_scene(
     return None
 
 
+_PROTAGONIST_OPPOSING_SIDE_MARKERS = {
+    "confederate": r"\bconfederat\w*\b|\bконфедерат\w*\b",
+    "union": r"\bunion(?:ist)?\b|\bfederal(?:ist)?\b|\bnorthern troops\b|\bсеверян\w*\b|\bсоюзн\w*\b|\bфедерал\w*\b",
+    "enemy": r"\benem(?:y|ies)\b|\bopposing (?:side|force|troops|army)\b|\bopponent\w*\b|\bhostile troops\b|\brebel\w*\b|\bвраг\w*\b|\bпротивник\w*\b|\bвражеск\w*\b|\bнеприятел\w*\b",
+    "axis": r"\baxis (?:troops|forces|army)\b|\bgerman troops\b|\bось\w* войск\b|\bнемецк\w* войск\b",
+    "allied": r"\ballied (?:troops|forces|army)\b|\bсоюзническ\w* войск\b",
+}
+_PROTAGONIST_UNIT_GROUP_RE = re.compile(
+    r"(?i)\b(?:brigade\w*|detachment\w*|army|armies|troops?|military unit\w*|unit\w*|"
+    r"regiment\w*|battalion\w*|platoon\w*|division\w*|squad\w*|formation\w*|"
+    r"бригада\w*|отряд\w*|арм\w*|войск\w*|подразделен\w*|полк\w*|батальон\w*|"
+    r"взвод\w*|дивизи\w*|рота\b|солдат\w*|бойц\w*)\b"
+)
+_PROTAGONIST_MILITARY_ROLE_RE = re.compile(
+    r"(?i)\b(?:general\w*|commander\w*|officer\w*|soldier\w*|captain\w*|colonel\w*|"
+    r"sergeant\w*|major\w*|military\w*|brigade\w*|army|regiment\w*|division\w*|"
+    r"генерал\w*|командир\w*|офицер\w*|солдат\w*|капитан\w*|полковник\w*|"
+    r"майор\w*|военн\w*|бригадир\w*|арм\w*|полк\w*|дивизи\w*)\b"
+)
+
+
+def _protagonist_fallback_suppression_reason(
+        protagonist_entry: dict[str, Any],
+        character_entries: list[dict[str, Any]],
+        scene_visual_text: str,
+        scene_narration: str = "",
+) -> str:
+    """Return a reason to suppress hero-etalon fallback when another cast/group owns this beat."""
+    visual = str(scene_visual_text or "")
+    narration = str(scene_narration or "")
+    scene = " ".join((visual, narration))
+
+    def alias_is_present(alias: str) -> bool:
+        alias = re.sub(r"\s+", " ", str(alias or "").strip())
+        if len(alias) < 3:
+            return False
+        folded_scene = unicodedata.normalize("NFKC", scene).casefold()
+        folded_alias = unicodedata.normalize("NFKC", alias).casefold()
+        escaped = re.escape(folded_alias).replace(r"\ ", r"\s+")
+        if re.search(r"(?<![\w])" + escaped + r"(?![\w])", folded_scene):
+            return True
+        # Proper names in Russian narration often carry a grammatical ending.
+        if re.fullmatch(r"[а-яё]+", folded_alias, flags=re.I) and len(folded_alias) >= 4:
+            stem = folded_alias[:-1]
+            if re.search(r"(?<![\w])" + re.escape(stem) + r"[а-яё]*(?![\w])", folded_scene, re.I):
+                return True
+        return False
+
+    def entry_aliases(entry: dict[str, Any]) -> list[str]:
+        values = [str(entry.get("name", "") or ""), str(entry.get("id", "") or "").replace("_", " ")]
+        aliases = entry.get("aliases", [])
+        if isinstance(aliases, str):
+            aliases = re.split(r"[;|,]", aliases)
+        if isinstance(aliases, list):
+            values.extend(str(value or "") for value in aliases)
+        return [value.strip() for value in values if len(value.strip()) >= 3]
+
+    # First, respect every character in the bible, even if that person has no generated etalon.
+    for other in character_entries or []:
+        if not isinstance(other, dict) or other is protagonist_entry:
+            continue
+        matched = next((alias for alias in entry_aliases(other) if alias_is_present(alias)), None)
+        if matched:
+            return (
+                f"в тексте сцены явно назван другой персонаж из character_bible ({other.get('name') or matched}); "
+                "у него может не быть файла эталона, поэтому эталон главного героя не подставляю"
+            )
+
+    hero_named = any(alias_is_present(alias) for alias in entry_aliases(protagonist_entry))
+    if hero_named:
+        return ""
+
+    scene_folded = unicodedata.normalize("NFKC", scene).casefold()
+    role_text = " ".join(
+        str(protagonist_entry.get(key, "") or "")
+        for key in ("narrative_role", "role", "description", "visual_description")
+    ).casefold()
+    scene_sides = [
+        label for label, pattern in _PROTAGONIST_OPPOSING_SIDE_MARKERS.items()
+        if re.search(pattern, scene_folded, re.I)
+    ]
+    role_sides = {
+        label for label, pattern in _PROTAGONIST_OPPOSING_SIDE_MARKERS.items()
+        if re.search(pattern, role_text, re.I)
+    }
+    conflicting_sides = [label for label in scene_sides if label not in role_sides]
+    if conflicting_sides:
+        return (
+            "имя главного героя в сцене не названо, а narration/visual_prompt описывает другую сторону "
+            f"или противника ({', '.join(conflicting_sides)})"
+        )
+
+    if _PROTAGONIST_UNIT_GROUP_RE.search(scene_folded) and not _PROTAGONIST_MILITARY_ROLE_RE.search(role_text):
+        return (
+            "имя главного героя в сцене не названо; narration/visual_prompt описывает отдельное "
+            "подразделение, армию или группу, не связанную с ролью главного героя в character_bible"
+        )
+    return ""
+
+
 def references_for_scene(
         bible: dict[str, Any], *context_texts: str,
         location_bible: dict[str, Any] | None = None,
         scene_index: int | None = None,
+        scene_narration: str = "",
 ) -> list[Path]:
     """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
@@ -7214,7 +7364,7 @@ def references_for_scene(
     if not isinstance(entries, list):
         return []
     if cast_mode == "NONE":
-        combined = _scene_reference_subject_text(*context_texts)
+        combined = _scene_reference_subject_text(*context_texts, scene_narration)
         pool = [entry for entry in entries if isinstance(entry, dict)]
         animal_entries = [
             entry for entry in pool
@@ -7248,13 +7398,13 @@ def references_for_scene(
                              animal_path.name)
                     return [animal_path]
         location_path = location_reference_for_scene(
-            location_bible, *context_texts, scene_index=scene_index
+            location_bible, *context_texts, scene_narration, scene_index=scene_index
         )
         log.info("[Flow Reference] CAST=NONE; throttled location reference=%s",
                  location_path.name if location_path else "none")
         return [location_path] if location_path else []
 
-    combined = _scene_reference_subject_text(*context_texts)
+    combined = _scene_reference_subject_text(*context_texts, scene_narration)
     detail_only = _is_detail_only_scene(combined)
     primary_priorities = {"primary", "main", "protagonist", "главный", "главная", "главные"}
     supporting_priorities = {
@@ -7357,22 +7507,30 @@ def references_for_scene(
                            " (not visible in prompt / scene; BOTH reference skipped)")
 
     if cast_mode == "PROTAGONIST" and not selected and protagonist_for_scene is not None:
-        # An explicitly named secondary character/animal is stronger than the generic
-        # PROTAGONIST marker. Do not attach the hero portrait to that solo shot.
-        explicit_other_named_visible = any(
-            entry is not protagonist_for_scene and visible(entry)
+        # A bible character named in narration/shot text wins over a generic PROTAGONIST
+        # marker even when their own reference image has not yet been generated.
+        other_named_visible = any(
+            entry is not protagonist_for_scene
+            and (
+                visible(entry)
+                or _scene_character_is_explicitly_visible(entry, scene_narration, pool)
+            )
             for entry in pool
         )
-        # Planner intent is explicit. If the scene uses a generic visual subject
-        # ("young boy"/"the boy") instead of the canonical name, use the protagonist
-        # etalon unless another named character is the sole visible subject.
-        other_named_visible = any(
-            entry is not protagonist_for_scene and visible(entry)
-            for entry in pool
+        suppression_reason = _protagonist_fallback_suppression_reason(
+            protagonist_for_scene, pool, combined, scene_narration,
         )
         raw_path = str(protagonist_for_scene.get("reference_image_path", "")).strip()
         path = Path(raw_path) if raw_path else None
-        if not other_named_visible and not explicit_other_named_visible and path and is_valid_image(path):
+        if other_named_visible and not suppression_reason:
+            suppression_reason = "в narration явно назван другой персонаж из character_bible, даже если у него нет эталона"
+        if suppression_reason:
+            omitted.append("protagonist fallback suppressed: " + suppression_reason)
+            log.info(
+                "[Flow Reference] CAST=PROTAGONIST fallback suppressed: %s; selected=none.",
+                suppression_reason,
+            )
+        elif path and is_valid_image(path):
             selected.append(path)
             selected_ids.add(str(path.resolve()).casefold())
             log.info("[Flow Reference] CAST=PROTAGONIST: применён безопасный fallback эталона главного героя.")
@@ -7444,7 +7602,8 @@ def references_for_scene(
 
 
 def add_reference_usage_instruction(
-        prompt: str, bible: dict[str, Any], image_paths: list[Path] | None
+        prompt: str, bible: dict[str, Any], image_paths: list[Path] | None,
+        shot_framing: str | None = None,
 ) -> str:
     """Rebuild only visible characters' text locks and map ordered attachments to distinct identities."""
     base = strip_character_identity_lock_sections(prompt or "")
@@ -7526,8 +7685,11 @@ def add_reference_usage_instruction(
               "Use these references only for characters who are explicitly visible in the current scene description. An object-only or environment-only "
               "shot must remain object-only/environment-only even when character references are available. The scene prompt controls action, composition, and setting. "
               "For the channel-locked protagonist, the selected etalon outfit is the project's default. The image wins over conflicting wardrobe descriptions generated from the story; do not redraw a repeatedly mentioned uniform or accessory when the selected etalon shows different clothing. Only a clear outfit change depicted in this exact scene may override it. "
-              "The image controls stable identity and default wardrobe; do not force clothing/accessories from unrelated earlier descriptions. Do not substitute newly designed faces for the mapped characters."
+              "The image controls stable identity and default wardrobe; do not force clothing/accessories from unrelated earlier descriptions. Do not substitute newly designed faces for the mapped characters. "
+              "Match ONLY the character's facial identity and wardrobe from the reference image; do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with natural candid posture and gaze directed into the scene, never into the lens."
     )
+    framing = normalize_shot_framing(shot_framing or scene_shot_framing(base))
+    instruction += "\n\n" + SHOT_FRAMING_INSTRUCTIONS[framing]
     result = base + "\n\n" + instruction
     # Apply the channel-only skin colour lock at the final prompt boundary, after style/identity text.
     for path_key in wanted_paths:
@@ -8938,6 +9100,7 @@ def universal_visual_guardrails(target_lang: str = "ru", cast_mode: str = "NONE"
     )
     return (
         "UNIVERSAL VISUAL GUARDRAILS (apply in every style and subject area):\n"
+        + NO_GAME_UI_PROMPT_RULE + "\n"
         "STRICTLY NO TEXT LABELS, NO CALLOUTS, NO CAPTIONS, NO UI WORDS, "
         "NO LOGOS/EMBLEMS on infographics, screens, gauges, documents, or equipment. "
         "Do not draw arrows with explanatory labels, chart legends, annotations, "
@@ -8997,6 +9160,389 @@ def _sanitize_flow_prompt_composition(prompt: str) -> str:
 
 
 
+LOCATION_SCOPE_VALUES = ("PRIMARY", "EXTERIOR", "FLASHBACK", "OTHER")
+SHOT_FRAMING_VALUES = (
+    "wide_exterior", "medium_three_quarter", "side_profile",
+    "over_the_shoulder", "macro_detail", "low_or_high_angle",
+)
+SHOT_FRAMING_INSTRUCTIONS = {
+    "wide_exterior": (
+        "SHOT FRAMING — WIDE EXTERIOR ESTABLISHING SHOT: show the full relevant place, route, landscape, "
+        "building exterior, weather, or scale of the group. Keep people small in the environment; do not use a portrait crop."
+    ),
+    "medium_three_quarter": (
+        "SHOT FRAMING — MEDIUM THREE-QUARTER VIEW: use a natural three-quarter side angle, place the subject off-axis, "
+        "and frame the action with enough environment to explain what is happening. Avoid a centered passport portrait."
+    ),
+    "side_profile": (
+        "SHOT FRAMING — SIDE PROFILE: show the subject in a candid side profile, looking toward the action or away "
+        "from the camera; do not make direct eye contact with the lens."
+    ),
+    "over_the_shoulder": (
+        "SHOT FRAMING — OVER-THE-SHOULDER PERSPECTIVE: observe the action from behind or just beside the subject, "
+        "with the environment/object of attention visible and the face not presented as a frontal portrait."
+    ),
+    "macro_detail": (
+        "SHOT FRAMING — MACRO DETAIL: show a concrete narration-grounded object, hand-tool interaction, material, "
+        "weather detail, surface, track, document edge, or other specific physical detail; do not invent props. "
+        "Do not force a large identifiable face into this shot."
+    ),
+    "low_or_high_angle": (
+        "SHOT FRAMING — LOW OR HIGH CAMERA ANGLE: choose one clearly elevated or low viewpoint appropriate to the "
+        "action, with a candid off-axis composition and no centered passport-like portrait."
+    ),
+}
+
+
+def normalize_location_scope(value: Any, default: str = "PRIMARY") -> str:
+    scope = re.sub(r"[^A-Z_]", "", str(value or "").strip().upper())
+    return scope if scope in LOCATION_SCOPE_VALUES else (default if default in LOCATION_SCOPE_VALUES else "PRIMARY")
+
+
+def normalize_shot_framing(value: Any, default: str = "medium_three_quarter") -> str:
+    framing = re.sub(r"[^a-z_]", "", str(value or "").strip().casefold())
+    return framing if framing in SHOT_FRAMING_VALUES else (
+        default if default in SHOT_FRAMING_VALUES else "medium_three_quarter"
+    )
+
+
+def _scene_plan_marker_value(text: Any, marker: str) -> str | None:
+    match = re.search(
+        rf"\b{re.escape(marker)}\s*=\s*([A-Za-z0-9_-]+)",
+        str(text or ""), re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def _strip_scene_plan_metadata(text: Any) -> str:
+    value = str(text or "")
+    value = re.sub(
+        r"\b(?:CAST|LOCATION|LOCATION_SCOPE|SHOT_FRAMING|CROWD_BG)\s*=\s*[A-Za-z0-9_-]+\s*",
+        " ", value, flags=re.IGNORECASE,
+    )
+    value = re.sub(r"\s*\|\s*", " | ", value)
+    value = re.sub(r"(?:\s*\|\s*){2,}", " | ", value)
+    return re.sub(r"^[\s|;:-]+|[\s|;:-]+$", "", re.sub(r"\s+", " ", value)).strip()
+
+
+def infer_location_scope(*texts: str) -> str:
+    """Conservative multilingual scope fallback when the storyboard model omits the field."""
+    value = " ".join(str(item or "") for item in texts)
+    folded = unicodedata.normalize("NFKC", value).casefold()
+    flashback = re.search(
+        r"\b(?:flashback|years? earlier|months? earlier|days? earlier|long before|back when|remembered|"
+        r"in his childhood|in her childhood|once lived|meanwhile|elsewhere|in another (?:city|town|village|place)|"
+        r"раньше|прежде|в прошлом|вспоминал\w*|вспомнил\w*|вспомнила\w*|воспоминан\w*|"
+        r"за несколько лет до|годами раньше|много лет назад|в детстве|когда ему было|когда ей было|"
+        r"дома, до|прощан\w* дома|на ферме|из родного дома|в тылу|на складе|склады в тылу|"
+        r"в другом городе|в другой деревне|тем временем|параллельно|"
+        r"previously|earlier that year|before the war|back at home|at the farm|at a farm|at the depot|in a warehouse|"
+        r"hace años|años antes|meses antes|recuerdo|recordaba|cuando era niño|cuando era niña|"
+        r"mientras tanto|en otro (?:pueblo|ciudad|lugar)|en su infancia|"
+        r"lata wcześniej|kilka lat wcześniej|dawniej|wspominał|wspominała|w dzieciństwie|"
+        r"tymczasem|w innym (?:mieście|miejscu|miasteczku))\b",
+        folded, re.IGNORECASE,
+    )
+    if flashback:
+        return "FLASHBACK"
+    exterior = re.search(
+        r"\b(?:outside|outdoors|exterior|open road|roadside|street|highway|road|forest|woods|field|"
+        r"mountain|valley|landscape|horizon|sky|rain|snow|storm|fog|coast|shore|riverbank|"
+        r"дорог\w*|улиц\w*|снаружи|на улице|в поле|поле|лес\w*|лесополос\w*|"
+        r"гор\w*|долин\w*|пейзаж\w*|горизонт\w*|небо|дожд\w*|снег\w*|шторм\w*|туман\w*|"
+        r"берег\w*|побереж\w*|река\w*|снаружи здания|у здания|колонна на марше|"
+        r"al aire libre|exterior|carretera|camino|calle|bosque|campo|montaña|valle|paisaje|"
+        r"cielo|lluvia|nieve|tormenta|niebla|costa|orilla|"
+        r"na zewnątrz|na drodze|ulica|droga|las|pole|góry|dolina|krajobraz|niebo|deszcz|śnieg|mgła)\b",
+        folded, re.IGNORECASE,
+    )
+    if exterior:
+        return "EXTERIOR"
+    detail = re.search(
+        r"\b(?:macro detail|close[- ]?up|extreme close[- ]?up|object detail|texture detail|"
+        r"крупн(?:ый|ым) план\w*|макро\w*|деталь\w*|крупный план предмета|"
+        r"primer plano|detalle en primer plano|detalle macro|zbliżenie|detal makro|"
+        r"close detail|surface detail)\b",
+        folded, re.IGNORECASE,
+    )
+    if detail:
+        return "OTHER"
+    return "PRIMARY"
+
+
+def scene_location_scope(*texts: str) -> str:
+    for item in texts:
+        explicit = _scene_plan_marker_value(item, "LOCATION_SCOPE")
+        if explicit:
+            return normalize_location_scope(explicit)
+    return infer_location_scope(*texts)
+
+
+def should_apply_location_lock(*texts: str) -> bool:
+    return scene_location_scope(*texts) == "PRIMARY"
+
+
+def scene_shot_framing(*texts: str, default: str = "medium_three_quarter") -> str:
+    for item in texts:
+        explicit = _scene_plan_marker_value(item, "SHOT_FRAMING")
+        if explicit:
+            return normalize_shot_framing(explicit, default)
+    return normalize_shot_framing(default)
+
+
+def _scene_has_crowd_markers(*texts: str) -> bool:
+    # Strip Scene Plan metadata first: the literal marker CROWD_BG itself contains
+    # the word "crowd" and must never be mistaken for a positive crowd indication.
+    value = " ".join(_strip_scene_plan_metadata(item) for item in texts)
+    # Do not turn an explicitly empty/no-people beat into a crowd merely because
+    # it mentions the absent group (for example, "no soldiers remained").
+    negation_patterns = (
+        r"\b(?:no|without|not any|zero|none of the)\s+(?:(?:visible|human|single|any)\s+){0,2}"
+        r"(?:people|persons|soldiers|troops|army|crowds?|men|civilians)\b",
+        r"\b(?:нет|не было|без|никаких|ни одного|ни единого)\s+(?:(?:видим\w*|вооруж\w*)\s+){0,2}"
+        r"(?:люд\w*|солдат\w*|войск\w*|арм\w*|толп\w*|бойц\w*|военн\w*)\b",
+        r"\b(?:no hay|sin|ningun[oa]s?)\s+(?:personas|soldados|tropas|gente|multitudes)\b",
+        r"\b(?:brak|bez|nie ma|żadnych)\s+(?:ludzi|żołnierzy|wojska|tłumu)\b",
+    )
+    for pattern in negation_patterns:
+        value = re.sub(pattern, " ", value, flags=re.IGNORECASE)
+    return bool(re.search(
+        r"\b(?:crowd\w*|thousands? of (?:people|men|soldiers|civilians|troops)|hundreds? of (?:people|soldiers|civilians|troops)|"
+        r"soldier\w*|troops?|army|armies|division\w*|battalion\w*|regiment\w*|platoon\w*|"
+        r"packed with people|packed truck|people in the truck|people in the street|mass of people|"
+        r"толп\w*|тысяч\w* людей|тысяч\w* солдат|тысяч\w* гражданск\w*|сотн\w* солдат|"
+        r"солдат\w*|военн\w*|войск\w*|бойц\w*|отряд\w*|арм\w*|дивизи\w*|батальон\w*|полк\w*|взвод\w*|рота\b|"
+        r"люд\w* в кузов\w*|набито люд\w*|набивш\w* люд\w*|люди в кузов\w*|"
+        r"люд\w* на улиц\w*|множество людей|масса людей|"
+        r"multitud\w*|miles de (?:personas|soldados|civiles|tropas)|cientos de (?:personas|soldados|civiles|tropas)|soldad\w*|"
+        r"tropas|ejército|division\w*|batallón|pelotón|lleno de gente|personas en el camión|"
+        r"tłum\w*|tysiące (?:ludzi|żołnierzy|cywilów)|setki (?:ludzi|żołnierzy|cywilów)|żołnierz\w*|wojsko|wojska|"
+        r"dywizj\w*|batalion\w*|pluton\w*|pełen ludzi|ludzie w ciężarówce|ludzie na ulicy)\b",
+        value, re.IGNORECASE,
+    ))
+
+
+def scene_crowd_bg(plan_entry: str = "", *texts: str) -> bool:
+    explicit = _scene_plan_marker_value(plan_entry, "CROWD_BG")
+    explicitly_enabled = str(explicit or "").casefold() in {"true", "yes", "1", "on"}
+    return explicitly_enabled or _scene_has_crowd_markers(plan_entry, *texts)
+
+
+def scene_shot_framing_instruction(plan_entry: str = "", *texts: str) -> str:
+    framing = scene_shot_framing(plan_entry, *texts)
+    return SHOT_FRAMING_INSTRUCTIONS[framing]
+
+
+def apply_scene_shot_framing_prompt(
+        prompt: str, plan_entry: str, *, reference_attached: bool = False,
+) -> str:
+    base = str(prompt or "").strip()
+    instruction = scene_shot_framing_instruction(plan_entry)
+    if reference_attached:
+        instruction += (
+            "\nREFERENCE IDENTITY-ONLY: Match ONLY the character's facial identity and wardrobe from the reference image; "
+            "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
+            "natural candid posture and gaze directed into the scene, never into the lens."
+        )
+    if instruction.casefold() in base.casefold():
+        return base
+    return (base + "\n\n" + instruction).strip() if base else instruction
+
+
+def _scene_plan_parts(plan_entry: str) -> dict[str, Any]:
+    raw = str(plan_entry or "")
+    cast = _scene_cast_mode(raw) or "NONE"
+    location = _scene_plan_marker_value(raw, "LOCATION") or "NONE"
+    scope_value = _scene_plan_marker_value(raw, "LOCATION_SCOPE")
+    frame_value = _scene_plan_marker_value(raw, "SHOT_FRAMING")
+    crowd_value = _scene_plan_marker_value(raw, "CROWD_BG")
+    description = _strip_scene_plan_metadata(raw)
+    scope = normalize_location_scope(scope_value) if scope_value else infer_location_scope(description)
+    crowd = scene_crowd_bg(raw, description)
+    if frame_value:
+        framing = normalize_shot_framing(frame_value)
+    elif scope == "EXTERIOR":
+        framing = "wide_exterior"
+    elif scope == "OTHER" or (cast == "NONE" and not crowd):
+        framing = "macro_detail"
+    else:
+        framing = "medium_three_quarter"
+    return {
+        "cast": cast, "location": str(location).upper(), "scope": scope,
+        "framing": framing, "crowd_bg": crowd, "description": description,
+    }
+
+
+def _format_scene_plan_entry(parts: dict[str, Any]) -> str:
+    cast = str(parts.get("cast", "NONE") or "NONE").upper()
+    if cast not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
+        cast = "NONE"
+    location = str(parts.get("location", "NONE") or "NONE").upper()
+    if not re.fullmatch(r"LOC_[A-Z0-9_-]+", location):
+        location = "NONE"
+    scope = normalize_location_scope(parts.get("scope"))
+    framing = normalize_shot_framing(parts.get("framing"))
+    crowd = bool(parts.get("crowd_bg", False))
+    description = str(parts.get("description", "") or "").strip()
+    return (
+        f"CAST={cast} | LOCATION={location} | LOCATION_SCOPE={scope} | "
+        f"SHOT_FRAMING={framing} | CROWD_BG={'true' if crowd else 'false'} | {description}"
+    ).strip()
+
+
+def enforce_shot_variety(scenes: list[str]) -> list[str]:
+    """Normalize per-scene metadata and prevent repetitive framing/medium protagonist runs."""
+    result: list[str] = []
+    previous_frames: list[str] = []
+    protagonist_medium_run = 0
+    adjusted = 0
+    distribution: dict[str, int] = {}
+    alternates = (
+        "side_profile", "over_the_shoulder", "macro_detail", "wide_exterior", "low_or_high_angle",
+        "medium_three_quarter",
+    )
+    for index, raw in enumerate(scenes or []):
+        parts = _scene_plan_parts(str(raw or ""))
+        cast = parts["cast"]
+        scope = parts["scope"]
+        crowd = parts["crowd_bg"]
+        framing = parts["framing"]
+
+        # A clean CAST=NONE scene should be an exterior establishing view or a
+        # meaningful macro cutaway, never a repetitive empty interior medium shot.
+        if cast == "NONE" and not crowd:
+            framing = "wide_exterior" if scope == "EXTERIOR" else "macro_detail"
+
+        same_primary_hero_medium = cast in {"PROTAGONIST", "BOTH"} and scope == "PRIMARY" and framing == "medium_three_quarter"
+        if same_primary_hero_medium and protagonist_medium_run >= 2:
+            framing = next((candidate for candidate in alternates if candidate != "medium_three_quarter"), "side_profile")
+            adjusted += 1
+            log.info(
+                "[Shot Variety] Scene %s: third consecutive PRIMARY medium shot of the protagonist changed to %s.",
+                index + 1, framing,
+            )
+            protagonist_medium_run = 0
+        elif same_primary_hero_medium:
+            protagonist_medium_run += 1
+        else:
+            protagonist_medium_run = 0
+
+        if len(previous_frames) >= 2 and previous_frames[-1] == framing == previous_frames[-2]:
+            if cast == "NONE" and not crowd:
+                # Keep people-free beats on object/atmosphere framings; never rotate
+                # a clean scene into a person-centric side/profile shot for variety.
+                safe_alternates = ("low_or_high_angle", "wide_exterior", "macro_detail")
+            elif cast == "NONE" and crowd:
+                safe_alternates = ("wide_exterior", "low_or_high_angle", "macro_detail")
+            else:
+                safe_alternates = alternates
+            framing = next(
+                (candidate for candidate in safe_alternates if candidate not in previous_frames[-2:]),
+                "low_or_high_angle",
+            )
+            adjusted += 1
+
+        parts["framing"] = framing
+        parts["scope"] = scope
+        parts["crowd_bg"] = crowd
+        normalized = _format_scene_plan_entry(parts)
+        result.append(normalized)
+        previous_frames.append(framing)
+        distribution[framing] = distribution.get(framing, 0) + 1
+
+    log.info("[Shot Variety] adjusted=%s scenes | distribution=%s", adjusted, distribution)
+    scope_distribution: dict[str, int] = {}
+    for entry in result:
+        scope = _scene_plan_parts(entry)["scope"]
+        scope_distribution[scope] = scope_distribution.get(scope, 0) + 1
+    log.info("[Scene Plan] location_scope distribution=%s", scope_distribution)
+    return result
+
+
+def _flow_quic_recovery_attempt_limit(
+        configured_limit: int, elapsed_since_enter: float | None, instant_error_detected: bool = False,
+) -> int:
+    """Cap only instant generic Flow errors (<8s after Enter) to one full QUIC restart."""
+    try:
+        configured = max(0, int(configured_limit))
+    except (TypeError, ValueError):
+        configured = 0
+    try:
+        instant = elapsed_since_enter is not None and 0.0 <= float(elapsed_since_enter) < 8.0
+    except (TypeError, ValueError):
+        instant = False
+    return min(configured, 1) if instant or instant_error_detected else configured
+
+
+async def _download_flow_video_from_source_urls(
+        request_context: Any,
+        source_urls: list[str],
+        final_path: Path,
+        *,
+        validator=None,
+        duration_getter=None,
+        min_duration: float = 4.0,
+) -> Path | None:
+    """Download a fresh Flow card's direct MP4 source using the current browser-context cookies."""
+    validate = validator or is_valid_video
+    read_duration = duration_getter or get_duration
+    final_path = Path(final_path)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    for raw_url in source_urls or []:
+        url = str(raw_url or "").strip()
+        if not url or url in seen or not url.casefold().startswith(("https://", "http://")):
+            continue
+        seen.add(url)
+        temp_path = final_path.with_name(
+            f".{final_path.stem}.direct-{uuid.uuid4().hex[:10]}.tmp{final_path.suffix or '.mp4'}"
+        )
+        try:
+            response = await request_context.get(url, timeout=45_000)
+            status = int(getattr(response, "status", 0) or 0)
+            if status not in {200, 206}:
+                log.warning("[Flow Download] Direct-source fallback HTTP %s for %s…", status, url[:100])
+                continue
+            body = await response.body()
+            if not isinstance(body, (bytes, bytearray)) or len(body) < 100_000:
+                log.warning("[Flow Download] Direct-source fallback response is too small (%s bytes): %s…", len(body or b""), url[:100])
+                continue
+            if b"ftyp" not in bytes(body[:8192]):
+                log.warning("[Flow Download] Direct-source fallback did not return an MP4 ftyp header: %s…", url[:100])
+                continue
+            await asyncio.to_thread(temp_path.write_bytes, bytes(body))
+            try:
+                valid = bool(validate(temp_path))
+            except Exception as validation_exc:
+                log.warning("[Flow Download] Direct-source ffprobe/MP4 validation failed: %s", str(validation_exc)[:180])
+                valid = False
+            try:
+                duration = read_duration(temp_path)
+                duration = float(duration) if duration is not None else 0.0
+            except Exception:
+                duration = 0.0
+            if not valid or duration < float(min_duration):
+                log.warning(
+                    "[Flow Download] Direct-source fallback rejected: valid=%s duration=%.3fs (minimum %.1fs).",
+                    valid, duration, min_duration,
+                )
+                continue
+            os.replace(temp_path, final_path)
+            log.info(
+                "[Flow Download] ✅ Fallback 720p/Original: готовый MP4 загружен напрямую из свежей Flow-карточки | %.2fs | %s",
+                duration, final_path,
+            )
+            return final_path
+        except Exception as exc:
+            log.warning("[Flow Download] Direct-source fallback failed for %s…: %s", url[:100], str(exc)[:220])
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
 def generate_scene_plan(
         all_segments_text: list[str],
         scene_contexts: list[dict[str, str]] | None = None,
@@ -9009,7 +9555,7 @@ def generate_scene_plan(
     Temporary API/proxy failures are retried with resource-aware backoff. A non-empty but
     malformed/short response is treated differently: the next attempt excludes the model
     that produced it, and repeated format failures split the missing clip IDs into smaller
-    requests (20 -> 10 -> 5 -> 2/3). No local placeholder scenes are created.
+    requests (10 -> 5 -> 3 -> 2). No local placeholder scenes are created.
     """
     if not all_segments_text:
         return []
@@ -9026,7 +9572,7 @@ def generate_scene_plan(
         scene_contexts = list(scene_contexts) + [{} for _ in range(len(all_segments_text) - len(scene_contexts))]
 
     plans: list[str] = [""] * len(all_segments_text)
-    initial_batch_size = 20
+    initial_batch_size = SCENE_PLAN_BATCH_SIZE
     initial_batches = [
         list(range(batch_start, min(len(all_segments_text), batch_start + initial_batch_size)))
         for batch_start in range(0, len(all_segments_text), initial_batch_size)
@@ -9052,10 +9598,14 @@ SETTING ERA LOCK — applies to every clip: {setting_era_lock or "Use only the e
 LOCATION BIBLE — match recurring places using canonical IDs and short aliases, including generic descriptions: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:2600]}
 {SETTING_ERA_PROMPT_RULES}
 NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
+{SCENE_PLAN_CLIP_FIDELITY_RULES}
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Resolve figurative animal comparisons (e.g. “like a bird of prey”, “like a predator”, “как хищная птица”, “словно ворон”) only through real-subject lighting, natural shadows, facial expression and atmosphere; never materialize an animal, silhouette, shadow-creature, wall drawing, mural, stencil, emblem or decoration from a simile. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
-[CLIP 1] CAST=PROTAGONIST | LOCATION=LOC_1 | one concise, concrete visual description
+[CLIP 1] CAST=PROTAGONIST | LOCATION_SCOPE=PRIMARY | SHOT_FRAMING=medium_three_quarter | CROWD_BG=false | one concise, concrete visual description
+Use LOCATION_SCOPE=PRIMARY only when the action physically occurs inside the main recurring Location Bible place; use EXTERIOR for outdoor/scale/weather/road/landscape/building-exterior views; use FLASHBACK for any memory, backstory, earlier event, or parallel event in another place/time; use OTHER for a standalone macro/object/atmosphere cutaway. Actively use FLASHBACK and EXTERIOR whenever the narration leaves the main physical location; do not imprison the whole video in PRIMARY just because one Location Bible location is dominant. Default to PRIMARY only when the current beat is actually inside that place.
+Use SHOT_FRAMING from exactly: wide_exterior, medium_three_quarter, side_profile, over_the_shoulder, macro_detail, low_or_high_angle. Vary framing across adjacent clips; never repeat the same framing more than twice in a row. Avoid repeated centered medium portraits.
+Set CROWD_BG=true when the narration/description calls for groups, troops, soldiers, divisions, armies, crowds, or many people in a vehicle/street; otherwise false. When CAST=NONE and CROWD_BG=true, people are only anonymous distant/softly defocused background silhouettes, never identifiable main characters. When CAST=NONE and CROWD_BG=false, choose EXTERIOR or a narration-grounded macro/object detail rather than an empty interior.
 Use LOCATION=LOC_1 or LOCATION=LOC_2 when a listed recurring place appears; otherwise use LOCATION=NONE. Never invent location IDs.
 Use each input clip's actual number, not the example number. Output no commentary and never merge clips.
 Allowed markers:
@@ -9263,15 +9813,43 @@ CLIPS:
                         "show the actual person or people performing the action or dialogue in this exact narration beat; "
                         + description
                 )
+            # Extract optional structured metadata from Gemini; old/missing fields use
+            # deterministic multilingual fallbacks based on the exact current beat.
+            raw_scope = _scene_plan_marker_value(description, "LOCATION_SCOPE")
+            scope_evidence = _strip_scene_plan_metadata(description)
+            if raw_scope and str(raw_scope).strip().upper() in LOCATION_SCOPE_VALUES:
+                location_scope = normalize_location_scope(raw_scope)
+            else:
+                location_scope = infer_location_scope(current, scope_evidence)
+            raw_framing = _scene_plan_marker_value(description, "SHOT_FRAMING")
+            if raw_framing:
+                shot_framing = normalize_shot_framing(raw_framing)
+            elif location_scope == "EXTERIOR":
+                shot_framing = "wide_exterior"
+            elif location_scope == "OTHER":
+                shot_framing = "macro_detail"
+            else:
+                shot_framing = "medium_three_quarter"
+            crowd_bg = scene_crowd_bg(description, current)
+            description = _strip_scene_plan_metadata(description)
+
             location_entry = resolve_location_for_scene(location_bible, description, current)
             location_id = str((location_entry or {}).get("id", "") or "NONE").upper()
             if not re.fullmatch(r"LOC_[A-Z0-9_-]+", location_id):
                 location_id = "NONE"
-            description = re.sub(r"^LOCATION\s*=\s*(?:LOC_[A-Z0-9_-]+|NONE)\s*(?:\|\s*)?", "", description, flags=re.I).strip()
-            scene_location_lock = location_lock_for_scene(location_bible, f"LOCATION={location_id}", current, description)
+            # A clean CAST=NONE beat should not become an empty interior establishing shot.
+            if mode == "NONE" and not crowd_bg:
+                shot_framing = "wide_exterior" if location_scope == "EXTERIOR" else "macro_detail"
+            scene_location_lock = (
+                location_lock_for_scene(location_bible, f"LOCATION={location_id}", current, description)
+                if location_scope == "PRIMARY" else ""
+            )
             if scene_location_lock:
                 description += f" LOCATION CONTINUITY: {scene_location_lock}"
-            plans[global_index] = f"CAST={mode} | LOCATION={location_id} | {description}"
+            plans[global_index] = _format_scene_plan_entry({
+                "cast": mode, "location": location_id, "scope": location_scope,
+                "framing": shot_framing, "crowd_bg": crowd_bg, "description": description,
+            })
 
         log.info(
             "[Scene Plan] Storyboard batch %s/%s processed: clips %s-%s, valid %s rows=%s/%s.",
@@ -9279,6 +9857,7 @@ CLIPS:
             ACTIVE_TEXT_PROVIDER.upper(), len(parsed), len(clip_indices),
         )
 
+    plans = enforce_shot_variety(plans)
     return plans
 
 
@@ -9287,16 +9866,30 @@ CLIPS:
 def apply_cast_none_no_people_guard(prompt: str, plan_entry: str, scene_text: str = "") -> str:
     if _scene_cast_mode(plan_entry) != "NONE":
         return str(prompt or "")
-    text = " ".join((str(plan_entry or ""), str(scene_text or ""))).casefold()
-    explicit_human = re.search(
-        r"\b(man|woman|boy|girl|person|people|human|soldier|farmer|worker|child|children|"
-        r"мужчин\w*|женщин\w*|мальчик\w*|девочк\w*|человек\w*|люд\w*|солдат\w*|"
-        r"крестьянин\w*|рабоч\w*|ребён\w*|ребен\w*)\b", text, re.I,
-    )
-    if explicit_human:
-        return str(prompt or "")
-    required = "No human figures, bystanders, or people anywhere in the frame."
     result = str(prompt or "").strip()
+    if scene_crowd_bg(plan_entry, scene_text):
+        # Remove only explicit zero-human directives that may have been authored by
+        # a stale cached prompt/model response; CAST=NONE still excludes named heroes.
+        result = re.sub(
+            r"(?im)^.*(?:strictly zero people|no human figures|no visible people|no people anywhere|"
+            r"zero people in the frame|no protagonist or human silhouettes).*$\n?", "", result,
+        )
+        required = (
+            "CAST=NONE WITH ANONYMOUS CROWD BACKGROUND: the narrated group must be visible only as anonymous "
+            "distant silhouettes or figures seen from behind / rear three-quarter view, or softly defocused people "
+            "in a wide establishing shot. No close-up identifiable hero faces, no main-character etalons, and no "
+            "named recurring character faces. Preserve the actual narrated scale and setting."
+        )
+    else:
+        parts = _scene_plan_parts(plan_entry)
+        if parts["scope"] == "EXTERIOR":
+            view = "Use a wide exterior establishing view of the narrated road, landscape, weather, building exterior, or environment."
+        else:
+            view = "Use a concrete macro/object/atmospheric detail grounded in the current narration, not an empty interior."
+        required = (
+            "CAST=NONE / CLEAN SCENE: strictly no human figures, bystanders, hands, human silhouettes, or reflections. "
+            + view
+        )
     return result if required.casefold() in result.casefold() else (result + "\n\n" + required).strip()
 
 def generate_video_prompt(
@@ -9386,7 +9979,11 @@ Return ONLY the final video prompt, 70-120 words.
             )
         generated = apply_location_prompt_lock(generated, location_bible, segment_text, plan_entry)
         generated = enforce_story_literal_visual_rules(generated, segment_text)
-        generated += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+        generated += "\n\n" + contextual_visual_integrity_rules(
+        general_context, _scene_cast_mode(plan_entry), target_lang,
+        reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"},
+        crowd_bg=scene_crowd_bg(plan_entry, segment_text),
+    )
         generated += "\n\n" + FULL_BLEED_FRAME_RULES
         generated = append_selected_visual_style(generated, "video")
         generated = apply_setting_era_prompt_lock(
@@ -9400,6 +9997,10 @@ Return ONLY the final video prompt, 70-120 words.
             )
         )
         final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+        final_prompt = apply_scene_shot_framing_prompt(
+            final_prompt, plan_entry,
+            reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+        )
         return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
     fallback = (
@@ -9418,7 +10019,11 @@ Return ONLY the final video prompt, 70-120 words.
         )
     fallback = apply_location_prompt_lock(fallback, location_bible, segment_text, plan_entry)
     fallback = enforce_story_literal_visual_rules(fallback, segment_text)
-    fallback += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+    fallback += "\n\n" + contextual_visual_integrity_rules(
+        general_context, _scene_cast_mode(plan_entry), target_lang,
+        reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"},
+        crowd_bg=scene_crowd_bg(plan_entry, segment_text),
+    )
     fallback += "\n\n" + FULL_BLEED_FRAME_RULES
     fallback = append_selected_visual_style(fallback, "video")
     fallback = apply_setting_era_prompt_lock(
@@ -9432,6 +10037,10 @@ Return ONLY the final video prompt, 70-120 words.
         )
     )
     final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+    final_prompt = apply_scene_shot_framing_prompt(
+        final_prompt, plan_entry,
+        reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+    )
     return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
@@ -9498,7 +10107,7 @@ RULES:
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; change it only when the CURRENT narration explicitly describes a wardrobe/equipment change. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
 - For every CAST=PROTAGONIST or CAST=BOTH frame, attach and obey the canonical protagonist etalon/reference image; do not omit it on early main scenes.
-- CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If it is CAST=NONE, show strictly zero people: no human figures, bystanders, hands, human silhouettes or reflections. Animals, machines, vehicles, natural elements and objects remain allowed when relevant to the current narration. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
+- CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If CAST=NONE and CROWD_BG=true, show only anonymous distant silhouettes / people seen from behind / softly defocused background figures when the narration describes a group; never show identifiable main-character faces or attach their etalons. If CAST=NONE and CROWD_BG=false, show no human figures, bystanders, hands, silhouettes or reflections; use an exterior establishing view or a narration-grounded macro/object detail rather than an empty interior. Animals, machines, vehicles, natural elements and objects remain allowed when relevant. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
 - MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
 - First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
 - If a character is allowed by the CAST marker, name that character explicitly and obey their canonical identity; do not add other characters casually.
@@ -9535,7 +10144,11 @@ Return ONLY the final image prompt, 40-75 words.
         base_prompt = append_relevant_character_locks(
             base_prompt, main_characters, plan_entry, max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
-    base_prompt += "\n\n" + contextual_visual_integrity_rules(general_context, _scene_cast_mode(plan_entry), target_lang, reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"})
+    base_prompt += "\n\n" + contextual_visual_integrity_rules(
+        general_context, _scene_cast_mode(plan_entry), target_lang,
+        reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"},
+        crowd_bg=scene_crowd_bg(plan_entry, segment_text),
+    )
     base_prompt += "\n\n" + FULL_BLEED_FRAME_RULES
     base_prompt = apply_setting_era_prompt_lock(
         base_prompt, setting_era_lock or build_setting_era_lock(general_context, segment_text)
@@ -9549,6 +10162,10 @@ Return ONLY the final image prompt, 40-75 words.
         ), general_context, segment_text,
     )
     final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+    final_prompt = apply_scene_shot_framing_prompt(
+        final_prompt, plan_entry,
+        reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+    )
     return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
 
@@ -12785,22 +13402,27 @@ class FlowController:
                 )
 
             profile_name = str((self.profile or {}).get("name", "unknown"))
+            quic_attempt_limit = _flow_quic_recovery_attempt_limit(
+                min(
+                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                    max(0, int(self._flow_quic_extra_attempt_limit)),
+                ),
+                None,
+                instant_error_detected=bool(getattr(self, "_flow_instant_generic_error_detected", False)),
+            )
             if (
                 ENABLE_FLOW_QUIC_TOGGLE_RECOVERY
                 and should_use_flow_quic_toggle_recovery(marker)
-                and self._flow_quic_toggle_attempts_used < min(
-                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
-                    max(0, int(self._flow_quic_extra_attempt_limit)),
-                )
+                and self._flow_quic_toggle_attempts_used < quic_attempt_limit
             ):
                 self._flow_quic_toggle_attempts_used += 1
                 quic_attempt = self._flow_quic_toggle_attempts_used
                 recovery_modes = getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES)
                 selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
                 log.warning(
-                    "[Flow QUIC Recovery] %s: проверяю режим %s%s (%s/%s).",
+                    "[Flow QUIC Recovery] %s: проверяю режим %s%s (%s/%s; эффективный предел=%s).",
                     profile_name, str(selected_mode).upper(),
-                    _chrome_quic_mode_log_suffix(selected_mode), quic_attempt, len(recovery_modes),
+                    _chrome_quic_mode_log_suffix(selected_mode), quic_attempt, len(recovery_modes), quic_attempt_limit,
                 )
                 try:
                     await self._recover_with_quic_toggle(kind, quic_attempt)
@@ -12954,6 +13576,18 @@ class FlowController:
         # relative to the pre-submit baseline; this avoids stale-card false positives.
         generic_error_is_new = bool(generic_marker)
         if generic_error_is_new:
+            entered_at = getattr(self, "_flow_last_enter_at", None)
+            elapsed_since_enter = (time.monotonic() - entered_at) if entered_at is not None else None
+            if elapsed_since_enter is not None and 0.0 <= elapsed_since_enter < 8.0:
+                self._flow_instant_generic_error_detected = True
+                current_limit = getattr(self, "_flow_quic_extra_attempt_limit", FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)
+                self._flow_quic_extra_attempt_limit = _flow_quic_recovery_attempt_limit(
+                    current_limit, elapsed_since_enter, instant_error_detected=True,
+                )
+                log.warning(
+                    "[Flow Recovery] Мгновенная общая ошибка за %.2fs после Enter: лимит полных QUIC/Chrome-перезапусков этого задания снижен до 1.",
+                    elapsed_since_enter,
+                )
             if media_found:
                 log.warning(
                     "[Flow] Показана новая общая ошибка '%s', но новый медиа-результат уже найден; "
@@ -14021,6 +14655,7 @@ class FlowController:
                     FLOW_PARALLEL_LAST_SUBMIT_AT = time.monotonic()
             else:
                 await box.press("Enter")
+            self._flow_last_enter_at = time.monotonic()
             log.info("[Flow] Generate: Enter отправлен из ProseMirror")
             # The chat feed reflows after submit. Park the pointer at the far
             # lower-right edge so it cannot accidentally hover a response's
@@ -14879,6 +15514,116 @@ class FlowController:
                     pass
         return None
 
+    async def _reopen_verified_video_download_menu(self, tile):
+        """Dismiss stale overlays, re-anchor the fresh card, hover it and reopen its Flow menu."""
+        try:
+            await self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        try:
+            viewport = await self.page.evaluate("() => ({w: window.innerWidth || 1020, h: window.innerHeight || 780})")
+            await self.page.mouse.click(max(4, int(viewport.get("w", 1020)) - 8),
+                                        max(4, int(viewport.get("h", 780)) - 8))
+            await asyncio.sleep(0.2)
+        except Exception:
+            pass
+        target = await self._resolve_verified_flow_download_target(fallback=True)
+        try:
+            await target.scroll_into_view_if_needed(timeout=5_000)
+        except Exception as exc:
+            log.debug("[Flow Download] Не удалось прокрутить свежую видео-карточку: %s", str(exc)[:160])
+        try:
+            await target.hover(timeout=4_000)
+        except Exception:
+            pass
+        # Newer Flow builds expose an overflow/more_vert button only on hover.
+        # Search only inside the pinned card and its nearest wrappers.
+        candidate_roots = [target]
+        parent = target
+        for _ in range(3):
+            try:
+                parent = parent.locator("xpath=..")
+                candidate_roots.append(parent)
+            except Exception:
+                break
+        menu_selectors = (
+            'button[aria-label*="more" i]',
+            '[role="button"][aria-label*="more" i]',
+            'button[aria-label*="options" i]',
+            '[role="button"][aria-label*="options" i]',
+            'button:has(mat-icon:text-is("more_vert"))',
+            'button:has([data-mat-icon-name="more_vert"])',
+        )
+        for root in candidate_roots:
+            for selector in menu_selectors:
+                controls = root.locator(selector)
+                try:
+                    count = min(await controls.count(), 8)
+                except Exception:
+                    continue
+                for index in range(count):
+                    control = controls.nth(index)
+                    try:
+                        if not await control.is_visible() or not await control.is_enabled():
+                            continue
+                        await control.hover(timeout=1_500)
+                        await control.click(timeout=2_500)
+                        await asyncio.sleep(0.35)
+                        download = await self.find_download_label()
+                        if download is not None:
+                            log.info("[Flow Download] Fallback: меню свежей видео-карточки открыто через hover/overflow control.")
+                            return download
+                    except Exception:
+                        try:
+                            await self.page.keyboard.press("Escape")
+                        except Exception:
+                            pass
+        # Right-click remains a supported fallback, but only on the verified current-turn card.
+        try:
+            return await self._right_click_exact_tile(target)
+        except Exception as exc:
+            log.debug("[Flow Download] Fallback right-click не открыл меню: %s", str(exc)[:180])
+            return None
+
+    async def _try_direct_video_source_fallback(self, final_path: Path) -> Path | None:
+        """Last-resort download from the <video>/<source> URL inside the anchored fresh card."""
+        target = await self._resolve_verified_flow_download_target(fallback=True)
+        try:
+            await target.scroll_into_view_if_needed(timeout=5_000)
+        except Exception:
+            pass
+        try:
+            source_urls = await target.evaluate("""el => {
+                const urls = [];
+                const add = value => {
+                    const raw = String(value || '').trim();
+                    if (raw && !urls.includes(raw)) urls.push(raw);
+                };
+                let node = el;
+                for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
+                    if (node.matches?.('video')) {
+                        add(node.currentSrc); add(node.src); add(node.getAttribute('src'));
+                    }
+                    if (node.matches?.('source')) add(node.src || node.getAttribute('src'));
+                    for (const media of node.querySelectorAll?.('video,source') || []) {
+                        add(media.currentSrc); add(media.src); add(media.getAttribute('src'));
+                    }
+                }
+                return urls;
+            }""")
+        except Exception as exc:
+            log.warning("[Flow Download] Не удалось прочитать URL свежего <video>/<source>: %s", str(exc)[:180])
+            return None
+        source_urls = [str(url) for url in (source_urls or []) if str(url).strip()]
+        if not source_urls:
+            log.warning("[Flow Download] Fallback 720p/Original: в свежей карточке не найден HTTP video/source URL.")
+            return None
+        log.warning("[Flow Download] Fallback 720p/Original: меню недоступно; пробую прямой MP4 URL из свежей карточки (%s source URL).", len(source_urls))
+        return await _download_flow_video_from_source_urls(
+            self.page.context.request, source_urls, final_path,
+            validator=is_valid_video, duration_getter=get_duration, min_duration=4.0,
+        )
+
     async def wait_output_ready(
             self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
             baseline_body: str = "", kind: str = "video",
@@ -15064,6 +15809,8 @@ class FlowController:
         # One cookie-clear/reload/History-session recovery is allowed for this media target.
         # It covers both generic Flow errors and the new localized request-rate warning.
         self._flow_generic_error_recovery_used = False
+        self._flow_instant_generic_error_detected = False
+        self._flow_last_enter_at = None
 
         while attempt < prompt_submission_limit:
             # Final submission boundary: enforce the selected style even when an old
@@ -15407,16 +16154,11 @@ class FlowController:
         )
 
         async def reopen_menu():
-            try:
-                await self.page.keyboard.press("Escape")
-            except Exception:
-                pass
-            await self._resolve_verified_flow_download_target(fallback=True)
-            menu_button = await self._right_click_exact_tile(tile)
+            menu_button = await self._reopen_verified_video_download_menu(tile)
             if menu_button is None:
                 raise FlowTechnicalError("Не удалось повторно открыть меню скачивания готового видео в Flow")
             await menu_button.hover()
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.5)
             return menu_button
 
         await download.hover()
@@ -15478,7 +16220,20 @@ class FlowController:
                 raise
 
         # Priority 2: native/original download if upscale is missing or timed out.
-        download = await reopen_menu()
+        try:
+            download = await reopen_menu()
+        except Exception as menu_exc:
+            log.warning(
+                "[Flow Download] Fallback 720p/Original: UI-menu reopen failed (%s); trying the fresh card's direct <video>/<source> URL before abandoning this profile.",
+                str(menu_exc)[:180],
+            )
+            direct_path = await self._try_direct_video_source_fallback(final_path)
+            if direct_path is not None:
+                return direct_path
+            raise FlowTechnicalError(
+                "Не удалось повторно открыть меню скачивания готового видео в Flow; прямой MP4 fallback также не сработал. "
+                "Готовая карточка сохранена в Flow, генерацию заново не запускаю на этом этапе."
+            ) from menu_exc
         await self._resolve_verified_flow_download_target(fallback=True)
         native_options = (
             ("720p", None),
@@ -15506,8 +16261,12 @@ class FlowController:
                 except Exception:
                     pass
             detail = f"; апскейл ранее не вызвал загрузку: {type(high_res_error).__name__}" if high_res_error else ""
+            direct_path = await self._try_direct_video_source_fallback(final_path)
+            if direct_path is not None:
+                return direct_path
             raise FlowTechnicalError(
-                "Flow video готов, но не найден пункт прямой загрузки Original/720p после попытки апскейла"
+                "Flow video готов, но не найден пункт прямой загрузки Original/720p после попытки апскейла; "
+                "прямой MP4 fallback из свежей карточки также не сработал"
                 f"{detail}. Видимые пункты меню: {labels[:15]}"
             )
 
@@ -15519,11 +16278,16 @@ class FlowController:
                 lambda: self._click_verified_download_item(chosen), timeout=FLOW_DOWNLOAD_TIMEOUT,
             )
         except PlaywrightTimeoutError as exc:
+            log.warning("[Flow Download] Fallback 720p/Original: UI download event timed out; trying the direct MP4 source from the same fresh card.")
+            direct_path = await self._try_direct_video_source_fallback(final_path)
+            if direct_path is not None:
+                return direct_path
             body = re.sub(r"\s+", " ", await self.body_text()).strip()[-700:]
             detail = f"; апскейл ранее не вызвал загрузку за {FLOW_UPSCALE_DOWNLOAD_TIMEOUT}s: {type(high_res_error).__name__}" if high_res_error else ""
             raise FlowTechnicalError(
-                f"Flow создал видео, но загрузка '{chosen_label}' не началась за {FLOW_DOWNLOAD_TIMEOUT}s{detail}. "
-                f"Видео в Flow не удалялось; текст страницы: {body}"
+                f"Flow создал видео, но загрузка '{chosen_label}' не началась за {FLOW_DOWNLOAD_TIMEOUT}s{detail}; "
+                "прямой MP4 fallback также не сработал. Видео в Flow не удалялось; "
+                f"текст страницы: {body}"
             ) from exc
 
         await _save_playwright_download(
@@ -16851,10 +17615,91 @@ def extract_whisper_sentences(segments, start_time: float, audio_duration: float
 
 
 def _semantic_boundary_time(left: dict, right: dict) -> tuple[float, float]:
-    gap = max(0.0, float(right["start"]) - float(left["end"]))
-    # The cut stays in the silent gap and no more than 150 ms after the last word.
-    cut = min(float(right["start"]), float(left["end"]) + min(gap * 0.5, 0.15))
+    """Place a scene cut inside the Whisper pause, immediately before the next spoken beat."""
+    left_end = float(left["end"])
+    right_start = float(right["start"])
+    gap = max(0.0, right_start - left_end)
+    # Keep the visual change within at most 80 ms of the next word. The previous
+    # midpoint/left-biased cut could move a date or time-of-day scene 1-3 seconds early.
+    lead = min(0.08, gap * 0.10)
+    cut = max(left_end, right_start - lead)
     return cut, gap
+
+
+_SEMANTIC_ABSTRACT_TAIL_RE = re.compile(
+    r"(?i)\b(?:это\s+просто\s+случилось|и\s+это\s+всё|вот\s+и\s+всё|"
+    r"так\s+и\s+было|ничего\s+больше|просто\s+так|it\s+just\s+happened|"
+    r"that\s+was\s+it|that\s+was\s+all|and\s+that\s+was\s+it|"
+    r"it\s+simply\s+happened|y\s+eso\s+fue\s+todo|así\s+fue|"
+    r"i\s+tak\s+się\s+stało|i\s+to\s+wszystko)\b"
+)
+_SEMANTIC_STANDALONE_ACTION_RE = re.compile(
+    r"(?i)\b(?:entered|left|arrived|walked|ran|rode|drove|fired|shot|lifted|raised|"
+    r"opened|closed|handed|grabbed|pulled|pushed|shouted|answered|turned|fell|rose|"
+    r"struck|attacked|crossed|climbed|carried|dragged|built|broke|burned|"
+    r"вош\w*|выш\w*|приш\w*|уш\w*|побеж\w*|поех\w*|выстрел\w*|стрел\w*|"
+    r"подня\w*|открыл\w*|закрыл\w*|передал\w*|схват\w*|потян\w*|толкн\w*|"
+    r"крикн\w*|ответ\w*|повернул\w*|упал\w*|поднял\w*|удар\w*|атаков\w*|"
+    r"переш\w*|взобрал\w*|унёс\w*|унес\w*|постро\w*|сломал\w*|сжёг\w*|сжег\w*|"
+    r"entró|salió|llegó|corrió|disparó|levantó|abrió|cerró|entregó|agarró|"
+    r"krzyknął|krzyknęła|odpowiedział|podniósł|otworzył|zamknął|pobiegł)\b"
+)
+
+
+def _semantic_group_is_orphan(group_units: list[dict]) -> bool:
+    """Identify short abstract/transitional groups that should not own a slide."""
+    if not group_units:
+        return False
+    text = " ".join(str(item.get("text", "") or "") for item in group_units).strip()
+    words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", text)
+    duration = max(0.0, float(group_units[-1]["end"]) - float(group_units[0]["start"]))
+    if _SEMANTIC_ABSTRACT_TAIL_RE.search(text):
+        return True
+    has_independent_action = _SEMANTIC_STANDALONE_ACTION_RE.search(text) is not None
+    return (duration < 2.5 or len(words) <= 4) and not has_independent_action
+
+
+def _merge_semantic_orphan_groups(
+        groups: list[dict[str, Any]], units: list[dict], max_dur: float,
+) -> list[dict[str, Any]]:
+    """Merge tiny/abstract sentence groups into a neighbour when the duration budget allows."""
+    merged: list[dict[str, Any]] = []
+    pending_short: dict[str, Any] | None = None
+    for group in groups:
+        chunk = [x for x in units if int(group["from"]) <= int(x["id"]) <= int(group["to"])]
+        if not chunk:
+            continue
+        dur = float(chunk[-1]["end"]) - float(chunk[0]["start"])
+        is_short = dur < 6.5 or _semantic_group_is_orphan(chunk)
+        if is_short:
+            prev_start = (
+                float(next(x["start"] for x in units if int(x["id"]) == int(merged[-1]["from"])))
+                if merged else None
+            )
+            if merged and prev_start is not None and float(chunk[-1]["end"]) - prev_start <= float(max_dur) + 0.05:
+                merged[-1]["to"] = group["to"]
+            elif pending_short is None:
+                pending_short = dict(group)
+            else:
+                pending_short["to"] = group["to"]
+        else:
+            if pending_short is not None:
+                group = dict(group)
+                group["from"] = pending_short["from"]
+                group["scene_break"] = pending_short.get("scene_break", False)
+                pending_short = None
+            merged.append(dict(group))
+    if pending_short is not None:
+        if merged:
+            prev_start = float(next(x["start"] for x in units if int(x["id"]) == int(merged[-1]["from"])))
+            tail_end = float(next(x["end"] for x in units if int(x["id"]) == int(pending_short["to"])))
+            if tail_end - prev_start <= float(max_dur) + 0.05:
+                merged[-1]["to"] = pending_short["to"]
+            else:
+                merged.append(pending_short)
+        else:
+            merged.append(pending_short)
+    return merged
 
 
 def calculate_pause_aligned_intervals(
@@ -17020,7 +17865,7 @@ def plan_semantic_scene_intervals(
                 "Group these numbered Whisper transcript sentences into visual scenes for a documentary. Prioritize the main physical action and visible result in this exact narration interval; do not depict a static pose just because an incidental object is mentioned. "
                 f"Each scene MUST last {min_dur:.0f}-{max_dur:.1f} seconds and never exceed {SLIDE_MAX_DUR:.1f}s; target about {target_count} scenes "
                 "(acceptable count ±20%). Start a new scene when action, location, character, or time changes. "
-                "Set scene_break=true only for a genuine location, time, or story-act change; aim for roughly 25-35% of scenes, not every sentence boundary. "
+                "Set scene_break=true only for a genuine location, time, or story-act change; aim for roughly 25-35% of scenes, not every sentence boundary. Prefer boundaries at complete sentence endings (., !, ?, …) and genuine Whisper pauses. When a new sentence begins with a date, day, morning/evening, or a clear time/location change, begin the new visual scene at that sentence; do not pull its opening seconds into the previous scene. Never create a visual preview of an event before the sentence that first narrates it. "
                 "Return ONLY strict JSON array: [{\"from\":1,\"to\":3,\"scene_break\":false}, ...]. "
                 "Cover every sentence exactly once, in order, with contiguous ranges. Do not invent IDs.\n"
                 + numbered
@@ -17105,32 +17950,9 @@ def plan_semantic_scene_intervals(
             for pidx, piece in enumerate(pieces):
                 repaired.append({"from": piece[0]["id"], "to": piece[-1]["id"],
                                  "scene_break": bool(group.get("scene_break", False)) if pidx == 0 else False})
-        # Merge tiny groups with the preceding group to avoid flash-scene cuts.
-        merged = []
-        pending_short = None
-        for group in repaired:
-            chunk = [x for x in units if group["from"] <= x["id"] <= group["to"]]
-            dur = float(chunk[-1]["end"]) - float(chunk[0]["start"])
-            if dur < 6.5:
-                prev_start = float(next(x["start"] for x in units if x["id"] == merged[-1]["from"])) if merged else 0.0
-                if merged and (float(chunk[-1]["end"]) - prev_start) <= max_dur:
-                    merged[-1]["to"] = group["to"]
-                elif pending_short is None:
-                    pending_short = dict(group)
-                else:
-                    pending_short["to"] = group["to"]
-            else:
-                if pending_short is not None:
-                    group = dict(group)
-                    group["from"] = pending_short["from"]
-                    group["scene_break"] = pending_short.get("scene_break", False)
-                    pending_short = None
-                merged.append(dict(group))
-        if pending_short is not None:
-            if merged:
-                merged[-1]["to"] = pending_short["to"]
-            else:
-                merged.append(pending_short)
+        # Merge short/abstract orphan beats with a neighbouring sentence when the
+        # duration budget allows; do not let a four-word tail own a standalone slide.
+        merged = _merge_semantic_orphan_groups(repaired, units, max_dur)
         all_groups.extend(merged)
 
     # Convert sentence ranges to exact pause-centred scene boundaries.
@@ -26222,10 +27044,6 @@ async def process_project(
                     video_prompt, analysis.get("location_bible", {}),
                     str(scene_record.get("text", "")), scene_plan_video,
                 )
-                video_prompt = apply_location_prompt_lock(
-                    video_prompt, analysis.get("location_bible", {}),
-                    str(record.get("text", "")), scene_plan_video,
-                )
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
                         enforce_flow_ambience_only_audio(
@@ -26239,10 +27057,23 @@ async def process_project(
                     ), "video"
                 )
                 video_cast_mode = _scene_cast_mode(scene_plan_video)
+                video_scene_text = str(scene_record.get("text", ""))
+                video_prompt += "\n\n" + contextual_visual_integrity_rules(
+                    ctx, video_cast_mode, project_lang,
+                    reference_attached=video_cast_mode in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+                    crowd_bg=scene_crowd_bg(scene_plan_video, video_scene_text),
+                )
+                video_prompt = apply_cast_none_no_people_guard(
+                    video_prompt, scene_plan_video, video_scene_text,
+                )
                 video_references = references_for_scene(
                     character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
+                    scene_narration=video_scene_text,
                 ) if video_cast_mode else []
+                video_prompt = apply_scene_shot_framing_prompt(
+                    video_prompt, scene_plan_video, reference_attached=bool(video_references),
+                )
                 video_prompt = enforce_single_shot_multi_reference_prompt(video_prompt, len(video_references))
                 parallel_jobs.append({
                     "key": f"scene-video:{scene_index}", "kind": "video",
@@ -26312,23 +27143,27 @@ async def process_project(
                     f"CAST={cast_mode}" if cast_mode else "",
                     scene_record.get("prompt", ""),
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
+                    scene_narration=str(scene_record.get("text", "")),
                 )
                 if cast_mode == "NONE":
                     # CAST=NONE may still carry an animal-companion or location-only etalon.
                     # Apply the matching reference semantics without weakening the no-people rule.
                     if scene_references:
                         generation_prompt = add_reference_usage_instruction(
-                            generation_prompt, analysis.get("character_bible", {}), scene_references
+                            generation_prompt, analysis.get("character_bible", {}), scene_references,
+                            shot_framing=scene_shot_framing(scene_prompt_plan),
                         )
-                    generation_prompt = (
-                        generation_prompt
-                        + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
-                        "Illustrate only the scene's meaningful objects, setting, POV details, or visual metaphor."
+                    generation_prompt = apply_cast_none_no_people_guard(
+                        generation_prompt, scene_prompt_plan, str(scene_record.get("text", "")),
                     )
                 else:
                     generation_prompt = add_reference_usage_instruction(
-                        generation_prompt, analysis.get("character_bible", {}), scene_references
+                        generation_prompt, analysis.get("character_bible", {}), scene_references,
+                        shot_framing=scene_shot_framing(scene_prompt_plan),
                     )
+                generation_prompt = apply_scene_shot_framing_prompt(
+                    generation_prompt, scene_prompt_plan, reference_attached=bool(scene_references) and cast_mode != "NONE",
+                )
                 parallel_jobs.append({
                     "key": f"scene-image:{scene_index}", "kind": "image",
                     "prompt": generation_prompt, "target_file": image_target,
@@ -26498,6 +27333,10 @@ async def process_project(
                         + str(record.get("text", ""))
                         + (f"\n\nSCENE DIRECTION:\n{scene_plan_video}" if scene_plan_video else "")
                 )
+                video_prompt = apply_location_prompt_lock(
+                    video_prompt, analysis.get("location_bible", {}),
+                    str(record.get("text", "")), scene_plan_video,
+                )
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
                         enforce_flow_ambience_only_audio(
@@ -26512,10 +27351,22 @@ async def process_project(
                 )
                 try:
                     video_cast_mode = _scene_cast_mode(scene_plan_video)
+                    video_prompt += "\n\n" + contextual_visual_integrity_rules(
+                        ctx, video_cast_mode, project_lang,
+                        reference_attached=video_cast_mode in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+                        crowd_bg=scene_crowd_bg(scene_plan_video, str(record.get("text", ""))),
+                    )
+                    video_prompt = apply_cast_none_no_people_guard(
+                        video_prompt, scene_plan_video, str(record.get("text", "")),
+                    )
                     video_references = references_for_scene(
                         character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                         location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
+                        scene_narration=str(record.get("text", "")),
                     ) if video_cast_mode else []
+                    video_prompt = apply_scene_shot_framing_prompt(
+                        video_prompt, scene_plan_video, reference_attached=bool(video_references),
+                    )
                     video_prompt = enforce_single_shot_multi_reference_prompt(
                         video_prompt, len(video_references),
                     )
@@ -26800,23 +27651,28 @@ async def process_project(
                     f"CAST={cast_mode}" if cast_mode else "",
                     record.get("prompt", ""),
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
+                    scene_narration=str(record.get("text", "")),
                 )
                 if cast_mode == "NONE":
                     # Apply only the relevant companion/location reference instruction, then
                     # preserve the explicit no-people constraint for this environment shot.
                     if scene_reference_images:
                         generation_prompt = add_reference_usage_instruction(
-                            generation_prompt, analysis.get("character_bible", {}), scene_reference_images
+                            generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
+                            shot_framing=scene_shot_framing(scene_plan_for_effect),
                         )
-                    generation_prompt = (
-                            generation_prompt
-                            + "\n\nMANDATORY CAST OVERRIDE — CAST=NONE: no visible people, no protagonist, no human silhouettes or people in the background. "
-                              "Illustrate only the scene's meaningful objects, setting, POV details, or visual metaphor."
+                    generation_prompt = apply_cast_none_no_people_guard(
+                        generation_prompt, scene_plan_for_effect, str(record.get("text", "")),
                     )
                 else:
                     generation_prompt = add_reference_usage_instruction(
-                        generation_prompt, analysis.get("character_bible", {}), scene_reference_images
+                        generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
+                        shot_framing=scene_shot_framing(scene_plan_for_effect),
                     )
+                generation_prompt = apply_scene_shot_framing_prompt(
+                    generation_prompt, scene_plan_for_effect,
+                    reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
+                )
                 if scene_reference_images:
                     log.info(
                         "[Character Reference] Сцена %s | CAST=%s | использует: %s",
@@ -26872,7 +27728,12 @@ async def process_project(
                             project_lang,
                         )
                         strict_prompt = add_reference_usage_instruction(
-                            strict_prompt, analysis.get("character_bible", {}), scene_reference_images
+                            strict_prompt, analysis.get("character_bible", {}), scene_reference_images,
+                            shot_framing=scene_shot_framing(scene_plan_for_effect),
+                        )
+                        strict_prompt = apply_scene_shot_framing_prompt(
+                            strict_prompt, scene_plan_for_effect,
+                            reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
                         )
                         await generate_flow_with_failover(
                             manager,
@@ -26931,7 +27792,12 @@ async def process_project(
                             make_full_color_edge_to_edge_prompt(safe_retry_prompt), project_lang
                         )
                         safe_retry_generation_prompt = add_reference_usage_instruction(
-                            safe_retry_generation_prompt, analysis.get("character_bible", {}), scene_reference_images
+                            safe_retry_generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
+                            shot_framing=scene_shot_framing(scene_plan_for_effect),
+                        )
+                        safe_retry_generation_prompt = apply_scene_shot_framing_prompt(
+                            safe_retry_generation_prompt, scene_plan_for_effect,
+                            reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
                         )
                         await generate_flow_with_failover(
                             manager, playwright, "image",
