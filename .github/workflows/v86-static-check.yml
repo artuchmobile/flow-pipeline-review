@@ -1,0 +1,1273 @@
+name: V88.3.2 retained V87.1 Python 3.12 validation
+on:
+  push:
+    branches:
+      - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+    paths:
+      - flow_pipeline.py
+      - .github/workflows/v86-static-check.yml
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure FFmpeg is available for graph validation
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Install Pillow and Unicode font fallback for V87 cards
+        run: |
+          python -m pip install --disable-pip-version-check pillow numpy
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y fonts-dejavu-core
+          fi
+      - name: Compile flow_pipeline.py
+        run: python -m py_compile flow_pipeline.py
+      - name: Build Python symbol table
+        run: |
+          python - <<'PY'
+          import pathlib
+          import symtable
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          table = symtable.symtable(source, "flow_pipeline.py", "exec")
+          scopes = [table]
+          while scopes:
+              scope = scopes.pop()
+              for name in scope.get_identifiers():
+                  scope.lookup(name)
+              scopes.extend(scope.get_children())
+          print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
+          PY
+      - name: Isolated Whisper/V84 and V88.2.1 word-sync checks
+        run: |
+          python - <<'PY'
+          import ast
+          import difflib
+          import pathlib
+          import re
+          import unicodedata
+          from typing import Any
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+          wanted = {
+              "_normalized_narration_tokens", "_phonetic_merge_key",
+              "_merge_split_whisper_tokens", "_sync_whisper_word_timings", "proofread_whisper_segments",
+          }
+          nodes = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+          assert {node.name for node in nodes} == wanted
+          ns = {"Any": Any, "difflib": difflib, "re": re, "unicodedata": unicodedata}
+          exec(compile(ast.Module(body=nodes, type_ignores=[]), "proofread_tests.py", "exec"), ns)
+          proofread = ns["proofread_whisper_segments"]
+
+          import json
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+          narrator = {"id": "THE_NARRATOR", "name": "The Narrator",
+                      "narrative_role": "protagonist", "visual_reference_priority": "primary",
+                      "kind": "human"}
+          ns_bible = {
+              "Any": Any, "re": re, "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
+              "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+              "visual_style_label": lambda: "realistic",
+              "_repair_character_bible_json": json.loads,
+              "call_text_api": lambda prompt: json.dumps({"version": 5, "characters": [narrator]}),
+              "log": NullLog(),
+          }
+          minor_node = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == "_is_minor_character")
+          bible_node = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == "analyze_character_bible")
+          exec(compile(ast.Module(body=[minor_node, bible_node], type_ignores=[]), "bible_tests.py", "exec"), ns_bible)
+          assert ns_bible["analyze_character_bible"]("Сегодня мы отправимся в путешествие.")["characters"] == []
+          assert len(ns_bible["analyze_character_bible"]("Я жил там много лет. Я встретил старого друга.")["characters"]) == 1
+          assert len(ns_bible["analyze_character_bible"]("Сегодня мы отправимся в прошлое. В детстве я жил там.")["characters"]) == 1
+          ns_bible["call_text_api"] = lambda prompt: json.dumps({
+              "version": 5, "characters": [{**narrator, "id": "IVAN", "name": "Иван"}]
+          })
+          assert len(ns_bible["analyze_character_bible"]("Сегодня мы отправимся к истории Ивана.")["characters"]) == 1
+
+          def run(source_text, words):
+              segments = [{
+                  "start": 0.0, "end": 4.0,
+                  "text": "".join(item["word"] for item in words),
+                  "words": [dict(item) for item in words],
+              }]
+              timestamps = [(w["start"], w["end"]) for w in segments[0]["words"]]
+              result, stats = proofread(segments, source_text)
+              # Corrected narration may split or merge tokens. Segment bounds stay exact;
+              # resulting word intervals must remain ordered and within the original segment.
+              assert (result[0]["start"], result[0]["end"]) == (0.0, 4.0)
+              updated = result[0]["words"]
+              assert all(0.0 <= float(w["start"]) <= float(w["end"]) <= 4.0 for w in updated)
+              assert all(updated[i]["end"] <= updated[i + 1]["start"] for i in range(len(updated) - 1))
+              return "".join(w["word"] for w in result[0]["words"]), stats
+
+          def tokens(text):
+              parts = text.split()
+              return [{"word": word + (" " if i < len(parts) - 1 else ""),
+                       "start": float(i), "end": float(i) + 0.5}
+                      for i, word in enumerate(parts)]
+
+          corrected, _ = run("гору Эверест", tokens("гору Аверест"))
+          assert corrected == "гору Эверест", corrected
+
+          corrected, _ = run("Для них это дом.", tokens("Для них это дом?"))
+          assert corrected == "Для них это дом.", corrected
+
+          corrected, _ = run("у него на лбу", tokens("у него нобу"))
+          assert corrected == "у него на лбу", corrected
+
+          corrected, _ = run("из марева", tokens("из Марева"))
+          assert corrected == "из марева", corrected
+
+          corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
+          assert corrected == "Матео Сан-Херонимо", corrected
+
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"',
+              'PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"',
+              'PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"',
+              'PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"',
+          ))
+          assert "SLIDE_MAX_DUR = 9.5" in source
+          for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
+                         "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
+                         "xfade", "tpad", "CAST=PROTAGONIST", "Veo", "5000"):
+              assert marker in source, marker
+          for marker in ("STRICTLY NO TEXT LABELS", "NO CALLOUTS", "NO LOGOS/EMBLEMS",
+                         "never use a pitch-black or nearly blank dark frame",
+                         "physically coherent", "Empty character_bible is the correct result"):
+              assert marker in source, marker
+          # Execute the existing V84 behavior checks against this V85 source as well.
+          wanted_v84 = {
+              "_normalize_flow_policy_text", "detect_flow_agent_quota_banner",
+              "flow_image_candidate_is_eligible", "collect_transition_micro_sfx_events",
+              "visual_style_rules", "_scene_cast_mode", "references_for_scene",
+              "_scene_reference_aliases", "_scene_reference_subject_text",
+              "_scene_character_is_explicitly_visible",
+              "contextual_visual_integrity_rules",
+          }
+          nodes_v84 = [node for node in module.body
+                       if isinstance(node, ast.FunctionDef) and node.name in wanted_v84]
+          assert {node.name for node in nodes_v84} == wanted_v84
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+          ns_v84 = {
+              "Any": Any, "Path": pathlib.Path, "re": re, "unicodedata": unicodedata,
+              "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
+              "ACTIVE_VISUAL_STYLE_ID": "realistic",
+              "normalize_visual_style": lambda value: value or "realistic",
+              "narration_language_name": lambda value: "Russian" if value == "ru" else "English",
+              "log": NullLog(), "_scene_subject_text": lambda value: value,
+              "_is_detail_only_scene": lambda value: False, "_alias_count": lambda text, alias: 0,
+              "_character_alias_candidates": lambda entry, pool=None: [str(entry.get("name", ""))],
+              "_normalize_character_match_text": lambda value: value,
+              "_character_transliteration_aliases": lambda value: [],
+              "_strip_midas_service_and_negative_clauses": lambda value: value,
+              "is_valid_image": lambda path: True,
+          }
+          exec(compile(ast.Module(body=nodes_v84, type_ignores=[]), "v84_extracted_tests.py", "exec"), ns_v84)
+          ru = "warning Ошибка Вы достигли лимита на использование. Повторите попытку позже."
+          assert ns_v84["detect_flow_agent_quota_banner"](ru)
+          assert ns_v84["detect_flow_agent_quota_banner"](ru, ru) is None
+          assert ns_v84["detect_flow_agent_quota_banner"]("Warning: You've reached your usage limit. Please try again later.")
+          eligible = ns_v84["flow_image_candidate_is_eligible"]
+          assert not eligible(0.5, "new-result.jpg", set())
+          assert eligible(8.0, "new-result.jpg", set())
+          assert not eligible(8.0, "https://flow.google.com/asb/ref.jpg", {"https://flow.google.com/asb/ref.jpg"})
+          assert not eligible(8.0, "new-result.jpg", set(), inside_user_prompt=True)
+          bible = {"characters": [{
+              "name": "Hero", "narrative_role": "protagonist", "visual_reference_priority": "primary",
+              "kind": "human", "reference_image_path": "/tmp/hero-etalon.png",
+          }]}
+          selected = ns_v84["references_for_scene"](bible, "CAST=PROTAGONIST", "The other character enters.")
+          assert len(selected) == 1 and selected[0].name == "hero-etalon.png"
+          comic = ns_v84["visual_style_rules"]("video", "comic_explainer")
+          realistic = ns_v84["visual_style_rules"]("video", "realistic")
+          assert "NEVER Pixar/Disney 3D render" in comic
+          assert "NEVER Pixar/Disney 3D render" not in realistic
+          none_rules = ns_v84["contextual_visual_integrity_rules"]({}, "NONE", "ru")
+          assert "STRICTLY ZERO PEOPLE" in none_rules and "Animals" in none_rules
+          sfx = ns_v84["collect_transition_micro_sfx_events"]
+          intro_events = sfx(64.0, True, [{"transition_out": "cut", "end": 70.0}], 240.0)
+          whip_events = sfx(0.0, False, [{"transition_out": "whip_right", "transition_dur": 0.22, "end": 45.0}], 120.0)
+          quiet_events = sfx(0.0, False, [
+              {"transition_out": "cut", "transition_dur": 0.0, "end": 45.0},
+              {"transition_out": "dissolve", "transition_dur": 0.3, "end": 70.0}], 120.0)
+          assert intro_events and abs(intro_events[0] - 63.74) < 0.001
+          assert whip_events and abs(whip_events[0] - 44.89) < 0.001
+          assert quiet_events == []
+          assert "PERIOD/RURAL ROAD LOCK" not in source and "POV hands" not in source
+
+          # V86 isolated checks: local audio assets, media batching, cut-in timing and look filters.
+          import tempfile
+          from pathlib import Path
+          v86_wanted = {
+              "discover_audio_asset_categories", "choose_context_ambient_category",
+              "prepare_context_ambient_track", "build_context_ambient_filter",
+              "_estimate_sfx_peak_offset", "select_transition_sfx_assets",
+              "transition_sfx_asset_signature", "build_media_generation_order",
+              "build_slide_cutin_plan", "choose_parallax_motion_profile",
+              "build_unified_look_filter", "build_audio_mix_filter",
+          }
+          v86_nodes = [node for node in module.body
+                       if isinstance(node, ast.FunctionDef) and node.name in v86_wanted]
+          assert {node.name for node in v86_nodes} == v86_wanted
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+              def debug(self, *args, **kwargs): pass
+          ns_v86 = {
+              "Path": Path, "Any": Any, "re": re, "json": __import__("json"),
+              "hashlib": __import__("hashlib"), "math": __import__("math"),
+              "random": __import__("random"),
+              "FPS": 30, "SLIDE_CUTIN_MIN_DUR": 6.5,
+              "SLIDE_CUTIN_ZOOM_RANGE": (1.22, 1.34),
+              "SLIDE_CUTIN_VERSION": "2k-whisper-pause-cutin-v1",
+              "normalize_visual_style": lambda value: value or "realistic",
+              "ACTIVE_VISUAL_STYLE_ID": "realistic", "ENABLE_UNIFIED_LOOK_PASS": True,
+              "log": NullLog(),
+              "get_duration": lambda path: 1.0,
+              "FFMPEG_BIN": "ffmpeg", "np": None,
+              "subprocess": __import__("subprocess"),
+              "ProjectState": type("ProjectState", (), {}),
+              "AUDIO_ASSETS_DIR": Path("/tmp/flow_audio_assets"),
+              "ENABLE_CONTEXT_AMBIENT": True, "ENABLE_BACKGROUND_MUSIC": False,
+              "ENABLE_AMBIENT_MACRO_ACTS": True, "AMBIENT_MIN_ACT_DUR": 45.0,
+              "AMBIENT_ACT_XFADE_SEC": 4.0,
+              "call_text_api": lambda prompt: "room_neutral",
+              "scene_has_living_subject": lambda record, **kwargs: (bool(record.get("living")), "fixture"),
+              "VOICE_VOLUME_GAIN": 1.0, "CONTEXT_AMBIENT_GAIN_DB": -15.5,
+              "FLOW_INTRO_AUDIO_GAIN": 0.15, "FLOW_INTRO_AUDIO_PEAK_LIMIT": 0.15,
+          }
+          exec(compile(ast.Module(body=v86_nodes, type_ignores=[]), "v86_extracted_tests.py", "exec"), ns_v86)
+
+          import shutil
+          import subprocess
+          ffmpeg_path = shutil.which("ffmpeg")
+          assert ffmpeg_path, "FFmpeg binary is required for audio graph validation"
+
+          import struct
+          class FakeArray(list):
+              @property
+              def size(self):
+                  return len(self)
+              def astype(self, dtype):
+                  return self
+              def tobytes(self):
+                  return struct.pack("<" + "h" * len(self), *self)
+              def __getitem__(self, key):
+                  value = super().__getitem__(key)
+                  return FakeArray(value) if isinstance(key, slice) else value
+              def __sub__(self, other):
+                  return FakeArray(a - b for a, b in zip(self, other))
+          class FakeNumpy:
+              int16 = object()
+              float32 = object()
+              float64 = object()
+              @staticmethod
+              def frombuffer(buffer, dtype):
+                  return FakeArray(struct.unpack("<" + "h" * (len(buffer) // 2), buffer))
+              @staticmethod
+              def square(values, dtype=None):
+                  return FakeArray(value * value for value in values)
+              @staticmethod
+              def cumsum(values, dtype=None):
+                  total, result = 0.0, []
+                  for value in values:
+                      total += value
+                      result.append(total)
+                  return FakeArray(result)
+              @staticmethod
+              def concatenate(values):
+                  result = []
+                  for part in values:
+                      result.extend(part)
+                  return FakeArray(result)
+              @staticmethod
+              def argmax(values):
+                  return max(range(len(values)), key=lambda index: values[index])
+          ns_v86["np"] = FakeNumpy
+          real_subprocess_run = ns_v86["subprocess"].run
+          fake_samples = FakeArray([0] * 8000)
+          fake_samples[4000:4240] = [12000] * 240
+          class FakeCompletedProcess:
+              stdout = fake_samples.tobytes()
+              stderr = b""
+          ns_v86["subprocess"].run = lambda *args, **kwargs: FakeCompletedProcess()
+          peak_offset = ns_v86["_estimate_sfx_peak_offset"](Path("mock.mp3"))
+          assert 0.50 <= peak_offset <= 0.53, peak_offset
+          ns_v86["subprocess"].run = real_subprocess_run
+          ns_v86["_estimate_sfx_peak_offset"] = lambda path: peak_offset
+
+          router_categories = {
+              "room_neutral": [Path("neutral.mp3")],
+              "rain_soft": [Path("rain.mp3")],
+              "water_deep": [Path("water.mp3")],
+          }
+          assert ns_v86["choose_context_ambient_category"](
+              router_categories, {"setting": "indoor"}, "A calm general narration", "fixture"
+          ) == "room_neutral"
+          ns_v86["call_text_api"] = lambda prompt: "rain_soft"
+          assert ns_v86["choose_context_ambient_category"](
+              router_categories, {}, "A general narration", "fixture"
+          ) == "rain_soft"
+          ns_v86["call_text_api"] = lambda prompt: "rain_soft and water_deep"
+          assert ns_v86["choose_context_ambient_category"](
+              router_categories, {}, "A general narration", "fixture"
+          ) == "room_neutral"
+
+          class FakeState:
+              def __init__(self):
+                  self.data = {}
+                  self.work_dir = Path("/tmp")
+                  self.saved = False
+              def save(self):
+                  self.saved = True
+          fake_state = FakeState()
+          ns_v86["ENABLE_BACKGROUND_MUSIC"] = True
+          assert ns_v86["prepare_context_ambient_track"](
+              fake_state, "fixture", {}, "narration", 60.0, Path("/tmp/no_assets")
+          ) is None
+          assert fake_state.saved
+          assert fake_state.data["audio_mix"]["context_ambient_skipped"] == "background_music_enabled"
+          ns_v86["ENABLE_BACKGROUND_MUSIC"] = False
+
+          motion_ns = ns_v86["choose_parallax_motion_profile"]
+          first_motion = motion_ns(
+              {"prompt": "medium shot of a subject"}, "", {}, Path("first.jpg"),
+              scene_index=1, scene_duration=8.0,
+          )
+          second_motion = motion_ns(
+              {"prompt": "medium shot of a subject"}, "", {}, Path("second.jpg"),
+              scene_index=2, scene_duration=8.0, prev_pan_dirs=[first_motion["pan_dir"]],
+          )
+          family = lambda value: "left" if value in {"left", "diagonal_left"} else "right"
+          assert first_motion["pan_dir"] != "center" and second_motion["pan_dir"] != "center"
+          assert family(first_motion["pan_dir"]) != family(second_motion["pan_dir"])
+          assert 0.34 <= first_motion["depth_strength"] <= 0.44
+          portrait_motion = motion_ns(
+              {"prompt": "tight portrait close-up"}, "", {}, Path("portrait.jpg"),
+              scene_index=3, scene_duration=8.0,
+          )
+          assert 0.24 <= portrait_motion["depth_strength"] <= 0.32
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              (root / "ambients" / "room_neutral").mkdir(parents=True)
+              (root / "ambients" / "empty").mkdir(parents=True)
+              (root / "ambients" / "room_neutral" / "neutral.mp3").write_bytes(b"mock")
+              found = ns_v86["discover_audio_asset_categories"](root)
+              assert list(found) == ["room_neutral"] and len(found["room_neutral"]) == 1
+              assert ns_v86["discover_audio_asset_categories"](root / "missing") == {}
+
+              sfx_dir = root / "sfx_transitions"
+              sfx_dir.mkdir()
+              for filename in ("sub_hit_01.mp3", "whoosh_low_01.mp3"):
+                  (sfx_dir / filename).write_bytes(b"mock")
+              events = [
+                  {"time": 30.0, "transition": "fadeblack", "source": "intro_to_main"},
+                  {"time": 60.0, "transition": "whip_right", "source": "main_clip"},
+              ]
+              selected = ns_v86["select_transition_sfx_assets"](events, root, "project-x")
+              assert len(selected) == 2
+              assert Path(selected[0]["asset"]).name.startswith("sub_hit_")
+              assert Path(selected[1]["asset"]).name.startswith("whoosh_low_")
+              assert abs(selected[0]["start"] - 29.485) < 0.001
+              assert abs(selected[1]["start"] - 59.485) < 0.001
+              signatures = ns_v86["transition_sfx_asset_signature"](selected)
+              assert len(signatures) == 2 and signatures[0]["size_bytes"] is not None
+              generic_dir = root / "generic" / "sfx_transitions"
+              generic_dir.mkdir(parents=True)
+              (generic_dir / "transition_01.mp3").write_bytes(b"mock")
+              fallback = ns_v86["select_transition_sfx_assets"](events[:1], root / "generic", "project-x")
+              assert len(fallback) == 1 and Path(fallback[0]["asset"]).name == "transition_01.mp3"
+
+          mix_graph = ns_v86["build_audio_mix_filter"](
+              80.0, voice_gain=1.0, has_source_audio=False,
+              music_input_index=None, ambient_input_index=2, music_gain=0.2,
+          )
+          assert "asplit=2[voice][voice_sidechain]" in mix_graph
+          assert "equalizer=f=2000:t=q:w=1.2:g=-3.5" in mix_graph
+          assert "volume=-15.50dB" in mix_graph
+          assert "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1" in mix_graph
+          assert "amix=inputs=2:duration=first:normalize=0" in mix_graph
+          music_graph = ns_v86["build_audio_mix_filter"](
+              80.0, voice_gain=1.0, has_source_audio=True,
+              music_input_index=2, ambient_input_index=None, music_gain=0.2,
+          )
+          assert "[0:a]highpass=f=100" in music_graph and "[2:a]aresample=44100" in music_graph
+          assert "amix=inputs=3:duration=first:normalize=0" in music_graph
+
+          if ffmpeg_path:
+              with tempfile.TemporaryDirectory() as ffmpeg_tmp:
+                  rendered_mix = Path(ffmpeg_tmp) / "sidechain_graph_test.mp4"
+                  command = [
+                      ffmpeg_path, "-y", "-v", "error",
+                      "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=0.75",
+                      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.75",
+                      "-f", "lavfi", "-i", "sine=frequency=110:sample_rate=44100:duration=0.75",
+                      "-filter_complex", mix_graph, "-map", "0:v:0", "-map", "[a]",
+                      "-t", "0.75", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                      "-c:a", "aac", str(rendered_mix),
+                  ]
+                  subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                  assert rendered_mix.is_file() and rendered_mix.stat().st_size > 1000
+
+          filter_graph = ns_v86["build_context_ambient_filter"](3, 80.0, 30.0)
+          assert filter_graph.count("acrossfade=d=3.000:c1=tri:c2=tri") == 2
+          assert "atrim=duration=80.000000" in filter_graph
+          assert "afade=t=in:st=0:d=1.500" in filter_graph
+          assert "afade=t=out:st=78.000000:d=2.000" in filter_graph
+          if ffmpeg_path:
+              ambient_command = [
+                  ffmpeg_path, "-y", "-v", "error",
+                  "-f", "lavfi", "-i", "sine=frequency=110:sample_rate=44100:duration=5",
+                  "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100:duration=5",
+                  "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=5",
+                  "-filter_complex", filter_graph, "-map", "[ambient_out]",
+                  "-t", "8", "-f", "null", "-",
+              ]
+              subprocess.run(
+                  ambient_command, check=True, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, timeout=60,
+              )
+          print("FFmpeg graph checks: PASS (sidechain voice/ambient mix and acrossfade loop)")
+          ambient_function_node = next(
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name == "prepare_context_ambient_track"
+          )
+          ambient_function_source = ast.get_source_segment(source, ambient_function_node)
+          assert ambient_function_source and "-stream_loop" not in ambient_function_source
+
+          video_order, image_order = ns_v86["build_media_generation_order"]([
+              {"media_type": "image"}, {"media_type": "video"},
+              {"media_type": "image"}, {"media_type": "video"},
+          ])
+          assert video_order == [1, 3] and image_order == [0, 2]
+
+          cutin = None
+          for scene_index in range(100):
+              candidate = ns_v86["build_slide_cutin_plan"](
+                  2048, 1152, 7.8, 3.9, scene_index, project_key="fixture"
+              )
+              if candidate["enabled"]:
+                  cutin = candidate
+                  break
+          assert cutin is not None
+          frequency = [
+              ns_v86["build_slide_cutin_plan"](
+                  2048, 1152, 7.8, 3.9, index, project_key="fixture"
+              )["enabled"] for index in range(100)
+          ]
+          assert 35 <= sum(frequency) <= 65, sum(frequency)
+          assert 0.35 <= cutin["split_seconds"] / 7.8 <= 0.65
+          assert abs(cutin["phase1_seconds"] + cutin["phase2_seconds"] - 7.8) < 1e-6
+          assert 1.22 <= cutin["zoom_factor"] <= 1.34
+          assert cutin["focus_x"] != 0.5 and cutin["focus_y"] != 0.5
+          assert not ns_v86["build_slide_cutin_plan"](1919, 1080, 7.8, 3.9, 1)["enabled"]
+          assert not ns_v86["build_slide_cutin_plan"](2048, 7, 6.0, None, 1)["enabled"]
+
+          realistic_look = ns_v86["build_unified_look_filter"]("realistic")
+          comic_look = ns_v86["build_unified_look_filter"]("comic_explainer")
+          assert "noise=alls=3:allf=t+u" in realistic_look
+          assert "noise=" not in comic_look and "contrast=1.015" in comic_look
+
+          for marker in (
+              "CONTEXT_AMBIENT_GAIN_DB = -15.5", "TRANSITION_SFX_GAIN_DB = -13.5",
+              "lowpass=f=4200",
+              "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1",
+              "equalizer=f=2000:t=q:w=1.2:g=-3.5", "loop_crossfade: float = 3.0",
+              "def build_transition_sfx_event_records", "def select_transition_sfx_assets",
+              "def _run_transition_sfx_asset_mix", "def build_media_generation_order",
+              "def build_slide_cutin_plan", "cut_in_enabled=bool(cutin_plan.get(\"enabled\"))",
+              "def build_unified_look_filter", "if burn_subtitles:", "subtitles=filename=",
+              "def _estimate_sfx_peak_offset", "peak_offset = _estimate_sfx_peak_offset(asset)",
+              "def build_audio_mix_filter", "filter_complex = build_audio_mix_filter(",
+              "ambient_path=ambient_path", "transition_sfx_events=sfx_asset_events",
+              "video_batch_indices, image_batch_indices",
+              "def transition_sfx_asset_signature", "mtime_ns",
+              "with _DEPTH_RENDER_LOCK",
+              "expected_frames=split_frame", "expected_frames=phase2_frames", "expected_frames=target_frames",
+              "delta >= max(0.035, 1.0 / max(1, int(FPS)))",
+          ):
+              assert marker in source, marker
+
+          motion_function = next(
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name == "choose_parallax_motion_profile"
+          )
+          motion_source = ast.get_source_segment(source, motion_function).casefold()
+          for niche_word in ("ocean", "mountain", "desert", "valley", "river", "forest", "coast"):
+              assert niche_word not in motion_source, niche_word
+
+          print("V86 + V85 + V84 isolated checks: PASS (ambient discovery/loop, real SFX/fallback, media batches, 2K cut-in timing, style look pass, Whisper and V84 regressions)")
+          PY
+      - name: Isolated atomic JSON and MiDaS negative-marker regressions
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          import os
+          import pathlib
+          import re
+          import threading
+          import time
+          import uuid
+          from typing import Any
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          # Test the actual production function with os.replace failing twice as WinError 5.
+          atomic_node = next(
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name == "atomic_write_json"
+          )
+          ns_atomic = {
+              "Any": Any, "Path": pathlib.Path, "os": os, "json": json,
+              "threading": threading, "time": time, "uuid": uuid,
+              "_ATOMIC_WRITE_LOCKS": {},
+              "_ATOMIC_WRITE_LOCKS_GUARD": threading.Lock(),
+          }
+          exec(compile(ast.Module(body=[atomic_node], type_ignores=[]),
+                       "atomic_write_regression.py", "exec"), ns_atomic)
+
+          import tempfile
+          with tempfile.TemporaryDirectory(prefix="atomic-write-test-") as temp_dir:
+              target = pathlib.Path(temp_dir) / "state.json"
+              real_replace = os.replace
+              attempts = {"count": 0}
+
+              def fail_first_two_replaces(src_path, dst_path):
+                  attempts["count"] += 1
+                  if attempts["count"] <= 2:
+                      error = PermissionError(5, "Access is denied", str(dst_path))
+                      try:
+                          error.winerror = 5
+                      except (AttributeError, TypeError):
+                          pass
+                      raise error
+                  return real_replace(src_path, dst_path)
+
+              os.replace = fail_first_two_replaces
+              try:
+                  ns_atomic["atomic_write_json"](target, {"scene": 17, "ok": True})
+              finally:
+                  os.replace = real_replace
+
+              assert attempts["count"] == 3, attempts
+              assert json.loads(target.read_text(encoding="utf-8")) == {"scene": 17, "ok": True}
+              leftovers = list(pathlib.Path(temp_dir).glob("*.tmp"))
+              assert not leftovers, leftovers
+
+          # Execute the real MiDaS prompt classifier and its production regexes in isolation.
+          living_functions = {
+              "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_strip_midas_service_and_negative_clauses",
+              "_find_positive_living_match", "scene_has_living_subject",
+          }
+          living_patterns = {
+              "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+              "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+          }
+          living_nodes = [
+              node for node in module.body
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in living_functions
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id in living_patterns
+                          for target in node.targets)
+              )
+          ]
+          assert living_functions == {
+              node.name for node in living_nodes if isinstance(node, ast.FunctionDef)
+          }
+          ns_living = {
+              "Any": Any, "Path": pathlib.Path, "re": re,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+              "_scene_cast_mode": lambda *texts: None,
+              "_scene_subject_text": lambda value: str(value or ""),
+          }
+          exec(compile(ast.Module(body=living_nodes, type_ignores=[]),
+                       "midas_marker_regression.py", "exec"), ns_living)
+
+          negative_prompt = "STRICTLY ZERO PEOPLE: no human figures, sunlit coastal pier"
+          negative_result = ns_living["scene_has_living_subject"]({"prompt": negative_prompt})
+          assert negative_result[0] is False, negative_result
+
+          positive_prompt = "an old fisherman standing on a pier"
+          positive_result = ns_living["scene_has_living_subject"]({"prompt": positive_prompt, "scene_description": positive_prompt})
+          assert positive_result == (True, "scene description marker 'fisherman'"), positive_result
+
+          print("Atomic JSON retry/cleanup and MiDaS negative-marker regressions: PASS")
+          PY
+
+      - name: V87 ambient, MiDaS, callout and hook behavior checks
+        run: |
+          python - <<'PY'
+          import ast
+          import difflib
+          import hashlib
+          import json
+          import math
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import unicodedata
+          from collections import defaultdict
+          from pathlib import Path
+          from typing import Any
+          from PIL import Image
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+              def debug(self, *args, **kwargs): pass
+
+          # Ambient macro-act planning, smoothing, deterministic categories and a real FFmpeg crossfade.
+          ambient_names = {
+              "build_ambient_macro_act_blocks", "assign_ambient_macro_act_categories",
+              "merge_ambient_macro_acts", "build_ambient_macro_act_crossfade_filter",
+              "build_context_ambient_filter",
+          }
+          ambient_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in ambient_names
+          ]
+          assert ambient_names == {node.name for node in ambient_nodes}
+          ambient_ns = {
+              "Any": Any, "Path": Path, "math": math, "json": json, "re": re,
+              "hashlib": hashlib, "log": NullLog(),
+              "AMBIENT_MIN_ACT_DUR": 45.0, "AMBIENT_ACT_XFADE_SEC": 4.0,
+          }
+          exec(compile(ast.Module(body=ambient_nodes, type_ignores=[]),
+                       "v87_ambient_tests.py", "exec"), ambient_ns)
+          assert "CONTEXT_AMBIENT_GAIN_DB = -15.5" in source
+          assert "TRANSITION_SFX_GAIN_DB = -13.5" in source
+          assert "lowpass=f=4200" in source
+          assert "sidechaincompress=threshold=0.02:ratio=2.5:attack=100:release=700:makeup=1" in source
+
+          whisper = [
+              {"start": 0.0, "end": 52.0, "text": "Opening outdoor narration with wind"},
+              {"start": 52.0, "end": 111.0, "text": "The story moves into the old room"},
+              {"start": 111.0, "end": 150.0, "text": "The final room detail"},
+          ]
+          blocks = ambient_ns["build_ambient_macro_act_blocks"](whisper, 150.0)
+          assert len(blocks) == 2, blocks
+          assert all(row["end"] - row["start"] >= 45.0 for row in blocks), blocks
+
+          category_calls = []
+          def fake_ambient_router(prompt):
+              category_calls.append(prompt)
+              return json.dumps({"acts": [
+                  {"index": 1, "category": "wind_open"},
+                  {"index": 2, "category": "room_neutral"},
+              ]})
+          ambient_ns["call_text_api"] = fake_ambient_router
+          categories = {
+              "wind_open": [Path("wind_open_01.mp3")],
+              "room_neutral": [Path("room_neutral_03.mp3")],
+              "empty_noise": [],
+          }
+          selected = ambient_ns["assign_ambient_macro_act_categories"](
+              categories, blocks, {}, "A journey from the road into a room", "project-test", "RU",
+          )
+          assert len(category_calls) == 1
+          assert "empty_noise" not in category_calls[0]
+          assert [row["category"] for row in selected] == ["wind_open", "room_neutral"]
+
+          raw_three_acts = [
+              {"start": 0.0, "end": 60.0, "category": "wind_open", "summary": "outside"},
+              {"start": 60.0, "end": 112.0, "category": "room_neutral", "summary": "inside"},
+              {"start": 112.0, "end": 150.0, "category": "room_neutral", "summary": "short tail"},
+          ]
+          merged = ambient_ns["merge_ambient_macro_acts"](raw_three_acts, 150.0)
+          assert len(merged) == 2, merged
+          assert [(row["start"], row["end"]) for row in merged] == [(0.0, 60.0), (60.0, 150.0)]
+          assert all(row["end"] - row["start"] >= 45.0 for row in merged)
+          ambient_graph = ambient_ns["build_ambient_macro_act_crossfade_filter"](
+              [60.0, 90.0], 150.0, 4.0,
+          )
+          assert "acrossfade=d=4.0:c1=tri:c2=tri" in ambient_graph
+          assert "atrim=duration=150.000000" in ambient_graph
+          ffmpeg = shutil.which("ffmpeg")
+          ffprobe = shutil.which("ffprobe")
+          assert ffmpeg and ffprobe, "FFmpeg/FFprobe required for V87 duration test"
+          with tempfile.TemporaryDirectory(prefix="v87-ambient-") as temp_dir:
+              ambient_output = Path(temp_dir) / "ambient_macro.wav"
+              silence = "anullsrc=channel_layout=stereo:sample_rate=44100"
+              subprocess.run([
+                  ffmpeg, "-y", "-v", "error",
+                  "-f", "lavfi", "-i", silence,
+                  "-f", "lavfi", "-i", silence,
+                  "-filter_complex", ambient_graph, "-map", "[ambient_out]",
+                  "-c:a", "pcm_s16le", "-t", "150.000", str(ambient_output),
+              ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+              actual_ambient_duration = float(subprocess.check_output([
+                  ffprobe, "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", str(ambient_output),
+              ], text=True).strip())
+              assert abs(actual_ambient_duration - 150.0) < 0.05, actual_ambient_duration
+
+          # MiDaS: negative human phrases are masked locally, later positive people remain visible.
+          living_names = {
+              "_strip_prompt_boilerplate", "_mask_negative_human_phrases",
+              "_strip_midas_service_and_negative_clauses",
+              "_find_positive_living_match", "scene_has_living_subject",
+          }
+          living_patterns = {
+              "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+              "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+          }
+          living_nodes = [
+              node for node in module.body
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in living_names
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id in living_patterns
+                          for target in node.targets)
+              )
+          ]
+          assert living_names == {
+              node.name for node in living_nodes if isinstance(node, ast.FunctionDef)
+          }
+          living_ns = {
+              "Any": Any, "Path": Path, "re": re,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+          }
+          exec(compile(ast.Module(body=living_nodes, type_ignores=[]),
+                       "v87_midas_tests.py", "exec"), living_ns)
+          find_person = living_ns["_find_positive_living_match"]
+          for negative in (
+              "STRICTLY ZERO PEOPLE, no visible human presence, rustic clay hut",
+              "without any human figures in the courtyard",
+          ):
+              assert find_person(negative) is None, (negative, find_person(negative))
+          for positive in (
+              "an old woman sitting near a hearth",
+              "lone fisherman on a pier",
+          ):
+              assert find_person(positive) is not None, (positive, find_person(positive))
+          mixed = find_person("no people in the distance, but a lone woman lying on a cot")
+          assert mixed is not None and mixed.group(0).casefold() == "woman", mixed
+
+          # Programmatic callout selection, spacing/rate gates, Unicode PNGs and final filter order.
+          callout_names = {
+              "_callout_normalized_tokens", "_callout_number_word_value",
+              "_callout_numeric_value", "_callout_token_matches",
+              "_callout_token_supported", "_callout_is_numeric_token",
+              "plan_programmatic_callouts", "render_programmatic_callout_png",
+              "build_programmatic_callout_ffmpeg_input_args",
+              "build_programmatic_callout_filter_graph",
+          }
+          callout_pattern_names = {"_CALLOUT_ABBREVIATION_GROUPS"}
+          callout_nodes = [
+              node for node in module.body
+              if (
+                  isinstance(node, ast.FunctionDef) and node.name in callout_names
+              ) or (
+                  isinstance(node, ast.Assign)
+                  and any(
+                      isinstance(target, ast.Name) and target.id in callout_pattern_names
+                      for target in node.targets
+                  )
+              )
+          ]
+          assert callout_names == {
+              node.name for node in callout_nodes if isinstance(node, ast.FunctionDef)
+          }
+          callout_ns = {
+              "Any": Any, "Path": Path, "re": re, "unicodedata": unicodedata,
+              "hashlib": hashlib, "json": json, "math": math, "os": os,
+              "difflib": difflib, "defaultdict": __import__("collections").defaultdict,
+              "log": NullLog(), "normalize_visual_style": lambda value: value or "realistic",
+              "ENABLE_PROGRAMMATIC_CALLOUTS": True, "CALLOUTS_GUI_ENABLED": True,
+              "CALLOUT_MAX_PER_MINUTE": 1.2,
+              "CALLOUT_MIN_GAP_SEC": 18.0,
+              "FPS": 30,
+              "PROGRAMMATIC_CALLOUT_VERSION": "programmatic-png-callouts-look-overlay-ass-v87",
+          }
+          candidates = [
+              {"type": "date", "title": "1894 Mexico", "subtitle": "", "start_sec": 2.5, "duration_sec": 3.5},
+              {"type": "date", "title": "Mexico coast", "subtitle": "", "start_sec": 4.0, "duration_sec": 3.5},
+              {"type": "location", "title": "old harbor", "subtitle": "", "start_sec": 12.0, "duration_sec": 3.5},
+              {"type": "date", "title": "Jastarnia 1938", "subtitle": "", "start_sec": 28.0, "duration_sec": 3.5},
+              {"type": "location", "title": "coastal road", "subtitle": "", "start_sec": 44.0, "duration_sec": 3.5},
+              {"type": "chapter", "title": "small town", "subtitle": "", "start_sec": 116.0, "duration_sec": 3.5},
+          ]
+          callout_calls = []
+          def fake_callout_router(prompt):
+              callout_calls.append(prompt)
+              return json.dumps({"cards": candidates}, ensure_ascii=False)
+          callout_ns["call_text_api"] = fake_callout_router
+          exec(compile(ast.Module(body=callout_nodes, type_ignores=[]),
+                       "v87_callout_tests.py", "exec"), callout_ns)
+          transcript = [
+              {"start": 0.0, "end": 8.0, "text": "The year 1894 shaped the history of Mexico and its coast"},
+              {"start": 10.0, "end": 15.0, "text": "An old harbor became a meeting place"},
+              {"start": 25.0, "end": 34.0, "text": "Jastarnia in 1938 stood beside the sea"},
+              {"start": 48.0, "end": 56.0, "text": "A coastal road connected two villages"},
+              {"start": 111.0, "end": 119.0, "text": "The ending returns to the small town"},
+          ]
+          cards = callout_ns["plan_programmatic_callouts"](transcript, 120.0, "PL", "project-test")
+          assert len(callout_calls) == 1
+          assert [card["title"] for card in cards] == ["1894 Mexico", "Jastarnia 1938"], cards
+          assert cards[1]["start_sec"] - cards[0]["start_sec"] >= 18.0
+          assert len(cards) <= int(math.floor(120.0 / 60.0 * 1.2))
+
+          with tempfile.TemporaryDirectory(prefix="v87-callout-png-") as temp_dir:
+              for index, title in enumerate(("1894 • Мексика", "Jastarnia — 1938"), start=1):
+                  png_path = Path(temp_dir) / f"callout_{index}.png"
+                  rendered = callout_ns["render_programmatic_callout_png"](
+                      {"type": "date", "title": title, "subtitle": ""}, png_path, "realistic",
+                  )
+                  assert rendered == png_path and png_path.is_file() and png_path.stat().st_size > 64
+                  with Image.open(png_path) as image:
+                      assert image.mode == "RGBA", image.mode
+                      assert image.width <= int(1920 * 0.38), image.size
+                      assert image.height > 0
+              graph_cards = [
+                  {"png_path": "one.png", "start_sec": 4.0, "end_sec": 7.5},
+                  {"png_path": "two.png", "start_sec": 28.0, "end_sec": 31.5},
+              ]
+              overlay_graph = callout_ns["build_programmatic_callout_filter_graph"](
+                  "eq=contrast=1.02,noise=alls=3:allf=t+u",
+                  "subtitles=filename='captions.ass':force_style='FontSize=40'",
+                  graph_cards,
+              )
+              assert overlay_graph.index("[0:v]eq=") < overlay_graph.index("overlay=x=64:y=64")
+              assert overlay_graph.index("noise=alls=3") < overlay_graph.index("overlay=x=64:y=64")
+              assert overlay_graph.index("overlay=x=64:y=64") < overlay_graph.rindex("subtitles=filename=")
+              assert "fade=t=in:st=4.000:d=0.350:alpha=1" in overlay_graph
+
+          # Dynamic hook pacing: select a Whisper pause at 3.8s, keep the same output clock.
+          hook_names = {"build_hook_punchin_plan", "build_hook_punchin_video_filter", "hook_punchin_crop_geometry"}
+          hook_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in hook_names
+          ]
+          assert hook_names == {node.name for node in hook_nodes}
+          hook_ns = {
+              "Any": Any, "re": re, "hashlib": hashlib, "FPS": 30,
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "ENABLE_HOOK_PUNCHIN": True, "HOOK_WINDOW_SEC": 28.0,
+              "HOOK_PUNCHIN_MIN_DUR": 6.8, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
+              "HOOK_START_TRIM_SECONDS": 0.4,
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
+          }
+          exec(compile(ast.Module(body=hook_nodes, type_ignores=[]),
+                       "v87_hook_tests.py", "exec"), hook_ns)
+          whisper_words = [{
+              "start": 0.0, "end": 8.0,
+              "words": [
+                  {"start": 3.1, "end": 3.65, "word": "The"},
+                  {"start": 3.95, "end": 4.2, "word": "story"},
+              ],
+          }]
+          plan = hook_ns["build_hook_punchin_plan"](whisper_words, 0.0, 8.0, 8.0, 8.0)
+          assert plan["enabled"] and abs(plan["split_seconds"] - 3.8) < 0.001, plan
+          assert 1.14 <= plan["zoom_factor"] <= 1.18, plan
+          assert plan["start_trim"] == 0.0
+          trimmed_plan = hook_ns["build_hook_punchin_plan"](whisper_words, 0.0, 8.0, 8.8, 8.0)
+          assert trimmed_plan["start_trim"] == 0.4, trimmed_plan
+          assert abs(trimmed_plan["split_seconds"] - 3.4) < 0.001, trimmed_plan
+          hook_filter = hook_ns["build_hook_punchin_video_filter"](
+              plan["split_seconds"], plan["zoom_factor"], plan["focus_x"], plan["focus_y"],
+              speed_factor=1.0, fps=30,
+          )
+          assert "split=2" in hook_filter and "concat=n=2:v=1:a=0" in hook_filter
+          assert "trim=duration=3.800000" in hook_filter and "trim=start=3.800000" in hook_filter
+          with tempfile.TemporaryDirectory(prefix="v87-hook-") as temp_dir:
+              hook_output = Path(temp_dir) / "hook_punchin.mp4"
+              hook_command = [
+                  ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                  "testsrc2=size=1920x1080:rate=30:duration=8",
+                  "-filter_complex", hook_filter, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                  "-crf", "28", "-pix_fmt", "yuv420p", "-t", "8.000", str(hook_output),
+              ]
+              try:
+                  subprocess.run(
+                      hook_command, check=True, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.PIPE, timeout=180,
+                  )
+              except subprocess.CalledProcessError as exc:
+                  raise AssertionError(
+                      "FFmpeg hook graph failed: " + (exc.stderr or b"").decode("utf-8", errors="replace")
+                  ) from exc
+              actual_hook_duration = float(subprocess.check_output([
+                  ffprobe, "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", str(hook_output),
+              ], text=True).strip())
+              assert abs(actual_hook_duration - 8.0) < 0.05, actual_hook_duration
+
+          # Log hygiene and integration seams; final Project Cleanup remains untouched.
+          log_names = {"intro_audio_status_message"}
+          log_nodes = [
+              node for node in module.body
+              if isinstance(node, ast.FunctionDef) and node.name in log_names
+          ]
+          log_ns = {}
+          exec(compile(ast.Module(body=log_nodes, type_ignores=[]), "v87_log_tests.py", "exec"), log_ns)
+          silent_message = log_ns["intro_audio_status_message"](False)
+          audio_message = log_ns["intro_audio_status_message"](True)
+          assert "intro_ambience=False" in silent_message and "gain=0.150" not in silent_message
+          assert "intro_ambience=True" in audio_message and "gain=0.150" in audio_message
+          assert '[Pipeline] Version: %s", PIPELINE_VERSION' in source
+          assert 'intro_has_audio = has_audio_stream(Path(intro["output"]))' in source
+          assert "narration_segments=narration_segments, clip_start=shot_start" in source
+          assert "narration_segments=segments, clip_start=float(record.get" in source
+          assert '"-ss", f"{start_trim:.3f}"' in source
+          assert "video_insert_master_version" in source
+          assert "callout_cards=callout_cards" in source
+          assert "whisper_segments=segments" in source
+          print("V87 ambient macro-acts, MiDaS negation, Pillow callouts, hook punch-in, logging and Resume: PASS")
+          PY
+
+      - name: V87.1 visual QA, character binding, Whisper merge, hook headroom and MiDaS tests
+        run: |
+          python - <<'PY'
+          import ast
+          import difflib
+          import hashlib
+          import math
+          import os
+          import pathlib
+          import re
+          import tempfile
+          import unicodedata
+          from pathlib import Path
+          from typing import Any
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFilter
+          import subprocess
+          import shutil
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+              def debug(self, *args, **kwargs): pass
+
+          def extract_functions(names):
+              nodes = [
+                  node for node in module.body
+                  if isinstance(node, ast.FunctionDef) and node.name in names
+              ]
+              found = {node.name for node in nodes}
+              assert found == set(names), (set(names) - found)
+              return nodes
+
+          # 1) Image QA: full-frame normal landscape, colored pillarboxes, blurred pillarboxes,
+          # and a foreign 11% right-edge strip with a real crop/resize.
+          qa_names = {
+              "_image_frame_edge_report", "_only_side_seam_issues",
+              "repair_image_side_seam", "image_quality_issues",
+          }
+          qa_ns = {
+              "Any": Any, "Path": Path, "Image": Image, "np": np, "os": os,
+              "log": NullLog(), "_looks_photorealistic_in_2d_style": lambda image: False,
+          }
+          exec(compile(ast.Module(body=extract_functions(qa_names), type_ignores=[]),
+                       "v871_image_qa.py", "exec"), qa_ns)
+
+          def textured(width, height, seed=7):
+              rng = np.random.default_rng(seed)
+              y, x = np.mgrid[0:height, 0:width]
+              noise = rng.normal(0.0, 2.0, size=(height, width))
+              out = np.empty((height, width, 3), dtype=np.float32)
+              out[..., 0] = 118 + 48 * np.sin(x * 0.018) + 35 * np.cos(y * 0.025) + noise
+              out[..., 1] = 112 + 42 * np.cos(x * 0.013 + y * 0.006) + 32 * np.sin(y * 0.019) + noise
+              out[..., 2] = 132 + 38 * np.sin(x * 0.009 + y * 0.015) + 26 * np.cos(y * 0.022) + noise
+              return np.clip(out, 0, 255).astype(np.uint8)
+
+          def make_square(side_mode):
+              center = textured(1080, 1080, 21)
+              canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+              if side_mode == "solid":
+                  canvas[:, :420] = (174, 139, 94)
+                  canvas[:, 1500:] = (162, 128, 88)
+              else:
+                  # Low-frequency blurred side fills: varied colour, little edge energy.
+                  yy = np.arange(1080, dtype=np.float32)[:, None]
+                  xx = np.arange(420, dtype=np.float32)[None, :]
+                  left = np.empty((1080, 420, 3), dtype=np.float32)
+                  right = np.empty_like(left)
+                  for channel, base in enumerate((154.0, 126.0, 91.0)):
+                      low = 22.0 * np.sin(yy * 0.018 + channel) + 2.5 * np.sin(xx * 0.008)
+                      left[..., channel] = base + low
+                      right[..., channel] = base + 5.0 + low
+                  canvas[:, :420] = np.clip(left, 0, 255).astype(np.uint8)
+                  canvas[:, 1500:] = np.clip(right, 0, 255).astype(np.uint8)
+              canvas[:, 420:1500] = center
+              return Image.fromarray(canvas, "RGB")
+
+          with tempfile.TemporaryDirectory(prefix="v871-imageqa-") as temp_dir:
+              temp_dir = Path(temp_dir)
+              # Normal full-bleed landscape includes a single tall post; its surrounding
+              # right-hand background is still textured, so it must not look like a seam.
+              normal = textured(1920, 1080, 3)
+              normal[:, 1575:1585] = (38, 42, 48)
+              normal_path = temp_dir / "normal_16x9.png"
+              Image.fromarray(normal, "RGB").save(normal_path)
+              normal_issues = qa_ns["image_quality_issues"](normal_path)
+              assert not any(key in normal_issues for key in (
+                  "solid_pillarbox", "blurred_pillarbox", "square_frame",
+                  "side_seam_left", "side_seam_right",
+              )), normal_issues
+
+              solid_path = temp_dir / "square_solid.png"
+              make_square("solid").save(solid_path)
+              solid_issues = qa_ns["image_quality_issues"](solid_path)
+              assert "solid_pillarbox" in solid_issues and "square_frame" in solid_issues, solid_issues
+
+              blurred_path = temp_dir / "square_blurred.png"
+              make_square("blurred").save(blurred_path)
+              blurred_issues = qa_ns["image_quality_issues"](blurred_path)
+              assert "blurred_pillarbox" in blurred_issues and "square_frame" in blurred_issues, blurred_issues
+
+              strip_image = textured(1920, 1080, 13)
+              strip_image[:, 1709:] = (108, 78, 124)
+              strip_path = temp_dir / "right_11_percent_strip.png"
+              Image.fromarray(strip_image, "RGB").save(strip_path)
+              strip_report = qa_ns["_image_frame_edge_report"](Image.open(strip_path))
+              assert "side_seam_right" in strip_report["issues"], strip_report
+              assert strip_report["crop_side"] == "right" and 0.09 <= strip_report["crop_fraction"] <= 0.13, strip_report
+              repair = qa_ns["repair_image_side_seam"](strip_path)
+              assert repair and repair["side"] == "right" and abs(repair["removed_percent"] - 11.0) < 1.0, repair
+              with Image.open(strip_path) as repaired:
+                  assert abs(repaired.width / repaired.height - 16.0 / 9.0) < 0.002, repaired.size
+                  assert repaired.size == (1920, 1080), repaired.size
+              post_repair_issues = qa_ns["image_quality_issues"](strip_path)
+              assert not any(key in post_repair_issues for key in ("side_seam_right", "side_seam_left")), post_repair_issues
+          print("V87.1 Image QA synthetic landscape/pillarbox/seam/crop: PASS")
+
+          # 2) Character binding: a file-backed Señor must not be attached to a mother-only shot
+          # just because CAST=SUPPORTING. Only canonical names/explicit aliases count.
+          ref_names = {
+              "_scene_reference_aliases", "_scene_reference_subject_text",
+              "_scene_character_is_explicitly_visible", "references_for_scene",
+              "_scene_cast_mode", "_scene_subject_text", "_is_detail_only_scene",
+          }
+          ref_nodes = extract_functions(ref_names)
+          def normalize_name(value):
+              return unicodedata.normalize("NFKC", str(value or "")).casefold()
+          def alias_count(text, alias):
+              return int(bool(re.search(r"(?<![\w])" + re.escape(normalize_name(alias)) + r"(?![\w])",
+                                        normalize_name(text))))
+          ref_ns = {
+              "Any": Any, "Path": Path, "re": re, "unicodedata": unicodedata,
+              "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "_normalize_character_match_text": normalize_name,
+              "_character_transliteration_aliases": lambda value: [],
+              "_alias_count": alias_count,
+              "strip_character_identity_lock_sections": lambda value: value,
+              "_strip_midas_service_and_negative_clauses": lambda value: re.sub(
+                  r"(?i)(?:no|without|do not)[^.!?\\n]*(?:people|human|person|figure|face)[^.!?\\n]*",
+                  " ", str(value or ""),
+              ),
+              "MAX_PRIMARY_CHARACTER_REFERENCES": 4,
+              "is_valid_image": lambda path: Path(path).is_file(),
+              "log": NullLog(),
+          }
+          exec(compile(ast.Module(body=ref_nodes, type_ignores=[]),
+                       "v871_character_refs.py", "exec"), ref_ns)
+          with tempfile.TemporaryDirectory(prefix="v871-character-ref-") as temp_dir:
+              reference = Path(temp_dir) / "SENOR_EN_NEGRO_2d6bf509.png"
+              Image.new("RGB", (32, 32), (120, 90, 60)).save(reference)
+              bible = {"characters": [
+                  {
+                      "id": "SENOR_EN_NEGRO", "name": "Señor en Negro",
+                      "aliases": ["Señor", "Señor en Negro"], "kind": "human",
+                      "narrative_role": "protagonist", "visual_reference_priority": "primary",
+                      "reference_image_path": str(reference),
+                  },
+                  {
+                      "id": "MATEOS_MOTHER", "name": "Madre de Mateo",
+                      "aliases": ["Mother of Mateo", "Mateo's Mother"], "kind": "human",
+                      "narrative_role": "supporting", "visual_reference_priority": "supporting",
+                  },
+              ]}
+              mother_only = "CAST=SUPPORTING\nSHOT PLAN: woman lying on a simple cot inside a clay hut"
+              selected_supporting = ref_ns["references_for_scene"](bible, mother_only)
+              selected_both = ref_ns["references_for_scene"](
+                  bible, "CAST=BOTH\nSHOT PLAN: woman lying on a simple cot inside a clay hut",
+              )
+              assert selected_supporting == [], [str(p) for p in selected_supporting]
+              assert selected_both == [], [str(p) for p in selected_both]
+              visible_senor = ref_ns["_scene_character_is_explicitly_visible"](
+                  bible["characters"][0], "Señor en Negro standing by the doorway", bible["characters"],
+              )
+              assert visible_senor is True
+          print("V87.1 Character Reference binding CAST=SUPPORTING/BOTH: PASS")
+
+          # 3) Whisper two-token -> one-word merge with exact range preservation; genuine
+          # separate words "с леса" stay separate.
+          whisper_names = {
+              "_normalized_narration_tokens", "_phonetic_merge_key",
+              "_merge_split_whisper_tokens", "_sync_whisper_word_timings", "proofread_whisper_segments",
+          }
+          whisper_nodes = extract_functions(whisper_names)
+          whisper_ns = {
+              "Any": Any, "re": re, "unicodedata": unicodedata, "difflib": difflib,
+          }
+          exec(compile(ast.Module(body=whisper_nodes, type_ignores=[]),
+                       "v871_whisper_merge.py", "exec"), whisper_ns)
+          proofread = whisper_ns["proofread_whisper_segments"]
+          broken = [{
+              "start": 10.0, "end": 11.8,
+              "text": "будто стыдилась даже с лес.",
+              "words": [
+                  {"word": "будто", "start": 10.00, "end": 10.20},
+                  {"word": " стыдилась", "start": 10.21, "end": 10.70},
+                  {"word": " даже", "start": 10.71, "end": 11.00},
+                  {"word": " с", "start": 11.01, "end": 11.15},
+                  {"word": " лес.", "start": 11.16, "end": 11.80},
+              ],
+          }]
+          merged, merge_stats = proofread(broken, "будто стыдилась даже слез.")
+          assert merged[0]["text"] == "будто стыдилась даже слез.", merged[0]["text"]
+          assert len(merged[0]["words"]) == 4, merged[0]["words"]
+          assert merged[0]["words"][-1]["word"] == " слез.", merged[0]["words"][-1]
+          assert (merged[0]["words"][-1]["start"], merged[0]["words"][-1]["end"]) == (11.01, 11.80)
+          assert (merged[0]["start"], merged[0]["end"]) == (10.0, 11.8)
+          separate = [{
+              "start": 0.0, "end": 1.0, "text": "вышел с леса",
+              "words": [
+                  {"word": "вышел", "start": 0.0, "end": 0.35},
+                  {"word": " с", "start": 0.36, "end": 0.48},
+                  {"word": " леса", "start": 0.49, "end": 1.0},
+              ],
+          }]
+          preserved, _ = proofread(separate, "вышел с леса")
+          assert len(preserved[0]["words"]) == 3, preserved[0]["words"]
+          assert preserved[0]["text"] == "вышел с леса", preserved[0]["text"]
+          print("V87.1 Whisper 2-to-1 merge and separate-word guard: PASS")
+
+          # 4 & 5) Hook headroom and final CAST=NONE/MiDaS negation cleanup on real multiline
+          # style/negative instructions, while retaining true people in the main shot description.
+          hook_and_midas_names = {
+              "_mask_negative_human_phrases", "_strip_midas_service_and_negative_clauses",
+              "_strip_prompt_boilerplate", "_find_positive_living_match",
+              "_scene_cast_mode", "_scene_subject_text", "scene_has_living_subject",
+              "build_hook_punchin_plan", "hook_punchin_crop_geometry",
+          }
+          hook_nodes = extract_functions(hook_and_midas_names)
+          hook_assignments = [
+              node for node in module.body
+              if isinstance(node, ast.Assign)
+              and any(
+                  isinstance(target, ast.Name) and target.id in {
+                      "_LIVING_SUBJECT_PATTERN", "_LIVING_NEGATION_PATTERN",
+                      "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
+                  } for target in node.targets
+              )
+          ]
+          hook_ns = {
+              "Any": Any, "Path": Path, "re": re, "hashlib": hashlib, "math": math,
+              "unicodedata": unicodedata, "FLOW_FINAL_STYLE_LOCK_START": "__FINAL_STYLE_LOCK_START__",
+              "FLOW_FINAL_STYLE_LOCK_END": "__FINAL_STYLE_LOCK_END__",
+              "HOOK_START_TRIM_SECONDS": 0.4, "HOOK_START_TRIM_MIN_EXTRA": 0.6,
+              "HOOK_WINDOW_SEC": 28.0, "HOOK_PUNCHIN_MIN_DUR": 6.8,
+              "HOOK_PUNCHIN_VERSION": "whisper-boundary-two-phase-headroom-optional-v87.3",
+              "ENABLE_DYNAMIC_HOOK_PACING": True, "ENABLE_HOOK_PUNCHIN": True, "FPS": 30,
+              "visual_style_description": lambda *args, **kwargs: "",
+              "visual_style_rules": lambda *args, **kwargs: "",
+              "_strip_prompt_boilerplate": lambda value: value,
+              "strip_character_identity_lock_sections": lambda value: value,
+          }
+          exec(compile(ast.Module(body=hook_assignments + hook_nodes, type_ignores=[]),
+                       "v871_hook_midas.py", "exec"), hook_ns)
+          empty_cast_prompt = (
+              "CAST=NONE\nSHOT PLAN: sunlit empty coastal pier at dawn\n"
+              "STRICTLY ZERO PEOPLE: no human figures, no visible human presence, no human silhouettes\n"
+              "Do not depict/show/include/add any human, people, person, figure or face in this shot.\n"
+              "ABSOLUTE FINAL VISUAL STYLE LOCK: human proportions are irrelevant; keep the scene empty."
+          )
+          none_result = hook_ns["scene_has_living_subject"](
+              {"prompt": empty_cast_prompt}, scene_plan="CAST=NONE\\nSHOT PLAN: sunlit empty coastal pier at dawn",
+          )
+          assert none_result[0] is False, none_result
+          assert hook_ns["_find_positive_living_match"](empty_cast_prompt) is None
+          positive_result = hook_ns["scene_has_living_subject"](
+              {"prompt": "the barefoot boy walking on the road"},
+              scene_plan="CAST=NONE\\nSHOT PLAN: the barefoot boy walking on the road",
+          )
+          assert positive_result[0] is True, positive_result
+          cot_result = hook_ns["_find_positive_living_match"]("an old woman lying on a cot")
+          assert cot_result and cot_result.group(0).casefold() == "woman", cot_result
+
+          whisper_words = [{
+              "start": 0.0, "end": 8.0,
+              "words": [
+                  {"start": 3.1, "end": 3.65, "word": "The"},
+                  {"start": 3.95, "end": 4.2, "word": "story"},
+              ],
+          }]
+          person_plan = hook_ns["build_hook_punchin_plan"](
+              whisper_words, 0.0, 8.0, 8.0, 8.0,
+              cast_mode="PROTAGONIST", visual_prompt="an old woman lying on a cot",
+          )
+          assert person_plan["enabled"] and person_plan["has_visible_person"], person_plan
+          assert 1.14 <= person_plan["zoom_factor"] <= 1.16, person_plan
+          person_crop = hook_ns["hook_punchin_crop_geometry"](
+              person_plan["zoom_factor"], person_plan["focus_x"], person_plan["focus_y"],
+          )
+          assert person_crop["crop_y"] < person_crop["vertical_margin"] * 0.35, person_crop
+          landscape_plan = hook_ns["build_hook_punchin_plan"](
+              whisper_words, 0.0, 8.0, 8.0, 8.0,
+              cast_mode="NONE", visual_prompt=empty_cast_prompt,
+          )
+          assert landscape_plan["enabled"] and not landscape_plan["has_visible_person"], landscape_plan
+          assert 1.15 <= landscape_plan["zoom_factor"] <= 1.18, landscape_plan
+          assert landscape_plan["start_trim"] == 0.0
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"',
+              'PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"',
+              'PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"',
+          ))
+          assert "repair_image_side_seam(image_path)" in source
+          assert "FULL_BLEED_FRAME_RULES" in source and "MULTI_REFERENCE_SINGLE_SHOT_RULE" in source
+          print("V87.1 Hook headroom and MiDaS CAST=NONE negation: PASS")
+          PY

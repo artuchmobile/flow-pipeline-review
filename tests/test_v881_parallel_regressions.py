@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE_PATH = ROOT / "flow_pipeline.py"
+SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
+MODULE = ast.parse(SOURCE, filename="flow_pipeline.py")
+
+
+def _function(name: str):
+    return next(
+        node for node in MODULE.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+def _class(name: str):
+    return next(node for node in MODULE.body if isinstance(node, ast.ClassDef) and node.name == name)
+
+
+def _helpers_namespace(*names: str):
+    namespace = {"Path": Path, "FLOW_WINDOW_WIDTH": 1020}
+    nodes = [_function(name) for name in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "v881_helpers.py", "exec"), namespace)
+    return namespace
+
+
+
+def test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies():
+    """Exercise import-time INFO logging with real temporary secret files."""
+    with tempfile.TemporaryDirectory(prefix="v881-import-") as temp_dir:
+        app_dir = Path(temp_dir)
+        shutil.copy2(SOURCE_PATH, app_dir / "flow_pipeline.py")
+        groq_keys = app_dir / "groq_keys.txt"
+        groq_keys.write_text("test_groq_key_for_import_probe\n", encoding="utf-8")
+        (app_dir / "gemini_proxies.txt").write_text(
+            "127.0.0.1:8080\n", encoding="utf-8"
+        )
+
+        # Stub browser-only adapters so this test exercises the real pipeline
+        # module import without launching a browser or requiring a local Chrome.
+        import_script = r"""
+import sys
+import types
+
+playwright_package = types.ModuleType("playwright")
+playwright_package.__path__ = []
+playwright_async_api = types.ModuleType("playwright.async_api")
+
+class StubPlaywrightTimeoutError(Exception):
+    pass
+
+playwright_async_api.async_playwright = lambda: None
+playwright_async_api.TimeoutError = StubPlaywrightTimeoutError
+playwright_package.async_api = playwright_async_api
+sys.modules["playwright"] = playwright_package
+sys.modules["playwright.async_api"] = playwright_async_api
+
+adguard_module = types.ModuleType("adguard_rotator")
+adguard_module.rotate_adguard_windows_vpn = lambda *args, **kwargs: None
+sys.modules["adguard_rotator"] = adguard_module
+
+import flow_pipeline as pipeline
+
+assert pipeline.GROQ_API_KEYS == ["test_groq_key_for_import_probe"], pipeline.GROQ_API_KEYS
+assert pipeline.GEMINI_PROXIES_LIST == ["http://127.0.0.1:8080"], pipeline.GEMINI_PROXIES_LIST
+
+# The filter must also be harmless if worker context is temporarily unavailable.
+del pipeline.FLOW_WORKER_CONTEXT
+pipeline.log.info("[Import Regression] log filter survived missing worker context")
+print("V88.1 clean subprocess import with Groq/proxy files: PASS")
+"""
+        env = os.environ.copy()
+        env["GROQ_KEYS_FILE"] = str(groq_keys)
+        prior_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(app_dir) + (os.pathsep + prior_pythonpath if prior_pythonpath else "")
+        result = subprocess.run(
+            [sys.executable, "-c", import_script],
+            cwd=app_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
+        assert result.returncode == 0, (
+            "Clean flow_pipeline import failed with temporary key/proxy files.\n" + output
+        )
+        assert "[Groq Key Engine] Загружено API-ключей: 1" in output, output
+        assert "[Proxy Engine] ✅ Загружено прокси: 1" in output, output
+        assert "[Import Regression] log filter survived missing worker context" in output, output
+        assert "V88.1 clean subprocess import with Groq/proxy files: PASS" in output, output
+
+
+def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
+    ns = _helpers_namespace("_try_acquire_profile_lease", "_release_profile_lease")
+    busy_profiles: set[str] = set()
+    busy_ports: set[int] = set()
+    profile_owners: dict[str, str] = {}
+    port_owners: dict[int, str] = {}
+    acquire = ns["_try_acquire_profile_lease"]
+    release = ns["_release_profile_lease"]
+
+    assert acquire("pro_01", 9222, "W1", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not acquire("pro_01", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not acquire("pro_02", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not release("pro_01", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert busy_profiles == {"pro_01"} and busy_ports == {9222}
+    assert release("pro_01", 9222, "W1", busy_profiles, busy_ports, profile_owners, port_owners)
+    assert not busy_profiles and not busy_ports and not profile_owners and not port_owners
+    assert acquire("pro_02", 9222, "W2", busy_profiles, busy_ports, profile_owners, port_owners)
+
+
+def test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out():
+    choose = _helpers_namespace("choose_parallel_queue_kind")["choose_parallel_queue_kind"]
+    pending = {"video", "image"}
+    assert choose("video", pending, {"video", "image"}) == "video"
+    assert choose("image", pending, {"video", "image"}) == "image"
+    # W1 has no free video-capable profile, so it steals the remaining image queue.
+    assert choose("video", pending, {"image"}) == "image"
+    # Conversely, W2 can steal video when its image queue is unavailable/empty.
+    assert choose("image", pending, {"video"}) == "video"
+
+
+def test_worker_download_directories_are_zero_based_and_separate():
+    make_dir = _helpers_namespace("get_flow_worker_download_dir")["get_flow_worker_download_dir"]
+    with tempfile.TemporaryDirectory(prefix="v881-downloads-") as temp_dir:
+        root = Path(temp_dir)
+        w1 = make_dir("W1", root)
+        w2 = make_dir("W2", root)
+        assert w1 == root / "_dl_w0"
+        assert w2 == root / "_dl_w1"
+        assert w1.is_dir() and w2.is_dir()
+        assert w1 != w2
+
+
+
+class _FakePlaywrightDownload:
+    def __init__(self, save_payload: bytes, fallback_path: Path | None = None):
+        self.save_payload = save_payload
+        self.fallback_path = fallback_path
+        self.saved_path: Path | None = None
+        self.saved_size: int | None = None
+
+    async def save_as(self, destination: str):
+        self.saved_path = Path(destination)
+        self.saved_path.write_bytes(self.save_payload)
+        self.saved_size = self.saved_path.stat().st_size
+
+    async def path(self):
+        return str(self.fallback_path) if self.fallback_path is not None else None
+
+
+def _download_helper_namespace(worker_root: Path):
+    namespace = _helpers_namespace("get_flow_worker_download_dir", "_save_playwright_download")
+    base_get_dir = namespace["get_flow_worker_download_dir"]
+    namespace["get_flow_worker_download_dir"] = lambda worker_id: base_get_dir(worker_id, worker_root)
+
+    class TestFlowTechnicalError(Exception):
+        pass
+
+    namespace.update({
+        "shutil": shutil,
+        "uuid": uuid,
+        "FlowTechnicalError": TestFlowTechnicalError,
+    })
+    return namespace, TestFlowTechnicalError
+
+
+def test_playwright_download_staging_isolated_per_worker():
+    with tempfile.TemporaryDirectory(prefix="v881-worker-staging-") as temp_dir:
+        root = Path(temp_dir)
+        worker_root = root / "_flow_work"
+        namespace, _ = _download_helper_namespace(worker_root)
+        save_download = namespace["_save_playwright_download"]
+
+        final_video_0 = root / "_flow_media" / "video_w0.mp4"
+        final_video_1 = root / "_flow_media" / "video_w1.mp4"
+        download_0 = _FakePlaywrightDownload(b"worker-zero-video")
+        download_1 = _FakePlaywrightDownload(b"worker-one-video")
+        validator = lambda path: path.stat().st_size > 0 and path.read_bytes().endswith(b"video")
+
+        asyncio.run(save_download(download_0, final_video_0, validator, "video", worker_id="W1"))
+        asyncio.run(save_download(download_1, final_video_1, validator, "video", worker_id="W2"))
+
+        assert download_0.saved_path is not None
+        assert download_1.saved_path is not None
+        assert download_0.saved_path.parent == worker_root / "_dl_w0"
+        assert download_1.saved_path.parent == worker_root / "_dl_w1"
+        assert download_0.saved_path != download_1.saved_path
+        assert final_video_0.read_bytes() == b"worker-zero-video"
+        assert final_video_1.read_bytes() == b"worker-one-video"
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+        assert not list((worker_root / "_dl_w1").glob("*.part.*"))
+
+
+def test_playwright_download_zero_byte_fallback_and_broken_part_cleanup():
+    with tempfile.TemporaryDirectory(prefix="v881-zero-byte-download-") as temp_dir:
+        root = Path(temp_dir)
+        worker_root = root / "_flow_work"
+        namespace, download_error = _download_helper_namespace(worker_root)
+        save_download = namespace["_save_playwright_download"]
+
+        chrome_download = root / "chrome-original-download.mp4"
+        chrome_download.write_bytes(b"recovered-from-playwright-path")
+        recovered = _FakePlaywrightDownload(b"", chrome_download)
+        final_path = root / "_flow_media" / "recovered.mp4"
+        asyncio.run(save_download(
+            recovered, final_path,
+            lambda path: path.stat().st_size > 0 and path.read_bytes() == chrome_download.read_bytes(),
+            "video", worker_id="W1",
+        ))
+        assert final_path.read_bytes() == b"recovered-from-playwright-path"
+        assert recovered.saved_path is not None and recovered.saved_size == 0
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+
+        empty_fallback = root / "empty-chrome-download.mp4"
+        empty_fallback.write_bytes(b"")
+        broken = _FakePlaywrightDownload(b"", empty_fallback)
+        broken_final = root / "_flow_media" / "broken.mp4"
+        try:
+            asyncio.run(save_download(
+                broken, broken_final, lambda path: path.stat().st_size > 0,
+                "video", worker_id="W1",
+            ))
+        except download_error as exc:
+            assert "0 байт" in str(exc)
+        else:
+            raise AssertionError("A zero-byte Playwright download was accepted")
+
+        invalid = _FakePlaywrightDownload(b"not-a-valid-image")
+        invalid_final = root / "_flow_media" / "invalid.jpg"
+        try:
+            asyncio.run(save_download(
+                invalid, invalid_final, lambda path: False,
+                "image", worker_id="W2",
+            ))
+        except download_error:
+            pass
+        else:
+            raise AssertionError("An invalid staged part was accepted")
+
+        assert not broken_final.exists()
+        assert not invalid_final.exists()
+        assert not list((worker_root / "_dl_w0").glob("*.part.*"))
+        assert not list((worker_root / "_dl_w1").glob("*.part.*"))
+        assert not list((root / "_flow_media").glob("*.part.*"))
+
+
+
+def test_windows_worker_geometry_is_visible_and_non_overlapping():
+    geometry = _helpers_namespace("get_parallel_flow_window_geometry")["get_parallel_flow_window_geometry"]
+    work_area = (40, 30, 1900, 1050)
+    w1 = geometry("W1", work_area, window_width=1020, gap=8)
+    w2 = geometry("W2", work_area, window_width=1020, gap=8)
+    x1, y1, width1, height1, mode1 = w1
+    x2, y2, width2, height2, mode2 = w2
+    assert mode1 == "top_right" and mode2 == "bottom_right"
+    assert x1 == x2 == 880 and width1 == width2 == 1020
+    assert y1 == 30 and y2 >= y1 + height1
+    assert x1 + width1 <= work_area[2] and x2 + width2 <= work_area[2]
+    assert y1 + height1 <= work_area[3] and y2 + height2 <= work_area[3]
+    assert y1 + height1 <= y2, (w1, w2)
+    assert geometry(0, work_area, window_width=1020)[4] == "top_right"
+    assert geometry(1, work_area, window_width=1020)[4] == "bottom_right"
+
+
+def test_submit_stagger_enforces_four_second_minimum_gap():
+    remaining = _helpers_namespace("flow_submit_stagger_remaining")["flow_submit_stagger_remaining"]
+    assert remaining(100.0, 103.0, 4.0) == 1.0
+    assert remaining(100.0, 104.0, 4.0) == 0.0
+    assert remaining(100.0, 110.0, 4.0) == 0.0
+
+
+def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
+    constant = next(
+        node for node in MODULE.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "FLOW_PARALLEL_WORKERS" for target in node.targets)
+    )
+    assert isinstance(constant.value, ast.Constant) and constant.value.value == 2
+    assert "parallel_workers: int | None = None" in SOURCE
+    assert '"parallel_workers": parallel_workers' in SOURCE
+    assert "parallel_workers, callouts_enabled" in SOURCE
+    pool = _class("ParallelFlowWorkerPool")
+    pool_text = ast.get_source_segment(SOURCE, pool) or ""
+    assert "process_project" not in pool_text
+    assert 'run_worker("W1", "video")' in pool_text
+    assert 'run_worker("W2", "image")' in pool_text
+    assert "await generate_flow_with_failover(" in pool_text
+    assert "queues = {\"video\": asyncio.Queue(), \"image\": asyncio.Queue()}" in pool_text
+
+    build_intro = ast.get_source_segment(SOURCE, _function("build_intro")) or ""
+    process_project = ast.get_source_segment(SOURCE, _function("process_project")) or ""
+    assert "await parallel_pool.generate(intro_jobs)" in build_intro
+    assert "await parallel_pool.generate(parallel_jobs)" in process_project
+    assert "parallel_prefetched_images" in process_project
+    assert "image_quality_issues(image_path, project_style)" in process_project
+    assert "ThreadPoolExecutor(\n                max_workers=1, thread_name_prefix=\"MiDaS-Parallax\"" in process_project
+    assert "ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None" in SOURCE
+
+
+def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
+    controller = _class("FlowController")
+    methods = {
+        node.name: node for node in controller.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    disconnect_text = ast.get_source_segment(SOURCE, methods["disconnect"]) or ""
+    chooser_text = ast.get_source_segment(SOURCE, methods["_flow_upload_file_via_button"]) or ""
+    click_upload_text = ast.get_source_segment(SOURCE, methods["_click_upload_action"]) or ""
+    connect_text = ast.get_source_segment(SOURCE, methods["connect"]) or ""
+    submit_text = ast.get_source_segment(SOURCE, methods["generate_start"]) or ""
+    move_window = _function("move_profile_window_to_target")
+    move_window_text = ast.get_source_segment(SOURCE, move_window) or ""
+    assert "finally:" in disconnect_text and "release_profile_lease(profile)" in disconnect_text
+    assert "async with FLOW_FILE_DIALOG_LOCK" in chooser_text
+    click_upload_lock_node = next(
+        node for node in ast.walk(methods["_click_upload_action"])
+        if isinstance(node, ast.AsyncWith)
+        and "FLOW_FILE_DIALOG_LOCK" in (ast.get_source_segment(SOURCE, node.items[0].context_expr) or "")
+    )
+    click_upload_lock_text = ast.get_source_segment(SOURCE, click_upload_lock_node) or ""
+    assert "_close_native_file_dialog_if_open" in click_upload_lock_text
+    chooser_lock_node = next(
+        node for node in ast.walk(methods["_flow_upload_file_via_button"])
+        if isinstance(node, ast.AsyncWith)
+        and "FLOW_FILE_DIALOG_LOCK" in (ast.get_source_segment(SOURCE, node.items[0].context_expr) or "")
+    )
+    chooser_lock_text = ast.get_source_segment(SOURCE, chooser_lock_node) or ""
+    assert "expect_file_chooser" in chooser_lock_text and "_close_native_file_dialog_if_open" in chooser_lock_text
+    assert "set_files(" not in chooser_lock_text and "set_input_files(" not in chooser_lock_text
+    assert "user32.ShowWindow(hwnd, 9)" in move_window_text
+    assert "user32.MoveWindow(" in move_window_text
+    assert "Browser.setDownloadBehavior" not in connect_text
+    assert "new_browser_cdp_session" not in connect_text
+    assert "download_cdp_session" not in SOURCE
+    download_helper = _function("_save_playwright_download")
+    download_helper_text = ast.get_source_segment(SOURCE, download_helper) or ""
+    assert "get_flow_worker_download_dir(worker_id)" in download_helper_text
+    assert "await dl.save_as(" in download_helper_text
+    assert "await dl.path()" in download_helper_text
+    assert "staging_path.stat().st_size" in download_helper_text
+    assert "finally:" in download_helper_text and "staging_path.unlink" in download_helper_text
+    assert "FLOW_PARALLEL_SUBMIT_LOCK" in submit_text
+    assert "FLOW_PARALLEL_SUBMIT_STAGGER_SEC" in submit_text
+    assert "FLOW_WORKER_CONTEXT" in SOURCE and "_FlowWorkerLogFilter" in SOURCE
+
+
+def main():
+    test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies()
+    test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
+    test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
+    test_worker_download_directories_are_zero_based_and_separate()
+    test_playwright_download_staging_isolated_per_worker()
+    test_playwright_download_zero_byte_fallback_and_broken_part_cleanup()
+    test_windows_worker_geometry_is_visible_and_non_overlapping()
+    test_submit_stagger_enforces_four_second_minimum_gap()
+    test_parallel_mode_is_gated_and_reuses_one_sequential_process_project()
+    test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup()
+    print("V88.1 parallel workers, profile leases, work-stealing and isolation regressions: PASS")
+
+
+if __name__ == "__main__":
+    main()

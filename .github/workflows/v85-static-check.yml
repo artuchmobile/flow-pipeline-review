@@ -1,0 +1,210 @@
+name: V88.3.2 retained V85 + V88.2.1 Python 3.12 validation
+on:
+  push:
+    branches:
+      - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+    paths:
+      - flow_pipeline.py
+      - .github/workflows/v85-static-check.yml
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile flow_pipeline.py
+        run: python -m py_compile flow_pipeline.py
+      - name: Build Python symbol table
+        run: |
+          python - <<'PY'
+          import pathlib
+          import symtable
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          table = symtable.symtable(source, "flow_pipeline.py", "exec")
+          scopes = [table]
+          while scopes:
+              scope = scopes.pop()
+              for name in scope.get_identifiers():
+                  scope.lookup(name)
+              scopes.extend(scope.get_children())
+          print(f"symtable: PASS; module identifiers={len(table.get_identifiers())}")
+          PY
+      - name: Isolated Whisper/V84 and V88.2.1 word-sync checks
+        run: |
+          python - <<'PY'
+          import ast
+          import difflib
+          import pathlib
+          import re
+          import unicodedata
+          from typing import Any
+
+          source = pathlib.Path("flow_pipeline.py").read_text(encoding="utf-8")
+          module = ast.parse(source, filename="flow_pipeline.py")
+          wanted = {
+              "_normalized_narration_tokens", "_phonetic_merge_key",
+              "_merge_split_whisper_tokens", "_sync_whisper_word_timings", "proofread_whisper_segments",
+          }
+          nodes = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+          assert {node.name for node in nodes} == wanted
+          ns = {"Any": Any, "difflib": difflib, "re": re, "unicodedata": unicodedata}
+          exec(compile(ast.Module(body=nodes, type_ignores=[]), "proofread_tests.py", "exec"), ns)
+          proofread = ns["proofread_whisper_segments"]
+
+          import json
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+          narrator = {"id": "THE_NARRATOR", "name": "The Narrator",
+                      "narrative_role": "protagonist", "visual_reference_priority": "primary",
+                      "kind": "human"}
+          ns_bible = {
+              "Any": Any, "re": re, "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
+              "MINOR_FULL_CLOTHING_RULE": "MINOR FULL-CLOTHING REQUIREMENT: complete shirt and full-length trousers/pants.",
+              "visual_style_label": lambda: "realistic",
+              "_repair_character_bible_json": json.loads,
+              "call_text_api": lambda prompt: json.dumps({"version": 5, "characters": [narrator]}),
+              "log": NullLog(),
+          }
+          minor_node = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == "_is_minor_character")
+          bible_node = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == "analyze_character_bible")
+          exec(compile(ast.Module(body=[minor_node, bible_node], type_ignores=[]), "bible_tests.py", "exec"), ns_bible)
+          assert ns_bible["analyze_character_bible"]("Сегодня мы отправимся в путешествие.")["characters"] == []
+          assert len(ns_bible["analyze_character_bible"]("Я жил там много лет. Я встретил старого друга.")["characters"]) == 1
+          assert len(ns_bible["analyze_character_bible"]("Сегодня мы отправимся в прошлое. В детстве я жил там.")["characters"]) == 1
+          ns_bible["call_text_api"] = lambda prompt: json.dumps({
+              "version": 5, "characters": [{**narrator, "id": "IVAN", "name": "Иван"}]
+          })
+          assert len(ns_bible["analyze_character_bible"]("Сегодня мы отправимся к истории Ивана.")["characters"]) == 1
+
+          def run(source_text, words):
+              segments = [{
+                  "start": 0.0, "end": 4.0,
+                  "text": "".join(item["word"] for item in words),
+                  "words": [dict(item) for item in words],
+              }]
+              timestamps = [(w["start"], w["end"]) for w in segments[0]["words"]]
+              result, stats = proofread(segments, source_text)
+              # Corrected narration may split or merge tokens. Segment bounds stay exact;
+              # resulting word intervals must remain ordered and within the original segment.
+              assert (result[0]["start"], result[0]["end"]) == (0.0, 4.0)
+              updated = result[0]["words"]
+              assert all(0.0 <= float(w["start"]) <= float(w["end"]) <= 4.0 for w in updated)
+              assert all(updated[i]["end"] <= updated[i + 1]["start"] for i in range(len(updated) - 1))
+              return "".join(w["word"] for w in result[0]["words"]), stats
+
+          def tokens(text):
+              parts = text.split()
+              return [{"word": word + (" " if i < len(parts) - 1 else ""),
+                       "start": float(i), "end": float(i) + 0.5}
+                      for i, word in enumerate(parts)]
+
+          corrected, _ = run("гору Эверест", tokens("гору Аверест"))
+          assert corrected == "гору Эверест", corrected
+
+          corrected, _ = run("Для них это дом.", tokens("Для них это дом?"))
+          assert corrected == "Для них это дом.", corrected
+
+          corrected, _ = run("у него на лбу", tokens("у него нобу"))
+          assert corrected == "у него на лбу", corrected
+
+          corrected, _ = run("из марева", tokens("из Марева"))
+          assert corrected == "из марева", corrected
+
+          corrected, _ = run("Матео Сан-Херонимо", tokens("Матео Сан-Херонимо"))
+          assert corrected == "Матео Сан-Херонимо", corrected
+
+          assert any(version in source for version in (
+              'PIPELINE_VERSION = "2026-12-05-UNIVERSAL-VISUAL-GUARDRAILS-WHISPER-PROOFREAD-V85"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-AUDIO-BATCHED-MEDIA-CUTIN-LOOKPASS-V86.1"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87"',
+              'PIPELINE_VERSION = "2026-12-06-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.1"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.2"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.3"',
+              'PIPELINE_VERSION = "2026-12-07-UNIVERSAL-SOUND-CALLOUT-HOOK-V87.4"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6"',
+              'PIPELINE_VERSION = "2026-12-08-FLOW-REFERENCE-UPLOAD-PREVIEW-HASH-V87.6-PARALLEL-RAW-PREFETCH-V88.1"',
+              'PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"',
+              'PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"',
+              'PIPELINE_VERSION = "2026-12-11-V88.3.2-BURN-SUBTITLES-WIRING-FIX"',
+          ))
+          assert "SLIDE_MAX_DUR = 9.5" in source
+          for marker in ("Timeline Audit", "Flow Media Type", "detect_flow_agent_quota_banner",
+                         "collect_transition_micro_sfx_events", "MiDaS", "--disable-quic",
+                         "xfade", "tpad", "CAST=PROTAGONIST", "Veo", "5000"):
+              assert marker in source, marker
+          for marker in ("STRICTLY NO TEXT LABELS", "NO CALLOUTS", "NO LOGOS/EMBLEMS",
+                         "never use a pitch-black or nearly blank dark frame",
+                         "physically coherent", "Empty character_bible is the correct result"):
+              assert marker in source, marker
+          # Execute the existing V84 behavior checks against this V85 source as well.
+          wanted_v84 = {
+              "_normalize_flow_policy_text", "detect_flow_agent_quota_banner",
+              "flow_image_candidate_is_eligible", "collect_transition_micro_sfx_events",
+              "visual_style_rules", "_scene_cast_mode", "references_for_scene",
+              "_scene_reference_aliases", "_scene_reference_subject_text",
+              "_scene_character_is_explicitly_visible",
+              "contextual_visual_integrity_rules",
+          }
+          nodes_v84 = [node for node in module.body
+                       if isinstance(node, ast.FunctionDef) and node.name in wanted_v84]
+          assert {node.name for node in nodes_v84} == wanted_v84
+          class NullLog:
+              def info(self, *args, **kwargs): pass
+              def warning(self, *args, **kwargs): pass
+              def exception(self, *args, **kwargs): pass
+          ns_v84 = {
+              "Any": Any, "Path": pathlib.Path, "re": re, "unicodedata": unicodedata,
+              "MAX_PRIMARY_CHARACTER_REFERENCES": 10,
+              "ACTIVE_VISUAL_STYLE_ID": "realistic",
+              "normalize_visual_style": lambda value: value or "realistic",
+              "narration_language_name": lambda value: "Russian" if value == "ru" else "English",
+              "log": NullLog(), "_scene_subject_text": lambda value: value,
+              "_is_detail_only_scene": lambda value: False, "_alias_count": lambda text, alias: 0,
+              "_character_alias_candidates": lambda entry, pool=None: [str(entry.get("name", ""))],
+              "_normalize_character_match_text": lambda value: value,
+              "_character_transliteration_aliases": lambda value: [],
+              "_strip_midas_service_and_negative_clauses": lambda value: value,
+              "is_valid_image": lambda path: True,
+          }
+          exec(compile(ast.Module(body=nodes_v84, type_ignores=[]), "v84_extracted_tests.py", "exec"), ns_v84)
+          ru = "warning Ошибка Вы достигли лимита на использование. Повторите попытку позже."
+          assert ns_v84["detect_flow_agent_quota_banner"](ru)
+          assert ns_v84["detect_flow_agent_quota_banner"](ru, ru) is None
+          assert ns_v84["detect_flow_agent_quota_banner"]("Warning: You've reached your usage limit. Please try again later.")
+          eligible = ns_v84["flow_image_candidate_is_eligible"]
+          assert not eligible(0.5, "new-result.jpg", set())
+          assert eligible(8.0, "new-result.jpg", set())
+          assert not eligible(8.0, "https://flow.google.com/asb/ref.jpg", {"https://flow.google.com/asb/ref.jpg"})
+          assert not eligible(8.0, "new-result.jpg", set(), inside_user_prompt=True)
+          bible = {"characters": [{
+              "name": "Hero", "narrative_role": "protagonist", "visual_reference_priority": "primary",
+              "kind": "human", "reference_image_path": "/tmp/hero-etalon.png",
+          }]}
+          selected = ns_v84["references_for_scene"](bible, "CAST=PROTAGONIST", "The other character enters.")
+          assert len(selected) == 1 and selected[0].name == "hero-etalon.png"
+          comic = ns_v84["visual_style_rules"]("video", "comic_explainer")
+          realistic = ns_v84["visual_style_rules"]("video", "realistic")
+          assert "NEVER Pixar/Disney 3D render" in comic
+          assert "NEVER Pixar/Disney 3D render" not in realistic
+          none_rules = ns_v84["contextual_visual_integrity_rules"]({}, "NONE", "ru")
+          assert "STRICTLY ZERO PEOPLE" in none_rules and "Animals" in none_rules
+          sfx = ns_v84["collect_transition_micro_sfx_events"]
+          intro_events = sfx(64.0, True, [{"transition_out": "cut", "end": 70.0}], 240.0)
+          whip_events = sfx(0.0, False, [{"transition_out": "whip_right", "transition_dur": 0.22, "end": 45.0}], 120.0)
+          quiet_events = sfx(0.0, False, [
+              {"transition_out": "cut", "transition_dur": 0.0, "end": 45.0},
+              {"transition_out": "dissolve", "transition_dur": 0.3, "end": 70.0}], 120.0)
+          assert intro_events and abs(intro_events[0] - 63.74) < 0.001
+          assert whip_events and abs(whip_events[0] - 44.89) < 0.001
+          assert quiet_events == []
+          assert "PERIOD/RURAL ROAD LOCK" not in source and "POV hands" not in source
+
+          print("V85 + V84 isolated checks: PASS (proofreading, timestamp invariants, narrator classification, quota, 4s image guard, CAST=PROTAGONIST, 2D isolation, CAST=NONE, intro/dynamic SFX)")
+          PY
