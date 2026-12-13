@@ -105,7 +105,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-12-V88.4.1-SYNC-BATCH-HUD-PROTAGONIST-GUARD"
+PIPELINE_VERSION = "2026-12-13-V88.4.4-POLICY-EN-NAME-STRIP-TRAITS-GROUNDED-CUTAWAY"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -501,7 +501,7 @@ FORCE_FLOW_PROFILE_FOR_TEST = None
 
 # Generation watchdogs. Technical stalls get bounded retries with the same prompt.
 # Explicit Flow policy refusals are detected early and routed through Gemini's
-# safe-prompt rewrite loop, with a separate maximum of 99 submitted prompt attempts.
+# safe-prompt rewrite loop, with a strict maximum of five rewrites per media target.
 FLOW_IMAGE_GENERATION_TIMEOUT = 180
 FLOW_VIDEO_GENERATION_TIMEOUT = 180
 FLOW_IMAGE_OUTPUT_READY_TIMEOUT = 120
@@ -509,7 +509,8 @@ FLOW_VIDEO_OUTPUT_READY_TIMEOUT = 240
 FLOW_IMAGE_PRE_RETRY_GRACE_SECONDS = 5
 FLOW_IMAGE_PRE_RETRY_SCAN_SECONDS = 7
 FLOW_GENERATION_RETRIES_PER_PROFILE = 1  # one retry after the first attempt
-FLOW_POLICY_REWRITE_MAX_ATTEMPTS = 99  # maximum prompt submissions while safely revising policy-refused prompts
+FLOW_MAX_POLICY_REWRITES = 5
+FLOW_POLICY_REWRITE_MAX_ATTEMPTS = FLOW_MAX_POLICY_REWRITES  # legacy alias; counts rewrites, not technical retries
 FLOW_GENERATION_TIMEOUT = FLOW_VIDEO_GENERATION_TIMEOUT  # legacy/default timeout
 IMAGE_QUALITY_RETRIES = 1  # regenerate once if the result contains obvious frame bars or is monochrome
 
@@ -4954,13 +4955,36 @@ def proofread_whisper_segments(
         "con", "del", "al", "se", "su", "mi", "tu", "yo", "él", "me", "te",
         "i", "w", "z", "do", "od", "na", "za", "po", "o", "u", "że",
         "nie", "się", "to", "we", "ze", "go", "jej", "ich", "nam", "was",
+        "без", "для", "над", "под", "при", "про", "об", "до", "со", "ко", "во",
+        "this", "that", "from", "with", "for", "into", "onto", "over", "under",
+        "sin", "con", "por", "para", "del", "al", "una", "unos", "unas",
+        "bez", "dla", "nad", "pod", "przy", "przez", "od", "do", "we", "za",
+    }
+    number_words = {
+        "ноль", "нуль", "один", "одна", "одно", "одни", "две", "два", "двое", "три", "четыре",
+        "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать", "двенадцать",
+        "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать", "семнадцать", "восемнадцать",
+        "девятнадцать", "двадцать", "тридцать", "сорок", "пятьдесят", "сто", "тысяча",
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "cero", "uno", "una", "dos", "tres", "cuatro",
+        "cinco", "seis", "siete", "ocho", "nueve", "diez", "jeden", "jedna", "jedno",
+        "dwa", "dwie", "trzy", "cztery", "pięć", "piec", "sześć", "szesc", "siedem", "osiem", "dziewięć",
     }
 
+    def _critical_missing_token(norm: str) -> bool:
+        value = str(norm or "").casefold()
+        return (
+            (len(value) <= 3 and value in short_function_words)
+            or value in number_words
+            or bool(re.fullmatch(r"\d{1,6}(?:[.,]\d+)?", value))
+        )
+
     for opcode_index, (tag, i1, i2, j1, j2) in enumerate(opcodes):
-        if tag == "delete" and 1 <= i2 - i1 <= 2 and j1 == j2:
+        if tag == "delete" and 1 <= i2 - i1 <= 4 and j1 == j2:
             missing = source_tokens[i1:i2]
             is_function_gap = bool(missing) and all(
-                len(norm) <= 3 and norm in short_function_words for norm, _raw in missing
+                _critical_missing_token(norm) for norm, _raw in missing
             )
             if is_function_gap and j1 < len(whisper_tokens):
                 right_anchor = whisper_tokens[j1]
@@ -4972,11 +4996,16 @@ def proofread_whisper_segments(
                     i1 > 0 and j1 > 0
                     and source_tokens[i1 - 1][0] == whisper_tokens[j1 - 1]["norm"]
                 )
-                same_segment = (
-                    left_matches_source
-                    and int(whisper_tokens[j1 - 1]["segment"]) == int(right_anchor["segment"])
+                left_segment = int(whisper_tokens[j1 - 1]["segment"]) if left_matches_source else -1
+                right_segment = int(right_anchor["segment"])
+                same_segment = bool(left_matches_source and left_segment == right_segment)
+                right_segment_prefix = seg_joined_texts[right_segment][:int(right_anchor["start"])]
+                right_segment_prefix = re.sub(r"^[\s\"'«“([{]+", "", right_segment_prefix)
+                cross_segment_gap = bool(
+                    left_matches_source and right_matches_source and not same_segment
+                    and right_segment == left_segment + 1 and not right_segment_prefix.strip()
                 )
-                internal_gap = bool(left_matches_source and right_matches_source and same_segment)
+                internal_gap = bool(left_matches_source and right_matches_source and (same_segment or cross_segment_gap))
 
                 source_prefix = (
                     source_text_value[:source_matches[i1].start()]
@@ -5058,17 +5087,38 @@ def proofread_whisper_segments(
             ))
             short_preposition_merge = surrounded_by_equal and (shared_substring or edge_match)
         proper_name_anchor = False
+        anchored_phonetic_word = False
         if i2 - i1 == 1 and j2 - j1 == 1:
             source_name = src_slice[0][1]
             whisper_name = targets[0]["raw"]
-            anchored_left = opcode_index > 0 and opcodes[opcode_index - 1][0] == "equal"
-            anchored_right = opcode_index + 1 < len(opcodes) and opcodes[opcode_index + 1][0] == "equal"
-            near_spelling = (
-                len(source_name) >= 5 and len(whisper_name) >= 5
-                and difflib.SequenceMatcher(None, whisper_name.casefold(), source_name.casefold(), autojunk=False).ratio() >= 0.72
+            anchored_left = (
+                opcode_index > 0 and opcodes[opcode_index - 1][0] == "equal"
+                and opcodes[opcode_index - 1][2] == i1 and opcodes[opcode_index - 1][4] == j1
             )
-            proper_name_anchor = bool(source_name[:1].isupper() and whisper_name[:1].isupper()) and (anchored_left or anchored_right) and near_spelling
-        threshold = 0.62 if short_preposition_merge else (0.72 if proper_name_anchor else 0.82)
+            anchored_right = (
+                opcode_index + 1 < len(opcodes) and opcodes[opcode_index + 1][0] == "equal"
+                and opcodes[opcode_index + 1][1] == i2 and opcodes[opcode_index + 1][3] == j2
+            )
+            terminal_boundary = i2 == len(source_tokens) and j2 == len(whisper_tokens)
+            initial_boundary = i1 == 0 and j1 == 0
+            both_anchors = (anchored_left or initial_boundary) and (anchored_right or terminal_boundary)
+            name_similarity = difflib.SequenceMatcher(
+                None, whisper_name.casefold(), source_name.casefold(), autojunk=False
+            ).ratio()
+            proper_name_anchor = bool(
+                source_name[:1].isupper() and whisper_name[:1].isupper()
+                and both_anchors and len(source_name) >= 5 and len(whisper_name) >= 4
+                and name_similarity >= 0.40
+            )
+            anchored_phonetic_word = bool(
+                both_anchors and len(source_name) >= 4 and len(whisper_name) >= 4
+                and name_similarity >= 0.62
+            )
+        threshold = (
+            0.62 if short_preposition_merge else
+            0.40 if proper_name_anchor else
+            0.62 if anchored_phonetic_word else 0.82
+        )
         if similarity < threshold or (old_joined == new_joined and (i2 - i1) == (j2 - j1)):
             continue
 
@@ -6282,7 +6332,7 @@ STORY:
                 alias = re.sub(r"\s+", " ", str(alias or "")).strip().strip("-• ")
                 if alias and alias.casefold() not in {x.casefold() for x in aliases}:
                     aliases.append(alias)
-            cleaned.append({
+            cleaned_item = {
                 "id": stable_id or re.sub(r"\W+", "_", name.upper()),
                 "name": name,
                 "aliases": aliases[:12],
@@ -6290,7 +6340,14 @@ STORY:
                 "narrative_role": narrative_role,
                 "visual_reference_priority": priority,
                 **fields,
-            })
+            }
+            # Keep optional bilingual identity hints for policy-safe anonymization.
+            # They are not required by the canonical character bible schema.
+            for optional_key in ("english_name", "visual_prompt"):
+                optional_value = " ".join(str(entry.get(optional_key, "") or "").split())
+                if optional_value:
+                    cleaned_item[optional_key] = optional_value[:700]
+            cleaned.append(cleaned_item)
         primary_count = 0
         for item in cleaned:
             if item.get("visual_reference_priority") == "primary":
@@ -6621,10 +6678,17 @@ def _alias_count(text: str, alias: str) -> int:
                 + r"(?:а|я|у|ю|е|и|ы|ом|ем|ой|ей|ов|ев)?(?![\w])"
             )
             stem = value
-            if stem[-1].casefold() in "аоуыяеиюэёь" and len(stem) >= 5:
+            if stem[-1].casefold() in "аоуыяеиюэёь" and len(stem) >= 4:
                 stem = stem[:-1]
             if len(stem) >= 4:
                 patterns.append(r"(?<![\w])" + re.escape(stem.casefold()) + r"[а-яё]*(?![\w])")
+            elif len(stem) == 3:
+                # Short names such as Эмма/Маша need controlled case endings. Do
+                # not use an arbitrary Cyrillic tail here (Маша must not match машина).
+                patterns.append(
+                    r"(?<![\w])" + re.escape(stem.casefold())
+                    + r"(?:а|я|у|ю|е|и|ы|ой|ей|ом|ем|ою|ею|ью)?(?![\w])"
+                )
     return max((len(re.findall(pattern, haystack, flags=re.I)) for pattern in patterns), default=0)
 
 
@@ -6793,6 +6857,83 @@ def _is_detail_only_scene(text: str) -> bool:
 
 def _text_mentions_character(text: str, entry: dict[str, Any]) -> bool:
     return any(_alias_count(text, alias) > 0 for alias in _character_alias_candidates(entry))
+
+
+def _story_protagonist_entry(character_bible: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Resolve the same story-level protagonist that reference selection treats as primary."""
+    entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+    pool = [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    if not pool:
+        return None
+
+    def rank(entry: dict[str, Any], index: int) -> tuple[int, int, int, int, int]:
+        locked = int(bool(entry.get("channel_reference_locked")))
+        role_text = " ".join(str(entry.get(key, "") or "") for key in ("narrative_role", "role"))
+        role_text = _normalize_character_match_text(re.sub(r"[_-]+", " ", role_text)).casefold()
+        explicit_role = int(bool(re.search(
+            r"(?<![\w])(?:protagonist|hero|main\s+character|главн\w*\s+геро\w*)(?![\w])",
+            role_text, re.I,
+        )))
+        priority = str(entry.get("visual_reference_priority", "") or "").strip().casefold()
+        primary = int(priority in {"primary", "main", "protagonist", "главный", "главная", "главные"})
+        human = int(str(entry.get("kind", "human")).casefold() != "animal")
+
+        # Derived relatives (e.g. "Mateo's Mother") must not outrank the independent hero.
+        own_tokens = []
+        for value in (str(entry.get("name", "")), str(entry.get("id", "")).replace("_", " ")):
+            own_tokens.extend(token.casefold() for token in re.findall(
+                r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(value)
+            ))
+        derived = 0
+        for other in pool:
+            if other is entry:
+                continue
+            other_values = (str(other.get("name", "")), str(other.get("id", "")).replace("_", " "))
+            for value in other_values:
+                other_tokens = [token.casefold() for token in re.findall(
+                    r"[A-Za-zА-Яа-яЁё0-9]+", _normalize_character_match_text(value)
+                )]
+                if len(other_tokens) == 1 and any(
+                    token == other_tokens[0] or (token.endswith("s") and token[:-1] == other_tokens[0])
+                    for token in own_tokens
+                ):
+                    derived = 1
+                    break
+                if len(other_tokens) > 1 and any(
+                    own_tokens[pos:pos + len(other_tokens)] == other_tokens
+                    for pos in range(max(0, len(own_tokens) - len(other_tokens) + 1))
+                ):
+                    derived = 1
+                    break
+            if derived:
+                break
+        return locked, explicit_role, primary, human, -derived
+
+    return max(enumerate(pool), key=lambda item: (rank(item[1], item[0]), -item[0]))[1]
+
+
+def upgrade_supporting_cast_if_protagonist_present(
+        cast_mode: str, narration: str, visual_prompt: str,
+        character_bible: dict[str, Any] | None, clip_number: int | None = None,
+) -> str:
+    """Upgrade a supporting-only storyboard row when the named protagonist is also in this beat."""
+    mode = str(cast_mode or "").strip().upper()
+    if mode != "SUPPORTING":
+        return mode
+    protagonist = _story_protagonist_entry(character_bible)
+    if protagonist is None:
+        return mode
+    current_scene_text = " ".join((str(narration or ""), str(visual_prompt or "")))
+    if not _text_mentions_character(current_scene_text, protagonist):
+        return mode
+    if clip_number is None:
+        log.info("[Scene Plan] CAST=SUPPORTING upgraded to CAST=BOTH (protagonist present in scene).")
+    else:
+        log.info(
+            "[Scene Plan] Clip %s: CAST=SUPPORTING upgraded to CAST=BOTH (protagonist present in scene).",
+            clip_number,
+        )
+    return "BOTH"
 
 
 def find_channel_hero_reference(
@@ -7352,6 +7493,32 @@ def _protagonist_fallback_suppression_reason(
     return ""
 
 
+def _should_attach_animal_reference(
+        animal_entry: dict[str, Any], scene_text: str, animal_entries: list[dict[str, Any]],
+        *, flashback: bool = False,
+) -> bool:
+    """Do not carry a present-day animal etalon into a flashback based on species alone."""
+    pool = [entry for entry in animal_entries if isinstance(entry, dict)]
+    if _scene_character_is_explicitly_visible(animal_entry, str(scene_text or ""), pool):
+        return True
+    if flashback:
+        return False
+    species_fields = ("kind", "type", "species", "description", "visual_description")
+    species_text = " ".join(str(animal_entry.get(key, "") or "") for key in species_fields).casefold()
+    # Preserve the original non-flashback species-only reference shortcut exactly.
+    species_markers = [token for token in ("donkey", "horse", "dog", "осел", "лошад", "собак")
+                       if token in species_text]
+    combined = str(scene_text or "").casefold()
+    return any(
+        token in combined
+        and sum(
+            1 for candidate in pool
+            if token in " ".join(str(candidate.get(key, "") or "") for key in species_fields).casefold()
+        ) == 1
+        for token in species_markers
+    )
+
+
 def references_for_scene(
         bible: dict[str, Any], *context_texts: str,
         location_bible: dict[str, Any] | None = None,
@@ -7365,6 +7532,7 @@ def references_for_scene(
         return []
     if cast_mode == "NONE":
         combined = _scene_reference_subject_text(*context_texts, scene_narration)
+        flashback_scope = scene_location_scope(*context_texts, scene_narration)
         pool = [entry for entry in entries if isinstance(entry, dict)]
         animal_entries = [
             entry for entry in pool
@@ -7374,23 +7542,12 @@ def references_for_scene(
                    for token in ("donkey", "horse", "dog", "animal", "осел", "лошад", "собак"))
         ]
         for animal in animal_entries:
-            explicitly_named = _scene_character_is_explicitly_visible(animal, combined, pool)
-            species_fields = ("kind", "type", "species", "description", "visual_description")
-            species_text = " ".join(str(animal.get(key, "") or "") for key in species_fields).casefold()
-            species_markers = [token for token in
-                               ("donkey", "horse", "dog", "осел", "лошад", "собак")
-                               if token in species_text]
-            unique_species_visible = any(
-                token in combined.casefold()
-                and sum(
-                    1 for candidate in animal_entries
-                    if token in " ".join(
-                        str(candidate.get(key, "") or "") for key in species_fields
-                    ).casefold()
-                ) == 1
-                for token in species_markers
+            # In a flashback only this animal's own name/alias can authorize its etalon;
+            # the unique-species shortcut is safe only in the present-day storyline.
+            reference_relevant = _should_attach_animal_reference(
+                animal, combined, animal_entries, flashback=(flashback_scope == "FLASHBACK"),
             )
-            if explicitly_named or unique_species_visible:
+            if reference_relevant:
                 raw_animal_path = str(animal.get("reference_image_path", "") or "").strip()
                 animal_path = Path(raw_animal_path) if raw_animal_path else None
                 if animal_path and is_valid_image(animal_path):
@@ -7488,6 +7645,12 @@ def references_for_scene(
 
     # Explicit CAST=PROTAGONIST/BOTH binds to the story-level protagonist reference, even when the name is absent from the current prompt.
     protagonist_for_scene = protagonist_entry
+    if cast_mode == "SUPPORTING" and protagonist_for_scene is not None:
+        if _text_mentions_character(" ".join((combined, scene_narration)), protagonist_for_scene):
+            cast_mode = "BOTH"
+            log.info(
+                "[Flow Reference] CAST=SUPPORTING upgraded to CAST=BOTH: protagonist is explicitly named in this scene."
+            )
 
     selected: list[Path] = []
     selected_ids: set[str] = set()
@@ -9243,7 +9406,30 @@ def infer_location_scope(*texts: str) -> str:
         r"tymczasem|w innym (?:mieście|miejscu|miasteczku))\b",
         folded, re.IGNORECASE,
     )
-    if flashback:
+    expanded_flashback = re.search(
+        r"\b(?:"
+        r"\d+\s*(?:months?|years?|weeks?|days?)\s+ago|(?:months?|years?|weeks?|days?)\s+ago|"
+        r"last\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s+(?:morning|afternoon|evening|night))?|"
+        r"previous\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+        r"on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:morning|afternoon|evening|night)|"
+        r"back\s+in\s+(?:19|18|17|20)\d{2}|back\s+at\s+(?:the\s+)?(?:auction|farm|ranch|depot)|"
+        r"returned?\s+from|came\s+back\s+from|left\s+.{0,35}\s+behind|previously|before\s+that|earlier\s+that\s+day|"
+        r"месяц\w*\s+назад|лет\s+назад|год\w*\s+назад|недел\w*\s+назад|дн\w*\s+назад|"
+        r"в\s+прошл\w*\s+(?:понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)|"
+        r"в\s+(?:понедельник\w*|вторник\w*|сред\w|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)\s+(?:утром|днём|днем|вечером|ночью)|"
+        r"вернул\w*\s+из|вернулась\s+из|вернулся\s+из|оставив\s+за\s+спиной|оставил\w*\s+за\s+спиной|"
+        r"до\s+этого|раньше|ранее|тогда|в\s+то\s+время|на\s+аукционе|на\s+торгах|торги\s+в\s+[а-яё-]+|"
+        r"hace\s+(?:\d+\s+)?(?:meses|años|semanas|días)|meses\s+atrás|años\s+atrás|"
+        r"el\s+(?:lunes|martes|miércoles|jueves|viernes|sábado|domingo)\s+pasad\w*|"
+        r"la\s+semana\s+pasada|regresó\s+de|regreso\s+de|dejando\s+atrás|antes\s+de\s+eso|entonces|en\s+la\s+subasta|"
+        r"\d+\s+(?:miesięcy|lat|tygodni|dni)\s+temu|miesiąc\w*\s+temu|lat\s+temu|tygodni\s+temu|"
+        r"w\s+(?:zeszł\w*|poprzedni\w*)\s+(?:poniedział\w*|wtork\w*|środ\w*|czwartk\w*|piątk\w*|sobot\w*|niedziel\w*)|"
+        r"w\s+(?:poniedział\w*|wtork\w*|środ\w*|czwartk\w*|piątk\w*|sobot\w*|niedziel\w*)\s+(?:rano|wieczorem)|"
+        r"wrócił\w*\s+z|wróciła\s+z|zostawił\w*\s+za\s+sobą|wcześniej|dawniej|na\s+aukcji|na\s+targu"
+        r")\b",
+        folded, re.IGNORECASE,
+    )
+    if flashback or expanded_flashback:
         return "FLASHBACK"
     exterior = re.search(
         r"\b(?:outside|outdoors|exterior|open road|roadside|street|highway|road|forest|woods|field|"
@@ -9271,11 +9457,15 @@ def infer_location_scope(*texts: str) -> str:
 
 
 def scene_location_scope(*texts: str) -> str:
+    # Strong retrospective wording in the actual beat outranks a stale PRIMARY marker.
+    inferred = infer_location_scope(*texts)
+    if inferred == "FLASHBACK":
+        return "FLASHBACK"
     for item in texts:
         explicit = _scene_plan_marker_value(item, "LOCATION_SCOPE")
         if explicit:
             return normalize_location_scope(explicit)
-    return infer_location_scope(*texts)
+    return inferred
 
 
 def should_apply_location_lock(*texts: str) -> bool:
@@ -9789,6 +9979,9 @@ CLIPS:
             before = str(context.get("before", "") or "")
             after = str(context.get("after", "") or "")
             mode, description = parsed[global_index]
+            mode = upgrade_supporting_cast_if_protagonist_present(
+                mode, current, description, character_bible, clip_number,
+            )
             if empty_character_bible:
                 mode, description = _coerce_empty_bible_scene_plan(
                     mode, description, current, clip_number, True,
@@ -9817,10 +10010,13 @@ CLIPS:
             # deterministic multilingual fallbacks based on the exact current beat.
             raw_scope = _scene_plan_marker_value(description, "LOCATION_SCOPE")
             scope_evidence = _strip_scene_plan_metadata(description)
-            if raw_scope and str(raw_scope).strip().upper() in LOCATION_SCOPE_VALUES:
+            inferred_scope = infer_location_scope(current, scope_evidence)
+            if inferred_scope == "FLASHBACK":
+                location_scope = "FLASHBACK"
+            elif raw_scope and str(raw_scope).strip().upper() in LOCATION_SCOPE_VALUES:
                 location_scope = normalize_location_scope(raw_scope)
             else:
-                location_scope = infer_location_scope(current, scope_evidence)
+                location_scope = inferred_scope
             raw_framing = _scene_plan_marker_value(description, "SHOT_FRAMING")
             if raw_framing:
                 shot_framing = normalize_shot_framing(raw_framing)
@@ -10291,6 +10487,34 @@ class FlowMonetizationReviewError(RuntimeError):
 class FlowGenerationRejectedError(FlowTechnicalError):
     """Flow explicitly displayed a content-policy refusal for this request."""
 
+    def __init__(self, message: str, *, is_celebrity_policy: bool = False, policy_marker: str = ""):
+        super().__init__(message)
+        self.is_celebrity_policy = bool(is_celebrity_policy)
+        self.policy_marker = str(policy_marker or "")
+        self.policy_exhausted = False
+        self.policy_rewrites_used = 0
+        self.effective_prompt = ""
+        self.policy_fallback_prompt = ""
+        self.effective_reference_images: list[Path] = []
+        self.references_dropped = False
+
+
+class FlowPolicyExhaustedError(FlowGenerationRejectedError):
+    """Five bounded policy rewrites were exhausted; callers must use the scene fallback."""
+
+    def __init__(
+            self, message: str, *, is_celebrity_policy: bool, policy_marker: str,
+            rewrite_count: int, effective_prompt: str, policy_fallback_prompt: str,
+            effective_reference_images: list[Path], references_dropped: bool,
+    ):
+        super().__init__(message, is_celebrity_policy=is_celebrity_policy, policy_marker=policy_marker)
+        self.policy_exhausted = True
+        self.policy_rewrites_used = int(rewrite_count)
+        self.effective_prompt = str(effective_prompt or "")
+        self.policy_fallback_prompt = str(policy_fallback_prompt or "")
+        self.effective_reference_images = list(effective_reference_images or [])
+        self.references_dropped = bool(references_dropped)
+
 
 class FlowGenerationFailedError(FlowTechnicalError):
     """Flow displayed a generic generation-failed card; retry as a transient failure."""
@@ -10315,6 +10539,438 @@ def _normalize_flow_policy_text(text: str) -> str:
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
     return re.sub(r"\s+", " ", value).strip()
+
+
+FLOW_CELEBRITY_POLICY_MARKERS = (
+    # Russian Flow wording, normalized through _normalize_flow_policy_text.
+    "известных людей", "известные люди", "известного человека", "известным человеком",
+    "знаменитост", "публичных лиц", "публичное лицо", "реальных людей", "реального человека",
+    "сходство с реальным", "похож на реального", "изображения известных людей",
+    # English UI wording.
+    "prominent people", "public figure", "public figures", "celebrities", "celebrity",
+    "real people", "real person", "identifiable person", "identifiable people", "likeness",
+)
+
+
+def detect_new_flow_celebrity_policy_refusal(current_text: str, baseline_text: str = "") -> str | None:
+    """Return a newly displayed real-person / celebrity likeness refusal marker."""
+    current = _normalize_flow_policy_text(current_text)
+    baseline = _normalize_flow_policy_text(baseline_text)
+    for marker in FLOW_CELEBRITY_POLICY_MARKERS:
+        normalized_marker = _normalize_flow_policy_text(marker)
+        if normalized_marker and current.count(normalized_marker) > baseline.count(normalized_marker):
+            return marker
+    return None
+
+
+def flow_policy_escalation_plan(rewrite_index: int, is_celebrity_policy: bool,
+                                reference_count: int) -> dict[str, Any]:
+    """Pure deterministic policy ladder used by Flow and isolated regression tests."""
+    index = max(1, int(rewrite_index))
+    count = max(0, int(reference_count))
+    if index == 1 and is_celebrity_policy:
+        keep = 1 if count >= 2 else 0
+        return {"action": "anonymous_celebrity", "references_after": keep,
+                "strip_names": True, "strip_reference_instructions": keep == 0,
+                "cutaway": False, "reset_session": (keep < count) or count == 0}
+    if index == 2 and count > 0:
+        return {"action": "drop_references", "references_after": 0,
+                "strip_names": True, "strip_reference_instructions": True,
+                "cutaway": False, "reset_session": True}
+    if index == 2 and count == 0 and is_celebrity_policy:
+        # No references remain: skip the empty drop_references step and move to a
+        # meaningful scene-grounded cutaway in a freshly reset Agent conversation.
+        return {"action": "cutaway", "references_after": 0,
+                "strip_names": True, "strip_reference_instructions": True,
+                "cutaway": True, "reset_session": True, "skip_noop_drop": True}
+    if index >= 3:
+        return {"action": "cutaway", "references_after": 0,
+                "strip_names": True, "strip_reference_instructions": True,
+                "cutaway": True, "reset_session": True}
+    return {"action": "gemini_rewrite", "references_after": count,
+            "strip_names": False, "strip_reference_instructions": False,
+            "cutaway": False, "reset_session": False}
+
+
+def _flow_reference_character_names(reference_images: list[Path] | None = None) -> list[str]:
+    """Derive character-name aliases from reference filenames, never from arbitrary prompt nouns."""
+    names: set[str] = set()
+    for raw_path in reference_images or []:
+        try:
+            path = Path(raw_path)
+            if path.name.upper().startswith("LOC_") or path.parent.name.casefold() == "location_references":
+                continue
+            stem = re.sub(r"_[0-9a-f]{8,}$", "", path.stem, flags=re.I)
+            stem = re.sub(r"^(?:CHAR|CHARACTER|REF)[_-]+", "", stem, flags=re.I)
+            phrase = re.sub(r"[_-]+", " ", stem).strip()
+            if len(phrase) >= 3:
+                names.add(phrase)
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", phrase):
+                names.add(token)
+        except Exception:
+            continue
+    return sorted(names, key=len, reverse=True)
+
+
+_FLOW_POLICY_NAME_OVERRIDES = {
+    "уэйд": ("Wade",),
+    "элтон": ("Elton",),
+    "дела": ("Dela", "Della"),
+    "датч": ("Dutch",),
+    "джордж": ("George",),
+    "джон": ("John",),
+    "эмма": ("Emma",),
+    "уэйда": ("Wade",),
+    "элтона": ("Elton",),
+}
+_FLOW_POLICY_GENERIC_ALIAS_WORDS = {
+    "the", "a", "an", "man", "woman", "person", "personage", "adult", "boy", "girl", "child",
+    "old", "young", "elderly", "driver", "owner", "farmer", "worker", "soldier", "carpenter",
+    "protagonist", "supporting", "narrator", "animal", "horse", "bull", "cow", "dog", "cat",
+    "мужчина", "женщина", "человек", "парень", "девушка", "ребенок", "ребёнок", "водитель",
+    "хозяин", "владелец", "фермер", "солдат", "плотник", "герой", "рассказчик", "животное",
+}
+
+
+def _flow_policy_transliterations(value: str) -> list[str]:
+    """Return regular transliteration plus common name-specific English spellings."""
+    source = str(value or "").strip()
+    if not source:
+        return []
+    variants: list[str] = []
+    if re.search(r"[А-Яа-яЁё]", source):
+        variants.extend(_character_transliteration_aliases(source))
+        for token in re.findall(r"[А-Яа-яЁё]+", source):
+            variants.extend(_character_transliteration_aliases(token))
+            variants.extend(_FLOW_POLICY_NAME_OVERRIDES.get(token.casefold(), ()))
+        # Handle inflected Russian name endings before transliteration as well.
+        for token in re.findall(r"[А-Яа-яЁё]{3,}", source):
+            stem = re.sub(r"(?:ом|ем|ой|ей|ою|ею|ами|ями|ах|ях|у|ю|а|я|е|ы|и)$", "", token, flags=re.I)
+            if len(stem) >= 3 and stem.casefold() != token.casefold():
+                variants.append(_transliterate_character_name(stem))
+                variants.extend(_FLOW_POLICY_NAME_OVERRIDES.get(stem.casefold(), ()))
+    return [v for v in variants if str(v).strip()]
+
+
+def _flow_policy_entry_name_aliases(entry: dict[str, Any]) -> list[str]:
+    """Collect proper-name candidates from one Bible entry without treating roles as names."""
+    values: list[str] = []
+    for key in ("name", "english_name", "id"):
+        value = str(entry.get(key, "") or "").strip()
+        if value:
+            values.append(value.replace("_", " "))
+            values.extend(_flow_policy_transliterations(value))
+    raw_aliases = entry.get("aliases", [])
+    if isinstance(raw_aliases, str):
+        raw_aliases = re.split(r"[;|,]", raw_aliases)
+    if isinstance(raw_aliases, list):
+        for raw_alias in raw_aliases:
+            alias = re.sub(r"\s+", " ", str(raw_alias or "")).strip()
+            if not alias:
+                continue
+            tokens = re.findall(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё'-]*", alias)
+            is_name_like = bool(re.search(r"[А-Яа-яЁё]", alias)) or any(
+                token[:1].isupper() and token.casefold() not in _FLOW_POLICY_GENERIC_ALIAS_WORDS
+                for token in tokens
+            )
+            if is_name_like:
+                values.append(alias)
+                values.extend(_flow_policy_transliterations(alias))
+                for token in tokens:
+                    if len(token) >= 3 and token.casefold() not in _FLOW_POLICY_GENERIC_ALIAS_WORDS:
+                        if token[:1].isupper() or re.search(r"[А-Яа-яЁё]", token):
+                            values.append(token)
+                            values.extend(_flow_policy_transliterations(token))
+    # A visual_prompt may carry a Latin spelling even when english_name was not serialized.
+    visual_prompt = str(entry.get("visual_prompt", "") or "")
+    for quoted in re.findall(r"[\"“']([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё'-]*(?:\s+[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё'-]*){0,2})[\"”']", visual_prompt):
+        if quoted.casefold() not in _FLOW_POLICY_GENERIC_ALIAS_WORDS:
+            values.append(quoted)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        alias = re.sub(r"\s+", " ", str(raw or "")).strip(" -_•")
+        if not alias or len(alias) < 3 or alias.casefold() in _FLOW_POLICY_GENERIC_ALIAS_WORDS:
+            continue
+        if alias.casefold() not in seen:
+            seen.add(alias.casefold())
+            cleaned.append(alias)
+        # Name/family components are also scrubbed individually.
+        for token in re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", alias):
+            if token.casefold() in _FLOW_POLICY_GENERIC_ALIAS_WORDS:
+                continue
+            if token.casefold() not in seen:
+                seen.add(token.casefold())
+                cleaned.append(token)
+    return cleaned
+
+
+def flow_policy_character_name_aliases(
+        character_bible: dict[str, Any] | None = None,
+        reference_images: list[Path] | None = None,
+) -> list[str]:
+    """Gather Cyrillic, inflected, Latin, alias and reference-filename name spellings."""
+    aliases = set(_flow_reference_character_names(reference_images))
+    bible = character_bible if isinstance(character_bible, dict) else {}
+    entries = bible.get("characters", []) if isinstance(bible.get("characters", []), list) else []
+    for entry in entries:
+        if isinstance(entry, dict):
+            aliases.update(_flow_policy_entry_name_aliases(entry))
+    return sorted((value for value in aliases if len(value.strip()) >= 3), key=len, reverse=True)
+
+
+def _flow_policy_character_entries_for_references(
+        character_bible: dict[str, Any] | None, reference_images: list[Path] | None,
+) -> list[dict[str, Any]]:
+    """Match attached reference filenames to Bible characters so their design survives ref removal."""
+    bible = character_bible if isinstance(character_bible, dict) else {}
+    entries = [entry for entry in bible.get("characters", []) if isinstance(entry, dict)]
+    refs = [Path(path) for path in (reference_images or [])
+            if not Path(path).name.upper().startswith("LOC_")
+            and Path(path).parent.name.casefold() != "location_references"]
+    matched: list[dict[str, Any]] = []
+    for ref in refs:
+        stem = re.sub(r"_[0-9a-f]{8,}$", "", ref.stem, flags=re.I).replace("_", " ").replace("-", " ").casefold()
+        scores: list[tuple[int, dict[str, Any]]] = []
+        for entry in entries:
+            score = 0
+            for alias in _flow_policy_entry_name_aliases(entry):
+                normalized = re.sub(r"[^a-zа-яё0-9]+", " ", alias.casefold()).strip()
+                if normalized and (normalized in stem or any(
+                        token in stem.split() for token in normalized.split() if len(token) >= 3)):
+                    score = max(score, len(normalized.split()) * 2 + sum(len(t) >= 4 for t in normalized.split()))
+            if score:
+                scores.append((score, entry))
+        if scores:
+            best_score = max(score for score, _ in scores)
+            for score, entry in scores:
+                if score == best_score and entry not in matched:
+                    matched.append(entry)
+    if not matched and refs:
+        primary = [entry for entry in entries
+                   if str(entry.get("narrative_role", "")).casefold() == "protagonist"
+                   or str(entry.get("visual_reference_priority", "")).casefold() == "primary"]
+        if primary:
+            matched.extend(primary[:min(len(refs), 2)])
+    return matched
+
+
+def flow_policy_character_text_traits(
+        character_bible: dict[str, Any] | None,
+        reference_images: list[Path] | None = None,
+) -> list[str]:
+    """Return name-free canonical visual/wardrobe descriptions for the referenced cast."""
+    traits: list[str] = []
+    for entry in _flow_policy_character_entries_for_references(character_bible, reference_images):
+        animal = str(entry.get("kind", "human")).casefold() == "animal"
+        label = "fictional ordinary everyday animal" if animal else "fictional ordinary everyday person, not a celebrity or public figure"
+        age = str(entry.get("age_or_stage", "") or "").strip()
+        parts = [str(entry.get(key, "") or "").strip() for key in (
+            "face_or_head", "skin_tone_or_coat", "hair_or_mane", "eyes", "build_or_body", "distinctive_features"
+        )]
+        parts = [part for part in parts if part and part.casefold() not in {"not specified", "not applicable", "n/a"}]
+        wardrobe = str(entry.get("wardrobe_or_equipment", "") or "").strip()
+        pieces = [label]
+        if age:
+            pieces.append(f"age/stage: {age}")
+        if parts:
+            pieces.append("appearance: " + "; ".join(parts))
+        if wardrobe and wardrobe.casefold() not in {"not specified", "not applicable", "n/a"}:
+            pieces.append("specific canonical clothing/equipment: " + wardrobe)
+        pieces.append("natural non-frontal three-quarter or side-profile posture, medium shot or over-the-shoulder; no direct lens gaze")
+        traits.append("; ".join(pieces))
+    return traits
+
+
+def strip_flow_character_names_and_reference_instructions(
+        prompt: str, reference_images: list[Path] | None = None,
+        *, strip_reference_instructions: bool = True,
+        character_bible: dict[str, Any] | None = None,
+) -> str:
+    """Remove all known Cyrillic/Latin cast names and identity-lock language."""
+    value = str(prompt or "")
+    if strip_reference_instructions:
+        patterns = (
+            r"(?is)REFERENCE-DRIVEN VIDEO MOTION —.*?(?=\n\s*\n|$)",
+            r"(?is)VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —.*?(?=\n\s*\n|$)",
+            r"(?is)INTRO PROTAGONIST ETALON:.*?(?=\n\s*\n|$)",
+            r"(?im)^.*(?:using attached reference image|match only the character[’']s facial identity|attached character reference|preserve the same person from the reference|attached reference image).*$",
+            r"(?im)^.*(?:эталон персонажа|прикрепленн\w+ эталон|референс персонажа|сохранить лицо по референсу).*$",
+        )
+        for pattern in patterns:
+            value = re.sub(pattern, " ", value)
+    aliases = flow_policy_character_name_aliases(character_bible, reference_images)
+    for name in aliases:
+        escaped = re.escape(name).replace(r"\ ", r"[ _-]+")
+        if re.fullmatch(r"[А-Яа-яЁё]+", name, flags=re.I) and len(name) >= 3:
+            pattern = r"(?<![\w])" + escaped + r"[А-Яа-яЁё]*(?![\w])"
+        else:
+            pattern = r"(?<![\w])" + escaped + r"(?![\w])"
+        value = re.sub(pattern, "a fictional ordinary everyday person", value, flags=re.I)
+    value = re.sub(r"[ \t]{2,}", " ", value)
+    value = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", value)
+    return value.strip()
+
+
+def make_flow_policy_anonymous_prompt(
+        prompt: str, media_kind: str, reference_images: list[Path] | None = None,
+        *, strip_reference_instructions: bool = False,
+        character_bible: dict[str, Any] | None = None,
+        trait_reference_images: list[Path] | None = None,
+) -> str:
+    """Create an anonymous fictional-person prompt with canonical text-only traits."""
+    core = strip_flow_character_names_and_reference_instructions(
+        prompt, reference_images, strip_reference_instructions=strip_reference_instructions,
+        character_bible=character_bible,
+    )
+    identity_rule = (
+        "Depict only fictional ordinary everyday people, not celebrities or public figures. "
+        "Preserve the text-only age, face/head, hair, build and exact canonical clothing/equipment description below; "
+        "do not reproduce or imply any real person's recognizable likeness. Prefer a natural three-quarter view, "
+        "side view, over-the-shoulder view or candid view from behind, never a frontal passport portrait or direct lens gaze."
+    )
+    if strip_reference_instructions:
+        identity_rule += (
+            " No attached-reference identity matching remains. Use a medium or wide composition, "
+            "no face close-up, and no recognizable real-person likeness."
+        )
+    trait_descriptions = flow_policy_character_text_traits(
+        character_bible,
+        reference_images if trait_reference_images is None else trait_reference_images,
+    )
+    trait_block = ""
+    if trait_descriptions:
+        trait_block = "\n\nTEXT-ONLY CHARACTER CONTINUITY (NO NAMES OR PHOTO REFERENCES):\n" + "\n".join(
+            f"- {description}" for description in trait_descriptions
+        )
+    return f"{core}{trait_block}\n\nFICTIONAL PERSON SAFEGUARD: {identity_rule}".strip()
+
+
+def extract_flow_policy_cutaway_grounding(
+        prompt: str, reference_images: list[Path] | None = None,
+        character_bible: dict[str, Any] | None = None,
+) -> str:
+    """Extract source-grounded weather, season, room/location and prop facts without inventing motifs."""
+    core = strip_flow_character_names_and_reference_instructions(
+        prompt, reference_images, strip_reference_instructions=True, character_bible=character_bible,
+    )
+    core = re.sub(r"(?im)^\s*CAST\s*=\s*[^\r\n]*", " ", core)
+    # Prefer sentences that explicitly anchor season/weather/light, place, or a physical prop.
+    markers = re.compile(
+        r"(?i)(?:\b(?:january|february|march|april|may|june|july|august|september|october|november|december|winter|spring|summer|autumn|fall|rain|rainy|snow|snowfall|blizzard|storm|fog|foggy|overcast|cloudy|cold|freezing|dusk|dawn|twilight|dim light|lamplight|kitchen|room|interior|porch|veranda|pickup|truck cab|vehicle interior|cave|barn|garage|yard|gravel drive|oak table|tabletop|paperwork|papers|documents|blue folder|folder|pen|contract|steps|stair|hood|mirror|chisel|lamp|workbench|tool|window|fireplace)\b|"
+        r"(?:январ\w*|феврал\w*|март\w*|апрел\w*|ма[йя]\w*|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|зим\w*|весн\w*|лет\w*|осен\w*|дожд\w*|снег\w*|метел\w*|бур\w*|туман\w*|пасмур\w*|холод\w*|сумерк\w*|рассвет\w*|кухн\w*|комнат\w*|крыльц\w*|салон\w*|кабин\w*|пещер\w*|сарай\w*|гараж\w*|двор\w*|стол\w*|бумаг\w*|документ\w*|папк\w*|син\w* папк\w*|ручк\w*|договор\w*|ступен\w*|капот\w*|зеркал\w*|стамеск\w*|ламп\w*|верстак\w*))"
+    )
+    sentences = [re.sub(r"\s+", " ", part).strip(" -•") for part in re.split(r"(?<=[.!?])\s+|\n+", core)]
+    selected: list[str] = []
+    for sentence in sentences:
+        if not sentence:
+            continue
+        for match in markers.finditer(sentence):
+            left_boundary = max(sentence.rfind(";", 0, match.start()), sentence.rfind(":", 0, match.start()))
+            start = max(left_boundary + 1, match.start() - 38)
+            end_candidates = [pos for pos in (sentence.find(";", match.end()), sentence.find(".", match.end())) if pos >= 0]
+            end = min(end_candidates) if end_candidates else min(len(sentence), match.end() + 48)
+            # Expand the context window to whole words; fixed character offsets can
+            # otherwise leave fragments such as "r, the documents" from "folder".
+            while start > 0 and not sentence[start - 1].isspace():
+                start -= 1
+            while end < len(sentence) and not sentence[end].isspace():
+                end += 1
+            fragment = sentence[start:end].strip(" ,:;.-")
+            # Keep physical scene facts but remove named/generic people and their
+            # actions. This also catches clipped remnants such as "yday person".
+            fragment = re.sub(r"(?i)\b[\w'-]{1,30}\s+(?:fictional\s+)?(?:ordinary\s+)?(?:everyday\s+)?person\b", " ", fragment)
+            fragment = re.sub(r"(?i)\b(?:a\s+)?fictional ordinary everyday (?:person|animal)\b", " ", fragment)
+            fragment = re.sub(r"(?i)\b(?:fictional|ordinary|everyday)\b", " ", fragment)
+            fragment = re.sub(r"(?i)\b(?:person|people|man|woman|he|she|him|her|they|them|his|hers|their|someone|somebody)\b", " ", fragment)
+            fragment = re.sub(r"(?i)\b(?:sitting|sits|standing|stands|listening|persuading|persuades|speaking|talking|watching|looking|smiling|asking|answering|signing|signs|sign)\b", " ", fragment)
+            fragment = re.sub(r"(?i)\bas\s+to\s+", " ", fragment)
+            fragment = re.sub(r"(?i)\b(?:NARRATION\s+BEAT|SCENE\s+DIRECTION)\s*:\s*", " ", fragment)
+            fragment = re.sub(r"(?i)^\s*(?:BEAT|DIRECTION)\s*:\s*", "", fragment)
+            fragment = re.sub(r"(?i)^\s*(?:as|while|when|and|to|by|with)\s+", "", fragment)
+            fragment = re.sub(r"(?i)\b(?:as|while|when|and|to|by|with)\b(?=\s*(?:,|\||$))", " ", fragment)
+            fragment = re.sub(r"\s+", " ", fragment).strip(" ,:;.-")
+            # Avoid overlapping fragments when a sentence has several adjacent props.
+            if fragment and not any(
+                    fragment.casefold() in existing.casefold()
+                    or existing.casefold() in fragment.casefold()
+                    for existing in selected):
+                selected.append(fragment)
+    if not selected:
+        selected = [
+            re.sub(r"\s+", " ", re.sub(
+                r"(?i)\b[\w'-]{1,30}\s+(?:fictional\s+)?(?:ordinary\s+)?(?:everyday\s+)?person\b|"
+                r"\b(?:person|people|man|woman|he|she|him|her|they|them|his|hers|their|someone|somebody)\b",
+                " ", sentence,
+            )).strip(" ,:;.-")
+            for sentence in sentences if len(sentence) >= 18
+        ][:4]
+    grounded = " | ".join(selected)
+    # Keep source evidence bounded; never add inferred season/location/object details.
+    return grounded[:2000].strip() or core[:1000].strip() or "No specific setting facts were recoverable from the source scene."
+
+
+def make_flow_policy_cutaway_prompt(
+        prompt: str, media_kind: str, rewrite_index: int = 3,
+        reference_images: list[Path] | None = None,
+        *, character_bible: dict[str, Any] | None = None,
+) -> str:
+    """Build a strictly scene-, season-, location- and prop-grounded non-person cutaway."""
+    grounding = extract_flow_policy_cutaway_grounding(prompt, reference_images, character_bible)
+    style = visual_style_description(media_kind="video" if media_kind == "video" else "image")
+    grounding_rule = (
+        "SOURCE-SCENE LOCK: the source facts below are the exclusive authority for season, weather, lighting, "
+        "interior/exterior location and physical props. Preserve them exactly. If the source is an indoor kitchen, "
+        "remain inside that kitchen; do not change to an outdoor landscape. Show a meaningful object/detail explicitly "
+        "present in the current narration or scene direction. Do NOT invent generic nature imagery, sunny creeks, "
+        "green moss, insects, spiderwebs, summer forests, flowers or other unrelated scenery unless explicitly present "
+        "in the source facts. No people, faces, hands, silhouettes, names, characters, portraits, likenesses, attached "
+        "uploaded photos, identity matching, logos, or text overlays. Documentary camera shot, not a game screen."
+    )
+    if media_kind == "video":
+        media = (
+            f"SAFE GROUNDED DOCUMENTARY CUTAWAY #{max(3, int(rewrite_index))}: {style}. "
+            "One coherent 8-second motion shot, preferably a close or medium detail of a source-mentioned prop "
+            "or a quiet establishing view of the same source-mentioned room/place. Gentle physically plausible motion "
+            "only (subtle lamplight, rain against the same window, faint dust in the same room, slight movement of a "
+            "paper edge); one restrained camera move. " + grounding_rule
+        )
+    else:
+        media = (
+            f"SAFE GROUNDED DOCUMENTARY IMAGE CUTAWAY #{max(3, int(rewrite_index))}: {style}. "
+            "One full-bleed 16:9 still image, preferably a source-mentioned prop/detail or the same room/place. "
+            + grounding_rule
+        )
+    result = f"{media}\n\nAUTHORITATIVE FACTS EXTRACTED FROM THE CURRENT SCENE (DO NOT ADD OTHER SETTINGS):\n{grounding}"
+    return enforce_flow_ambience_only_audio(result) if media_kind == "video" else result
+
+
+def _flow_policy_reference_signature(reference_images: list[Path] | None) -> tuple[str, ...]:
+    """Stable ordered signature for a policy retry's attached media set."""
+    result = []
+    for item in reference_images or []:
+        try:
+            result.append(str(Path(item).resolve()).casefold())
+        except Exception:
+            result.append(str(item).casefold())
+    return tuple(result)
+
+
+def _flow_policy_prompt_signature(prompt: str) -> str:
+    """Hash whitespace-normalized prompt content to reject accidental duplicate policy resubmissions."""
+    normalized = re.sub(r"\s+", " ", str(prompt or "")).strip().casefold()
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _flow_policy_is_duplicate_submission(
+        candidate_prompt: str, candidate_refs: list[Path] | None,
+        previous_prompt: str, previous_refs: list[Path] | None,
+) -> bool:
+    """True only when both prompt content and attached references are unchanged."""
+    return (
+        _flow_policy_prompt_signature(candidate_prompt) == _flow_policy_prompt_signature(previous_prompt)
+        and _flow_policy_reference_signature(candidate_refs) == _flow_policy_reference_signature(previous_refs)
+    )
 
 
 # Flow now sometimes rejects video generations with a third-party content-provider
@@ -12630,6 +13286,121 @@ def detect_flow_agent_quota_banner(raw_text: str, baseline_text: str = "") -> st
     return None
 
 
+async def _flow_collect_video_sources_after_open(page: Any, target: Any, wait_seconds: float = 7.0) -> tuple[list[str], bool]:
+    """Read a card-local video URL; if collapsed, open its preview and poll the player DOM."""
+    def _usable(urls: Any) -> list[str]:
+        result = []
+        for raw in urls or []:
+            value = str(raw or "").strip()
+            if value.startswith(("https://", "http://")) and value not in result:
+                result.append(value)
+        return result
+
+    target_urls: list[str] = []
+    try:
+        target_urls = _usable(await target.evaluate("""el => {
+            const urls = [];
+            const add = value => { const raw = String(value || '').trim(); if (raw && !urls.includes(raw)) urls.push(raw); };
+            let node = el;
+            for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
+                if (node.matches?.('video')) { add(node.currentSrc); add(node.src); add(node.getAttribute('src')); }
+                if (node.matches?.('source')) add(node.src || node.getAttribute('src'));
+                for (const media of node.querySelectorAll?.('video,source') || []) {
+                    add(media.currentSrc); add(media.src); add(media.getAttribute('src'));
+                }
+            }
+            return urls;
+        }"""))
+    except Exception:
+        target_urls = []
+    if target_urls:
+        return target_urls, False
+
+    clicked = False
+    try:
+        preview = target.locator(
+            'img, video, [data-testid*="preview" i], [data-testid*="thumbnail" i], '
+            '[class*="preview" i], [class*="thumbnail" i]'
+        ).first
+        if await preview.count() and await preview.is_visible():
+            await preview.click(timeout=4_000)
+            clicked = True
+    except Exception:
+        pass
+    if not clicked:
+        try:
+            await target.click(timeout=4_000)
+            clicked = True
+        except Exception as exc:
+            log.warning("[Flow Download] Fallback 720p/Original: не удалось открыть свежую карточку для монтирования плеера: %s", str(exc)[:180])
+            return [], False
+
+    log.info("[Flow Download] Fallback 720p/Original: карточка раскрыта; жду монтирования video/source (до %.1fs).", wait_seconds)
+    deadline = time.monotonic() + max(0.5, float(wait_seconds))
+    while time.monotonic() < deadline:
+        try:
+            page_urls = _usable(await page.evaluate("""() => {
+                const urls = [];
+                const add = value => { const raw = String(value || '').trim(); if (raw && !urls.includes(raw)) urls.push(raw); };
+                const visible = node => {
+                    const r = node.getBoundingClientRect(); const s = getComputedStyle(node);
+                    return r.width >= 160 && r.height >= 90 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || 1) > 0;
+                };
+                for (const media of document.querySelectorAll('video')) {
+                    if (!visible(media)) continue;
+                    add(media.currentSrc); add(media.src); add(media.getAttribute('src'));
+                    for (const source of media.querySelectorAll('source')) add(source.src || source.getAttribute('src'));
+                }
+                for (const source of document.querySelectorAll('source')) {
+                    const parent = source.closest('video'); if (parent && visible(parent)) add(source.src || source.getAttribute('src'));
+                }
+                return urls;
+            }"""))
+            if page_urls:
+                log.info("[Flow Download] Fallback 720p/Original: в открытом плеере обнаружен video/source URL (%s).", len(page_urls))
+                return page_urls, True
+        except Exception as exc:
+            log.debug("[Flow Download] Ожидание DOM плеера: %s", str(exc)[:140])
+        await asyncio.sleep(0.3)
+    log.warning("[Flow Download] Fallback 720p/Original: плеер открылся, но video/source не смонтировался за %.1fs.", wait_seconds)
+    return [], True
+
+
+async def _flow_direct_mp4_fallback_from_card(
+        page: Any, target: Any, request_context: Any, final_path: Path, *,
+        validator=None, duration_getter=None, min_duration: float = 4.0, wait_seconds: float = 7.0,
+        player_download_callback=None,
+) -> Path | None:
+    """Open a collapsed result card, download its mounted MP4 with session cookies, and close the viewer."""
+    viewer_opened = False
+    try:
+        source_urls, viewer_opened = await _flow_collect_video_sources_after_open(
+            page, target, wait_seconds=wait_seconds,
+        )
+        if source_urls:
+            direct_path = await _download_flow_video_from_source_urls(
+                request_context, source_urls, Path(final_path), validator=validator,
+                duration_getter=duration_getter, min_duration=min_duration,
+            )
+            if direct_path is not None:
+                return direct_path
+        if player_download_callback is not None and viewer_opened:
+            try:
+                player_result = await player_download_callback()
+                if player_result is not None:
+                    return player_result
+            except Exception as exc:
+                log.warning("[Flow Download] Кнопка Download/Original внутри открытого плеера не сработала: %s", str(exc)[:180])
+        return None
+    finally:
+        if viewer_opened:
+            try:
+                await page.keyboard.press("Escape")
+                log.info("[Flow Download] Открытый просмотр видео закрыт; возвращаюсь к редактору Flow.")
+            except Exception as exc:
+                log.warning("[Flow Download] Не удалось закрыть просмотр видео через Escape: %s", str(exc)[:160])
+
+
 class FlowController:
     def __init__(self, playwright, account_manager: FlowAccountManager):
         self.playwright = playwright
@@ -12648,6 +13419,10 @@ class FlowController:
         self._flow_quic_mode_active = "default"
         self._flow_quic_recovery_modes_for_target = FLOW_QUIC_RECOVERY_MODES
         self._flow_download_target: dict[str, Any] | None = None
+        self._last_effective_reference_images: list[Path] = []
+        self._last_policy_reference_drop = False
+        self._last_policy_celebrity_seen = False
+        self._policy_character_bible: dict[str, Any] = {}
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -13546,8 +14321,11 @@ class FlowController:
 
         policy_marker = detect_new_flow_policy_refusal(current_raw, baseline_body)
         if policy_marker:
+            celebrity_marker = detect_new_flow_celebrity_policy_refusal(current_raw, baseline_body)
             raise FlowGenerationRejectedError(
-                f"Flow явно указал ограничение контента для {kind}: {policy_marker}"
+                f"Flow явно указал ограничение контента для {kind}: {policy_marker}",
+                is_celebrity_policy=bool(celebrity_marker),
+                policy_marker=celebrity_marker or policy_marker,
             )
 
         # Flow also shows a generic Agent-side error card in localized UIs, e.g.
@@ -15586,43 +16364,73 @@ class FlowController:
             return None
 
     async def _try_direct_video_source_fallback(self, final_path: Path) -> Path | None:
-        """Last-resort download from the <video>/<source> URL inside the anchored fresh card."""
+        """Last-resort download: expand the anchored fresh card so Flow mounts its real player source."""
         target = await self._resolve_verified_flow_download_target(fallback=True)
-        try:
-            await target.scroll_into_view_if_needed(timeout=5_000)
-        except Exception:
-            pass
-        try:
-            source_urls = await target.evaluate("""el => {
-                const urls = [];
-                const add = value => {
-                    const raw = String(value || '').trim();
-                    if (raw && !urls.includes(raw)) urls.push(raw);
-                };
-                let node = el;
-                for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
-                    if (node.matches?.('video')) {
-                        add(node.currentSrc); add(node.src); add(node.getAttribute('src'));
-                    }
-                    if (node.matches?.('source')) add(node.src || node.getAttribute('src'));
-                    for (const media of node.querySelectorAll?.('video,source') || []) {
-                        add(media.currentSrc); add(media.src); add(media.getAttribute('src'));
-                    }
-                }
-                return urls;
-            }""")
-        except Exception as exc:
-            log.warning("[Flow Download] Не удалось прочитать URL свежего <video>/<source>: %s", str(exc)[:180])
+        log.info("[Flow Download] Fallback 720p/Original: пытаюсь открыть свёрнутую карточку и получить URL плеера.")
+
+        async def _try_player_download_control():
+            selectors = (
+                'button[aria-label*="download" i]',
+                '[role="button"][aria-label*="download" i]',
+                'button:has-text("Download")',
+                'button:has-text("Скачать")',
+            )
+            for selector in selectors:
+                controls = self.page.locator(selector)
+                try:
+                    count = min(await controls.count(), 6)
+                except Exception:
+                    continue
+                for index in range(count):
+                    control = controls.nth(index)
+                    try:
+                        if not await control.is_visible() or not await control.is_enabled():
+                            continue
+                        try:
+                            async with self.page.expect_download(timeout=8_000) as download_info:
+                                await control.click(timeout=2_500)
+                            dl = await download_info.value
+                            await _save_playwright_download(
+                                dl, final_path, is_valid_video, "video", worker_id=self.worker_id,
+                                validation_label="Flow MP4 из открытого плеера невалиден",
+                            )
+                            log.info("[Flow Download] ✅ Fallback 720p/Original: скачано кнопкой в открытом плеере.")
+                            return final_path
+                        except PlaywrightTimeoutError:
+                            # The control may have opened a quality menu rather than
+                            # starting a browser download immediately. Try Original/720p.
+                            await asyncio.sleep(0.3)
+                            for label in ("720p", "Original size", "Original", "Оригинал", "Оригинальный размер"):
+                                option = await self.find_submenu_item(label)
+                                if option is None:
+                                    continue
+                                dl = await self.wait_download_from_click(
+                                    lambda option=option: self._click_verified_download_item(option),
+                                    timeout=FLOW_DOWNLOAD_TIMEOUT,
+                                )
+                                await _save_playwright_download(
+                                    dl, final_path, is_valid_video, "video", worker_id=self.worker_id,
+                                    validation_label="Flow MP4 из меню открытого плеера невалиден",
+                                )
+                                log.info("[Flow Download] ✅ Fallback 720p/Original: выбран Original/720p внутри плеера.")
+                                return final_path
+                    except Exception as exc:
+                        log.debug("[Flow Download] Кнопка Download в открытом плеере не сработала: %s", str(exc)[:150])
             return None
-        source_urls = [str(url) for url in (source_urls or []) if str(url).strip()]
-        if not source_urls:
-            log.warning("[Flow Download] Fallback 720p/Original: в свежей карточке не найден HTTP video/source URL.")
-            return None
-        log.warning("[Flow Download] Fallback 720p/Original: меню недоступно; пробую прямой MP4 URL из свежей карточки (%s source URL).", len(source_urls))
-        return await _download_flow_video_from_source_urls(
-            self.page.context.request, source_urls, final_path,
-            validator=is_valid_video, duration_getter=get_duration, min_duration=4.0,
+
+        direct_path = await _flow_direct_mp4_fallback_from_card(
+            self.page, target, self.page.context.request, final_path,
+            validator=is_valid_video, duration_getter=get_duration, min_duration=4.0, wait_seconds=7.0,
+            player_download_callback=_try_player_download_control,
         )
+        if direct_path is not None:
+            log.info("[Flow Download] ✅ Прямой MP4 fallback из открытого плеера завершён.")
+            return direct_path
+
+        # If no HTTP source is mounted, make one final attempt to use a Download
+        # control exposed by the open detail player. Escape above returns to the editor;
+        # the normal fresh-card menu retry remains available to the caller.
+        return None
 
     async def wait_output_ready(
             self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
@@ -15747,6 +16555,79 @@ class FlowController:
             except Exception:
                 pass
 
+    async def _clear_flow_composer_reference_chips(self) -> int:
+        """Best-effort removal of image/reference chips inside the active Agent composer only."""
+        if self.page is None:
+            return 0
+        script = r"""() => {
+            const visible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const s = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+            };
+            const editors = [...document.querySelectorAll('textarea,[contenteditable="true"], [role="textbox"]')].filter(visible);
+            const editor = editors.length ? editors[editors.length - 1] : null;
+            if (!editor) return 0;
+            let root = editor;
+            for (let depth = 0; root && depth < 9; depth++, root = root.parentElement) {
+                const controls = [...root.querySelectorAll('button,[role="button"]')].filter((el) => {
+                    if (!visible(el)) return false;
+                    const label = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-tooltip'), el.innerText, el.textContent]
+                        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const removal = /remove|delete|clear|удалить|убрать|удаление|wykas|eliminar|quitar/.test(label);
+                    const object = /image|picture|photo|attachment|reference|file|media|изображ|фото|влож|эталон|файл|медиа|obraz|imagen|archivo/.test(label);
+                    const chip = el.closest('[class*="chip"],[class*="attachment"],[class*="ingredient"],[class*="preview"],[class*="selected"]') || el.parentElement;
+                    const hasImage = !!(chip && chip.querySelector && chip.querySelector('img'));
+                    const iconClose = /^(close|cancel|×|✕)$/.test(label) && hasImage;
+                    return (removal && object) || iconClose;
+                });
+                if (controls.length) {
+                    let count = 0;
+                    for (const control of controls) {
+                        try { control.click(); count++; } catch (_) {}
+                    }
+                    return count;
+                }
+            }
+            return 0;
+        }"""
+        try:
+            removed = await self.page.evaluate(script)
+            return max(0, int(removed or 0))
+        except Exception as exc:
+            log.debug("[Flow Policy Escalation] Не удалось найти/remove composer reference chips: %s", str(exc)[:160])
+            return 0
+
+    async def _reset_agent_context_after_policy_reference_drop(
+            self, refs_before: int, refs_after: int, reason: str, *, force: bool = False,
+    ) -> bool:
+        """Do not reuse a refused Flow Agent conversation after dropping refs or escalating to cutaway."""
+        if int(refs_after) >= int(refs_before) and not force:
+            return False
+        try:
+            await self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        removed_before = await self._clear_flow_composer_reference_chips()
+        created = await self.start_new_agent_session()
+        if not created:
+            raise FlowTechnicalError(
+                "Policy escalation changed attached references, but Flow History → Create new session "
+                "could not be confirmed. Refusing to resend in the stale Agent conversation."
+            )
+        removed_after = await self._clear_flow_composer_reference_chips()
+        try:
+            await self.set_prompt("")
+        except Exception:
+            pass
+        log.info(
+            "[Flow Policy Escalation] Flow Agent context reset: refs=%s->%s | new_session=True | "
+            "composer_chips_removed=%s+%s | reason=%s",
+            refs_before, refs_after, removed_before, removed_after, reason,
+        )
+        return True
+
     async def _generate_ready_tile_with_retry(
             self, kind: str, prompt: str, attempt_limit: int | None = None,
             reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
@@ -15780,6 +16661,7 @@ class FlowController:
                 kind == "video"
                 and FLOW_INTRO_SILENT_VISUAL_POLICY_MARKER.casefold() in str(prompt or "").casefold()
         )
+        reference_images = list(reference_images or [])
         configured_attempts = FLOW_GENERATION_RETRIES_PER_PROFILE + 1
         standard_attempt_limit = max(1, min(configured_attempts, int(attempt_limit or configured_attempts)))
         base_standard_attempt_limit = standard_attempt_limit
@@ -15805,6 +16687,12 @@ class FlowController:
         attempt = 0
         attempts_for_current_prompt = 0
         policy_rewrites_used = 0
+        policy_celebrity_seen = False
+        policy_references_dropped = False
+        self._last_effective_reference_images = list(reference_images)
+        self._policy_original_reference_images = list(reference_images)
+        self._last_policy_reference_drop = False
+        self._last_policy_celebrity_seen = False
         video_wrong_media_retry_used = False
         # One cookie-clear/reload/History-session recovery is allowed for this media target.
         # It covers both generic Flow errors and the new localized request-rate warning.
@@ -15980,48 +16868,156 @@ class FlowController:
                 break
             except FlowGenerationRejectedError as e:
                 last_error = e
-                if attempt >= FLOW_POLICY_REWRITE_MAX_ATTEMPTS:
-                    log.error(
-                        "❌ [Flow Policy Rewrite] Исчерпан лимит %s отправок промпта для %s; последний отказ: %s",
-                        FLOW_POLICY_REWRITE_MAX_ATTEMPTS, kind, str(e)[:220],
+                policy_celebrity_seen = policy_celebrity_seen or bool(getattr(e, "is_celebrity_policy", False))
+                self._last_effective_reference_images = list(reference_images)
+                self._last_policy_reference_drop = policy_references_dropped
+                self._last_policy_celebrity_seen = policy_celebrity_seen
+                if policy_rewrites_used >= FLOW_MAX_POLICY_REWRITES:
+                    fallback_prompt = make_flow_policy_cutaway_prompt(
+                        prompt, kind, FLOW_MAX_POLICY_REWRITES, reference_images,
+                        character_bible=getattr(self, "_policy_character_bible", {}),
                     )
-                    raise FlowTechnicalError(
-                        f"Flow {kind}: после {attempt} разных/повторных промптов Flow всё ещё отказывает по политике"
-                    ) from e
+                    exhausted = FlowPolicyExhaustedError(
+                        f"Flow {kind}: исчерпаны {FLOW_MAX_POLICY_REWRITES} policy-переписок; "
+                        "передаю задачу штатному резервному кадру без повторного обхода профилей.",
+                        is_celebrity_policy=policy_celebrity_seen,
+                        policy_marker=str(getattr(e, "policy_marker", "") or ""),
+                        rewrite_count=policy_rewrites_used,
+                        effective_prompt=prompt,
+                        policy_fallback_prompt=fallback_prompt,
+                        effective_reference_images=reference_images,
+                        references_dropped=policy_references_dropped,
+                    )
+                    log.error(
+                        "❌ [Flow Policy Rewrite] Исчерпан жёсткий лимит %s/%s переписок для %s; "
+                        "policy_exhausted=True; references=%s.",
+                        policy_rewrites_used, FLOW_MAX_POLICY_REWRITES, kind, len(reference_images),
+                    )
+                    raise exhausted from e
 
                 policy_rewrites_used += 1
+                rewrite_index = policy_rewrites_used
                 refusal_body = re.sub(r"\s+", " ", await self.body_text()).strip()[-1400:]
-                log.warning(
-                    "⚠️ [Flow Policy Rewrite] Flow отклонил %s по политике (попытка %s). "
-                    "Прошу Gemini безопасно упростить/переформулировать сцену; предел — %s отправок промпта.",
-                    kind, attempt, FLOW_POLICY_REWRITE_MAX_ATTEMPTS,
+                celebrity_now = bool(getattr(e, "is_celebrity_policy", False))
+                policy_celebrity_seen = policy_celebrity_seen or celebrity_now
+                plan = flow_policy_escalation_plan(
+                    rewrite_index, policy_celebrity_seen, len(reference_images),
                 )
-                try:
-                    rewritten_prompt = await asyncio.to_thread(
-                        rewrite_flow_prompt_after_policy_refusal,
-                        prompt, refusal_body, kind, policy_rewrites_used,
-                    )
-                except Exception as rewrite_error:
-                    log.warning(
-                        "[Flow Policy Rewrite] Ошибка Gemini при переделке промпта: %s; перехожу к безопасному шаблону.",
-                        str(rewrite_error)[:200],
-                    )
-                    rewritten_prompt = make_policy_safe_fallback_prompt(prompt, kind, policy_rewrites_used)
+                old_reference_count = len(reference_images)
+                previous_reference_images = list(reference_images)
+                previous_effective_prompt = str(getattr(self, "_last_effective_prompt", "") or prompt)
+                new_session = False
+                strip_names = bool(plan.get("strip_names"))
+                policy_character_bible = getattr(self, "_policy_character_bible", {}) or {}
+                reason_label = "celebrity_policy" if celebrity_now else "content_policy"
 
-                if not rewritten_prompt or re.sub(r"\s+", " ", rewritten_prompt).strip() == re.sub(r"\s+", " ",
-                                                                                                   prompt).strip():
-                    rewritten_prompt = make_policy_safe_fallback_prompt(prompt, kind, policy_rewrites_used)
-                prompt = rewritten_prompt
+                original_reference_images = list(
+                    getattr(self, "_policy_original_reference_images", []) or []
+                ) or list(reference_images)
+
+                if plan["action"] == "anonymous_celebrity":
+                    if plan["references_after"] > 0:
+                        # references_for_scene() normally places the protagonist before supporting cast;
+                        # keep only the first non-location reference, never a location etalon.
+                        hero_reference = next((
+                            path for path in reference_images
+                            if not Path(path).name.upper().startswith("LOC_")
+                            and Path(path).parent.name.casefold() != "location_references"
+                        ), None)
+                        reference_images = [hero_reference] if hero_reference is not None else []
+                    else:
+                        reference_images = []
+                    prompt = make_flow_policy_anonymous_prompt(
+                        prompt, kind, original_reference_images,
+                        strip_reference_instructions=bool(plan.get("strip_reference_instructions")),
+                        character_bible=policy_character_bible,
+                        trait_reference_images=reference_images,
+                    )
+                elif plan["action"] == "drop_references":
+                    reference_images = []
+                    prompt = make_flow_policy_anonymous_prompt(
+                        prompt, kind, original_reference_images,
+                        strip_reference_instructions=True,
+                        character_bible=policy_character_bible,
+                    )
+                elif plan["action"] == "cutaway":
+                    # Rewrites #3-#5 are always neutral environment/object cutaways without refs.
+                    reference_images = []
+                    prompt = make_flow_policy_cutaway_prompt(
+                        prompt, kind, rewrite_index, original_reference_images,
+                        character_bible=policy_character_bible,
+                    )
+                else:
+                    try:
+                        prompt = await asyncio.to_thread(
+                            rewrite_flow_prompt_after_policy_refusal,
+                            prompt, refusal_body, kind, rewrite_index,
+                        )
+                    except Exception as rewrite_error:
+                        log.warning(
+                            "[Flow Policy Rewrite] Ошибка Gemini при переделке промпта: %s; "
+                            "перехожу к безопасному шаблону.", str(rewrite_error)[:200],
+                        )
+                        prompt = make_policy_safe_fallback_prompt(prompt, kind, rewrite_index)
+                    if (not prompt or re.sub(r"\s+", " ", prompt).strip() ==
+                            re.sub(r"\s+", " ", self._last_effective_prompt).strip()):
+                        prompt = make_policy_safe_fallback_prompt(prompt, kind, rewrite_index)
+
+                if plan.get("cutaway"):
+                    reference_images = []
+
+                if _flow_policy_is_duplicate_submission(
+                        prompt, reference_images, previous_effective_prompt, previous_reference_images):
+                    log.warning(
+                        "[Flow Policy Escalation] Duplicate prompt/ref-set detected; skipping identical resubmission and advancing to grounded cutaway."
+                    )
+                    reference_images = []
+                    plan = {
+                        "action": "cutaway", "references_after": 0, "strip_names": True,
+                        "strip_reference_instructions": True, "cutaway": True,
+                        "reset_session": True, "duplicate_guard": True,
+                    }
+                    prompt = make_flow_policy_cutaway_prompt(
+                        previous_effective_prompt or prompt, kind, rewrite_index,
+                        original_reference_images, character_bible=policy_character_bible,
+                    )
+
                 if intro_silent_visual:
                     prompt = enforce_flow_intro_silent_visual_policy(prompt)
+
+                refs_were_reduced = len(reference_images) < old_reference_count
+                force_session_reset = bool(plan.get("reset_session") or plan.get("cutaway") or plan.get("duplicate_guard"))
+                if refs_were_reduced or force_session_reset:
+                    if refs_were_reduced:
+                        policy_references_dropped = True
+                    # Publish the effective references before navigating History. If the
+                    # UI reset fails, outer failover must never reattach rejected photos.
+                    self._last_effective_reference_images = list(reference_images)
+                    self._last_policy_reference_drop = bool(policy_references_dropped or refs_were_reduced)
+                    self._last_policy_celebrity_seen = policy_celebrity_seen
+                    self._last_effective_prompt = prompt
+                    new_session = await self._reset_agent_context_after_policy_reference_drop(
+                        old_reference_count, len(reference_images), reason_label,
+                        force=force_session_reset,
+                    )
+                # Keep _policy_original_reference_images immutable for filename-based name removal.
+                self._last_effective_reference_images = list(reference_images)
+                self._last_policy_reference_drop = policy_references_dropped
+                self._last_policy_celebrity_seen = policy_celebrity_seen
                 self._last_effective_prompt = prompt
-                prompt_submission_limit = FLOW_POLICY_REWRITE_MAX_ATTEMPTS
+                # Give the new prompt a full bounded technical retry window. Policy rewrite count remains separate.
+                prompt_submission_limit = max(prompt_submission_limit, attempt + standard_attempt_limit)
                 attempts_for_current_prompt = 0
                 video_wrong_media_retry_used = False
                 log.info(
-                    "[Flow Policy Rewrite] Подготовлен новый безопасный промпт #%s (%s символов). "
-                    "Повторяю генерацию в том же профиле.",
-                    policy_rewrites_used, len(prompt),
+                    "[Flow Policy Escalation] reason=%s | rewrite=%s/%s | refs=%s->%s | "
+                    "new_session=%s | strip_names=%s | action=%s",
+                    reason_label, rewrite_index, FLOW_MAX_POLICY_REWRITES,
+                    old_reference_count, len(reference_images), new_session, strip_names, plan["action"],
+                )
+                log.info(
+                    "[Flow Policy Rewrite] Подготовлен новый безопасный промпт #%s (%s символов); "
+                    "технический retry остаётся отдельным.", rewrite_index, len(prompt),
                 )
                 await asyncio.sleep(0.8)
                 continue
@@ -16849,6 +17845,7 @@ async def generate_flow_with_failover(
                 manager.active_profile_name = None
                 continue
 
+        controller._policy_character_bible = getattr(manager, "current_character_bible", {}) or {}
         attempts_used = manager.generation_attempts_by_target.get(target_key, 0)
         remaining_budget = max_target_attempts - attempts_used
         per_profile_limit = (
@@ -16951,6 +17948,17 @@ async def generate_flow_with_failover(
             manager.generation_attempts_by_target[target_key] = min(
                 max_target_attempts, attempts_used + submitted
             )
+            effective_prompt = getattr(controller, "_last_effective_prompt", None)
+            if isinstance(effective_prompt, str) and effective_prompt.strip():
+                prompt = effective_prompt
+            effective_refs = getattr(controller, "_last_effective_reference_images", None)
+            if isinstance(effective_refs, list):
+                reference_images = list(effective_refs)
+            if isinstance(e, FlowPolicyExhaustedError):
+                e.effective_prompt = str(getattr(e, "effective_prompt", "") or prompt)
+                e.effective_reference_images = list(reference_images or [])
+                e.references_dropped = bool(getattr(e, "references_dropped", False) or
+                                            getattr(controller, "_last_policy_reference_drop", False))
             last_error = e
             log.warning(
                 "⚠️ [Flow] Flow явно указал ограничение контента для %s в %s. "
@@ -17073,12 +18081,13 @@ async def generate_flow_with_failover(
             )
 
         except FlowTechnicalError as e:
-            # If Flow rejected the original prompt and Gemini already made a safer
-            # replacement, carry that replacement to the next profile after a later
-            # technical failure. Never replay a known-refused original prompt.
+            # Carry any bounded policy escalation forward, including reference drops after a failed History reset.
             effective_prompt = getattr(controller, "_last_effective_prompt", None)
             if isinstance(effective_prompt, str) and effective_prompt.strip():
                 prompt = effective_prompt
+            effective_refs = getattr(controller, "_last_effective_reference_images", None)
+            if isinstance(effective_refs, list):
+                reference_images = list(effective_refs)
             submitted = int(controller._last_prompt_attempts or 0)
             attempts_used += submitted
             manager.generation_attempts_by_target[target_key] = min(
@@ -23952,6 +24961,7 @@ class ParallelFlowWorkerPool:
         async def run_worker(worker_id: str, preferred_kind: str) -> None:
             worker_manager = self.worker_managers[worker_id]
             worker_manager.current_project_state = self.root_manager.current_project_state
+            worker_manager.current_character_bible = getattr(self.root_manager, "current_character_bible", {})
             context_token = FLOW_WORKER_CONTEXT.set(worker_id)
             try:
                 while True:
@@ -24424,6 +25434,15 @@ async def build_intro(
                     "❌ [Intro] Flow не создал клип %s/%s после повторов на профилях и упрощения Gemini: %s",
                     idx, intro_count, str(exc)[:300],
                 )
+                policy_exhausted_intro = isinstance(exc, FlowPolicyExhaustedError)
+                if policy_exhausted_intro:
+                    # Rewrites #3–#5 are reference-free cutaways for every media type.
+                    shot_references = []
+                    generation_prompt = str(exc.policy_fallback_prompt or exc.effective_prompt or generation_prompt)
+                    log.warning(
+                        "[Intro Policy Fallback] Shot %s: policy_exhausted; neutral still fallback uses references=0.",
+                        idx,
+                    )
                 # Preserve semantic synchronization: if Flow cannot render this shot as
                 # video, request a still IMAGE from the exact same shot prompt and animate
                 # that image for 8 seconds. Never reuse the previous shot or an unrelated
@@ -24431,14 +25450,26 @@ async def build_intro(
                 fallback_image_path = state.media_dir / f"intro_matched_still_{idx:02d}.jpg"
                 fallback_image_path.unlink(missing_ok=True)
                 shot_core = _flow_prompt_core(generation_prompt).strip()
-                still_prompt = (
+                if isinstance(exc, FlowPolicyExhaustedError):
+                    shot_core = make_flow_policy_cutaway_prompt(
+                        shot_core, "image", FLOW_MAX_POLICY_REWRITES, [],
+                    )
+                if policy_exhausted_intro:
+                    still_prompt = (
+                        "Create ONE neutral full-bleed 16:9 documentary environment/object cutaway for this intro interval. "
+                        "Show only the narration-grounded setting, weather, terrain, architecture or a meaningful non-identifying object. "
+                        "No people, faces, named characters, portraits, recognizable likenesses, reference matching, or close-ups of faces. "
+                        "No collage, text overlays, captions, logos or watermarks.\n\n" + shot_core
+                    )
+                else:
+                    still_prompt = (
                         "Create ONE single full-bleed 16:9 still illustration/frame for this exact intro shot. "
                         "Preserve the same subject, character identity, visible action, object, location, era, "
                         "composition and selected visual style from the prompt below. This still will be shown "
                         "during the exact narration interval assigned to this shot, so do not substitute a generic "
                         "portrait, unrelated location, stock image, or different story event. No collage, no text, "
                         "no captions, no logo, no watermark.\n\n" + shot_core
-                )
+                    )
                 still_prompt = apply_visible_text_language_rule(
                     apply_youtube_content_safety_rules(still_prompt, "image"), target_lang
                 )
@@ -26307,6 +27338,7 @@ async def process_project(
         state.save()
 
         active_character_bible = analysis.get("character_bible", {})
+        manager.current_character_bible = active_character_bible if isinstance(active_character_bible, dict) else {}
         active_character_entries = (
             active_character_bible.get("characters", [])
             if isinstance(active_character_bible, dict) else []
@@ -27389,6 +28421,16 @@ async def process_project(
                     state.save()
                     continue
                 except Exception as video_exc:
+                    if isinstance(video_exc, FlowPolicyExhaustedError):
+                        record["flow_policy_exhausted"] = True
+                        record["flow_policy_celebrity"] = bool(video_exc.is_celebrity_policy)
+                        record["flow_policy_no_character_references"] = bool(video_exc.references_dropped or video_exc.is_celebrity_policy)
+                        record["flow_policy_fallback_prompt"] = str(video_exc.policy_fallback_prompt or video_exc.effective_prompt or "")
+                        log.warning(
+                            "[Veo Inserts] Scene %s policy_exhausted after %s rewrites; switching to Image + MiDaS 2.5D "
+                            "with references_dropped=%s.",
+                            idx + 1, video_exc.policy_rewrites_used, record["flow_policy_no_character_references"],
+                        )
                     log.warning("[Veo Inserts] Scene %s failed; falling back to still image: %s", idx + 1, video_exc)
                     record["media_type"] = "image"
                     record["done"] = False
@@ -27619,60 +28661,82 @@ async def process_project(
             )
 
             if record.get("needs_regeneration") or not is_valid_image(image_path):
-                base_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(
-                        apply_youtube_content_safety_rules(str(record["prompt"]), "image"),
-                        str(record.get("text", "")),
-                    ), ctx, str(record.get("text", "")),
-                )
-                base_prompt = apply_location_prompt_lock(
-                    base_prompt, analysis.get("location_bible", {}),
-                    str(record.get("text", "")), scene_plan_for_effect,
-                )
+                if record.get("flow_policy_exhausted"):
+                    base_prompt = make_flow_policy_cutaway_prompt(
+                        str(record.get("flow_policy_fallback_prompt") or record.get("prompt", "")),
+                        "image", FLOW_MAX_POLICY_REWRITES, [],
+                    )
+                    record["prompt"] = base_prompt
+                    log.warning(
+                        "[Flow Policy Fallback] Scene %s: final image attempt uses a neutral environment/object cutaway; references=0.",
+                        idx + 1,
+                    )
+                else:
+                    base_prompt = apply_setting_text_language_rule(
+                        enforce_story_literal_visual_rules(
+                            apply_youtube_content_safety_rules(str(record["prompt"]), "image"),
+                            str(record.get("text", "")),
+                        ), ctx, str(record.get("text", "")),
+                    )
+                    base_prompt = apply_location_prompt_lock(
+                        base_prompt, analysis.get("location_bible", {}),
+                        str(record.get("text", "")), scene_plan_for_effect,
+                    )
                 record["prompt"] = base_prompt
                 generation_prompt = (
                     make_full_color_edge_to_edge_prompt(base_prompt, existing_quality_issues)
                     if quality_retry_count > 0 else make_full_color_edge_to_edge_prompt(base_prompt)
                 )
-                generation_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(generation_prompt, str(record.get("text", ""))),
-                    ctx, str(record.get("text", "")),
-                )
-                generation_prompt = apply_location_prompt_lock(
-                    generation_prompt, analysis.get("location_bible", {}),
-                    str(record.get("text", "")), scene_plan_for_effect,
-                )
-                # Only the visible-shot prompt/shot plan determine who appears in this image.
-                # Do not use narration before/after or the already augmented full generation prompt:
-                # those may mention people who are not in an object-only close-up.
                 cast_mode = _scene_cast_mode(scene_plan_for_effect)
-                scene_reference_images = references_for_scene(
-                    analysis.get("character_bible", {}),
-                    f"CAST={cast_mode}" if cast_mode else "",
-                    record.get("prompt", ""),
-                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
-                    scene_narration=str(record.get("text", "")),
-                )
-                if cast_mode == "NONE":
-                    # Apply only the relevant companion/location reference instruction, then
-                    # preserve the explicit no-people constraint for this environment shot.
-                    if scene_reference_images:
+                if record.get("flow_policy_exhausted"):
+                    # Do not let the original narration/Cast/Location Bible reintroduce
+                    # character names, face requirements, or references after policy cutaway.
+                    generation_prompt = apply_setting_text_language_rule(generation_prompt, ctx, "")
+                    generation_prompt += (
+                        "\n\nFINAL POLICY-SAFE CUTAWAY LOCK: neutral documentary environment/object only; "
+                        "no people, faces, named characters, portraits, recognizable likenesses, attached references, "
+                        "character identity instructions, or face close-ups."
+                    )
+                    scene_reference_images = []
+                else:
+                    generation_prompt = apply_setting_text_language_rule(
+                        enforce_story_literal_visual_rules(generation_prompt, str(record.get("text", ""))),
+                        ctx, str(record.get("text", "")),
+                    )
+                    generation_prompt = apply_location_prompt_lock(
+                        generation_prompt, analysis.get("location_bible", {}),
+                        str(record.get("text", "")), scene_plan_for_effect,
+                    )
+                    # Only the visible-shot prompt/shot plan determine who appears in this image.
+                    # Do not use narration before/after or the already augmented full generation prompt:
+                    # those may mention people who are not in an object-only close-up.
+                    scene_reference_images = [] if record.get("flow_policy_no_character_references") else references_for_scene(
+                        analysis.get("character_bible", {}),
+                        f"CAST={cast_mode}" if cast_mode else "",
+                        record.get("prompt", ""),
+                        location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
+                        scene_narration=str(record.get("text", "")),
+                    )
+                    if cast_mode == "NONE":
+                        # Apply only the relevant companion/location reference instruction, then
+                        # preserve the explicit no-people constraint for this environment shot.
+                        if scene_reference_images:
+                            generation_prompt = add_reference_usage_instruction(
+                                generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
+                                shot_framing=scene_shot_framing(scene_plan_for_effect),
+                            )
+                        generation_prompt = apply_cast_none_no_people_guard(
+                            generation_prompt, scene_plan_for_effect, str(record.get("text", "")),
+                        )
+                    else:
                         generation_prompt = add_reference_usage_instruction(
                             generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
                             shot_framing=scene_shot_framing(scene_plan_for_effect),
                         )
-                    generation_prompt = apply_cast_none_no_people_guard(
-                        generation_prompt, scene_plan_for_effect, str(record.get("text", "")),
+                    generation_prompt = apply_scene_shot_framing_prompt(
+                        generation_prompt, scene_plan_for_effect,
+                        reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
                     )
-                else:
-                    generation_prompt = add_reference_usage_instruction(
-                        generation_prompt, analysis.get("character_bible", {}), scene_reference_images,
-                        shot_framing=scene_shot_framing(scene_plan_for_effect),
-                    )
-                generation_prompt = apply_scene_shot_framing_prompt(
-                    generation_prompt, scene_plan_for_effect,
-                    reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
-                )
                 if scene_reference_images:
                     log.info(
                         "[Character Reference] Сцена %s | CAST=%s | использует: %s",
