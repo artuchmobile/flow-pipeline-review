@@ -43,7 +43,7 @@ from adguard_rotator import rotate_adguard_windows_vpn
 
 # V88.1 worker context and synchronization primitives are initialized before
 # logger filters are registered or import-time secret loaders emit log records.
-# Keep these above logging setup: load_groq_keys()/load_gemini_proxies() log
+# Keep these above logging setup: load_gemini_proxies() may log during import
 # during module import when local key/proxy files are present.
 FLOW_MAX_PARALLEL_WORKERS = 4
 FLOW_PARALLEL_WORKERS = 4
@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-14-V88.5.1-WORKER-STATUS-RESET-IMAGE-FALLBACK"
+PIPELINE_VERSION = "2026-12-14-V88.5.2-GEMINI-ONLY-PERSISTENT-RETRY"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -1271,18 +1271,6 @@ log.addFilter(_FlowWorkerLogFilter())
 # ============================================================================
 
 GEMINI_KEYS_FILE = APP_DIR / "gemini_keys.txt"
-GROQ_KEYS_FILE = Path(os.environ.get("GROQ_KEYS_FILE", r"C:\Users\user\PycharmProjects\PythonProject\groq_keys.txt"))
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_TEXT_MODEL = "openai/gpt-oss-120b"  # active model confirmed by the successful Groq run
-GROQ_TEXT_CALL_BUDGET_SECONDS = 72.0
-GROQ_TEXT_CONNECT_TIMEOUT_SECONDS = 5.0
-GROQ_TEXT_READ_TIMEOUT_SECONDS = 35.0
-# When Gemini exhausts its model cascade, one Groq fallback is made for the current
-# text operation. The next operation probes Gemini again after its recovery cooldown.
-GROQ_FALLBACK_ON_GEMINI_FAILURE = True
-GROQ_FALLBACK_PROXY_WAIT_SECONDS = 180.0  # wait for a rotating proxy; never go direct
-GROQ_KEY_RATE_LIMIT_COOLDOWN_SECONDS = 300.0
-GROQ_KEY_AUTH_COOLDOWN_SECONDS = 900.0
 GEMINI_PROXIES_FILE = APP_DIR / "gemini_proxies.txt"
 
 
@@ -2655,40 +2643,11 @@ def load_gemini_proxies() -> list[str]:
     return DEFAULT_GEMINI_PROXIES
 
 
-def load_groq_keys() -> list[str]:
-    """Load Groq API keys from the user's configured absolute path or project fallbacks."""
-    candidates = [GROQ_KEYS_FILE, *_secret_file_candidates(GROQ_KEYS_FILE.name)]
-    seen: set[str] = set()
-    for candidate in candidates:
-        try:
-            resolved = str(candidate.resolve()).casefold()
-        except Exception:
-            resolved = str(candidate).casefold()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        try:
-            keys = read_secret_lines(candidate)
-        except OSError as exc:
-            log.warning("[Groq Key Engine] Не удалось прочитать %s: %s", candidate, exc)
-            continue
-        if keys:
-            log.info("[Groq Key Engine] Загружено API-ключей: %s | файл=%s", len(keys), candidate)
-            return keys
-    log.warning(
-        "[Groq Key Engine] Файл groq_keys.txt не найден или пуст. Проверены: %s",
-        ", ".join(str(p) for p in candidates),
-    )
-    return []
-
-
 USE_GEMINI_PROXY = True  # Gemini may use a proxy or direct route when disabled.
-USE_GROQ_PROXY = True  # Groq remains proxy-only, independently of the Gemini toggle.
 GEMINI_API_KEYS = load_gemini_keys()
 GEMINI_DEAD_KEYS_FILE = APP_DIR / "gemini_dead_keys.json"
-GROQ_API_KEYS = load_groq_keys()
 GEMINI_PROXIES_LIST = load_gemini_proxies()
-ACTIVE_TEXT_PROVIDER = "gemini"  # Always defaults to Gemini unless changed in the startup menu.
+ACTIVE_TEXT_PROVIDER = "gemini"  # Gemini is the only supported text provider.
 
 GEMINI_AUDIO_MODEL = "gemini-3.8-flash-tts"
 GEMINI_VOICE_NAME = "Algieba"
@@ -2769,19 +2728,21 @@ _current_gemini_text_model_idx = 0
 # Model routing starts at the strongest configured model and falls down the list
 # on errors/timeouts. Health is process-local: every new launch re-tests the strongest
 # model instead of permanently blacklisting a model that may become available later.
-GEMINI_TEXT_CALL_BUDGET_SECONDS = 72.0
+GEMINI_TEXT_CALL_BUDGET_SECONDS = 72.0  # legacy per-round default; outer router enforces the total budget below
 GEMINI_TEXT_CONNECT_TIMEOUT_SECONDS = 5.0
 GEMINI_TEXT_READ_TIMEOUT_SECONDS = 22.0
+GEMINI_TEXT_MAX_ROUNDS = 30
+GEMINI_TEXT_MAX_WAIT_SEC = 1800.0
+GEMINI_TEXT_BACKOFF_SCHEDULE = (5, 10, 15, 20, 30, 45, 60)
+GEMINI_TEXT_BACKOFF_JITTER_SEC = 1.5
+GEMINI_TEXT_BACKOFF_ENABLED = True
+GEMINI_TEXT_STOP_EVENT = threading.Event()
 GEMINI_MODEL_SLOW_RESPONSE_SECONDS = 18.0
 GEMINI_MODEL_SLOW_STREAK_LIMIT = 2
 GEMINI_MODEL_FAILURE_STREAK_LIMIT = 2
 GEMINI_MODEL_FAILURE_COOLDOWN_SECONDS = 90.0
 GEMINI_MODEL_TIMEOUT_COOLDOWN_SECONDS = 120.0
 GEMINI_MODEL_RATE_LIMIT_COOLDOWN_SECONDS = 75.0
-GEMINI_ROUTER_RECOVERY_COOLDOWN_SECONDS = 120.0  # use Groq while Gemini models recover
-_GEMINI_ROUTER_LOCK = threading.RLock()
-_GEMINI_ROUTER_COOLDOWN_UNTIL = 0.0
-_GEMINI_ROUTER_LAST_FAILURE = ""
 _GEMINI_MODEL_HEALTH_LOCK = threading.RLock()
 _GEMINI_MODEL_HEALTH: dict[str, dict[str, Any]] = {
     name: {
@@ -2842,11 +2803,6 @@ _gemini_proxy_cooldowns = {}
 _gemini_proxy_in_use = set()
 _gemini_proxy_lock = threading.RLock()
 _gemini_proxy_model_read_timeouts: dict[str, set[str]] = {}
-
-_groq_dead_keys: set[str] = set()
-_groq_key_cooldowns: dict[str, float] = {}
-_groq_key_index = 0
-_groq_key_lock = threading.RLock()
 
 # Per-thread telemetry lets a storyboard retry avoid the model that just returned
 # malformed rows without changing the public string return value of call_gemini_api.
@@ -2924,7 +2880,7 @@ def _acquire_next_proxy(*, max_wait_seconds: float | None = None, log_unavailabl
 
 def _acquire_required_proxy(service: str, *, max_wait_seconds: float = 0.0) -> str | None:
     """Acquire a configured proxy or fail closed; cloud API calls must never go direct."""
-    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
+    if not USE_GEMINI_PROXY or not GEMINI_PROXIES_LIST:
         log.error(
             "[Proxy Engine] %s: прокси не настроены/отключены. Прямое подключение запрещено; запрос не отправляю.",
             service,
@@ -2998,17 +2954,20 @@ def _post_with_transient_retries(
 
 
 def _kill_gemini_key(key: str, reason: str, is_temporary: bool = False, cooldown_minutes: int = 30):
+    """Update shared Gemini key health atomically across parallel text tasks."""
     key_tag = f"...{key[-8:]}"
-    if is_temporary:
-        unlock_time = time.time() + (cooldown_minutes * 60)
-        _gemini_key_cooldowns[key] = unlock_time
-        log.warning(f"[Key Engine] ⏳ Ключ {key_tag} на паузе {cooldown_minutes} мин. ({reason})")
-    else:
-        _gemini_dead_keys.add(key)
-        _persist_gemini_dead_keys()
-        alive = len(GEMINI_API_KEYS) - len(_gemini_dead_keys)
-        log.warning(
-            f"[Key Engine] 🚫 Ключ {key_tag} исключен навсегда ({reason}). Живых: {alive}/{len(GEMINI_API_KEYS)}")
+    with _gemini_key_lock:
+        if is_temporary:
+            unlock_time = time.time() + (cooldown_minutes * 60)
+            _gemini_key_cooldowns[key] = unlock_time
+            log.warning(f"[Key Engine] ⏳ Ключ {key_tag} на паузе {cooldown_minutes} мин. ({reason})")
+        else:
+            _gemini_dead_keys.add(key)
+            _gemini_key_cooldowns.pop(key, None)
+            _persist_gemini_dead_keys()
+            alive = len(GEMINI_API_KEYS) - len(_gemini_dead_keys)
+            log.warning(
+                f"[Key Engine] 🚫 Ключ {key_tag} исключен навсегда ({reason}). Живых: {alive}/{len(GEMINI_API_KEYS)}")
 
 
 def _get_next_gemini_key(*, max_wait_seconds: float | None = None) -> str | None:
@@ -3037,7 +2996,7 @@ def _get_next_gemini_key(*, max_wait_seconds: float | None = None) -> str | None
             sleep_sec)
         return None
     if sleep_sec > 45:
-        log.warning(f"[Key Engine] ⏳ Ключи на длительном кулдауне ({sleep_sec}с) — отдаём дефолтный шаблон.")
+        log.warning(f"[Key Engine] ⏳ Все Gemini-ключи временно на cooldown ({sleep_sec}с); управление возвращается текстовому retry-router.")
         return None
 
     log.warning(f"[Key Engine] ⏳ Ожидание ключей: {sleep_sec}с...")
@@ -3133,6 +3092,8 @@ def _gemini_model_is_unavailable_response(status_code: int, response_text: str, 
     lowered = str(response_text or "").casefold()
     if status_code == 404:
         return True
+    if status_code != 400:
+        return False
     patterns = (
         "model not found", "unknown model", "unknown name", "unsupported model", "model is not supported",
         "not found for api version", "does not exist", "models/" + model_name.casefold() + " is not found",
@@ -3153,8 +3114,10 @@ def _effective_gemini_model_order() -> list[str]:
     return effective
 
 
-def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None, *, prompt: str = "") -> list[str]:
-    """Keep configured quality order while skipping cooldown, unknown and caller-excluded models."""
+def _ordered_gemini_models_for_call(
+        exclude_models: set[str] | None = None, *, prompt: str = "", prefer_lite: bool = False,
+) -> list[str]:
+    """Return supported, non-cooled models; retries can prioritize the fast lite tier."""
     now = time.time()
     effective_order = _effective_gemini_model_order()
     excluded = set(exclude_models or ())
@@ -3168,92 +3131,118 @@ def _ordered_gemini_models_for_call(exclude_models: set[str] | None = None, *, p
             model for model in supported
             if float(_GEMINI_MODEL_HEALTH.setdefault(model, {}).get("cooldown_until", 0.0) or 0.0) <= now
         ]
-        if usable:
-            routine_visual_task = bool(re.search(
-                r"prompt\s*prefetch|per[-_ ]scene\s+visual\s+prompt|visual\s+prompt\s+for\s+(?:scene|shot)|scene\s+visual\s+prompt",
-                str(prompt or ""), re.IGNORECASE,
-            ))
-            if routine_visual_task:
-                lite = [model for model in usable if "flash-lite" in model.casefold()]
-                if lite:
-                    return lite + [model for model in usable if model not in lite]
-            return usable
-        if not supported:
-            return []
-        # Do not hammer endpoints that the router has just marked unavailable.
-        # call_text_api will use its one-shot Groq fallback until a Gemini model cooldown expires.
-        cooldowns = [
-            float(_GEMINI_MODEL_HEALTH.setdefault(model, {}).get("cooldown_until", 0.0) or 0.0)
-            for model in supported
-        ]
-        next_retry = max(0.0, min(cooldowns) - now) if cooldowns else 0.0
-        log.info(
-            "[Gemini Model Router] Все поддерживаемые модели на cooldown; Gemini пропускается на %.0fс, текущие текстовые задачи передаются Groq.",
-            next_retry,
-        )
+    if not usable:
         return []
 
+    routine_visual_task = bool(re.search(
+        r"prompt\s*prefetch|per[-_ ]scene\s+visual\s+prompt|visual\s+prompt\s+for\s+(?:scene|shot)|scene\s+visual\s+prompt",
+        str(prompt or ""), re.IGNORECASE,
+    ))
+    if prefer_lite or routine_visual_task:
+        lite = [model for model in usable if "flash-lite" in model.casefold()]
+        if lite:
+            return lite + [model for model in usable if model not in lite]
+    return usable
 
-def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> str | None:
-    """Use strongest available text model first; quickly fall back on slow/failed models.
 
-    Unsupported model IDs are skipped for this process after a clear 400/404 model error.
-    Repeated server errors or slow successes trigger a temporary cooldown. The router has
-    a total per-call budget so one unavailable model cannot stall the whole pipeline.
-    """
-    global _current_gemini_text_model_idx, _GEMINI_ROUTER_COOLDOWN_UNTIL, _GEMINI_ROUTER_LAST_FAILURE
+def _reset_gemini_transient_model_cooldowns() -> None:
+    """Clear temporary health cooldowns between complete rounds, preserving unsupported IDs."""
+    with _GEMINI_MODEL_HEALTH_LOCK:
+        for state in _GEMINI_MODEL_HEALTH.values():
+            if not state.get("unsupported", False):
+                state["cooldown_until"] = 0.0
+
+
+def _gemini_key_availability() -> tuple[int, int]:
+    """Return (valid keys, currently ready keys); valid includes temporary cooldowns."""
+    now = time.time()
+    with _gemini_key_lock:
+        viable = [key for key in GEMINI_API_KEYS if key not in _gemini_dead_keys]
+        ready = [key for key in viable if float(_gemini_key_cooldowns.get(key, 0.0) or 0.0) <= now]
+    return len(viable), len(ready)
+
+
+def _gemini_text_backoff_seconds(round_number: int) -> float:
+    """Progressive round pause with a small positive jitter and a hard 60s ceiling."""
+    schedule = tuple(GEMINI_TEXT_BACKOFF_SCHEDULE or (5, 10, 15, 20, 30, 45, 60))
+    base = max(0.0, float(schedule[min(max(0, int(round_number) - 1), len(schedule) - 1)]))
+    if GEMINI_TEXT_BACKOFF_ENABLED and GEMINI_TEXT_BACKOFF_JITTER_SEC > 0:
+        base += random.uniform(0.0, float(GEMINI_TEXT_BACKOFF_JITTER_SEC))
+    return min(60.0, base)
+
+
+def _wait_gemini_text_retry(
+        seconds: float, *, stop_event: threading.Event | None = None, step_seconds: float = 0.5,
+) -> bool:
+    """Wait in cancellable short steps; KeyboardInterrupt naturally interrupts time.sleep."""
+    event = stop_event if stop_event is not None else GEMINI_TEXT_STOP_EVENT
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    step = max(0.05, float(step_seconds))
+    while True:
+        if event.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return not event.is_set()
+        time.sleep(min(step, remaining))
+
+
+def _call_gemini_api_round(
+        prompt: str,
+        *,
+        exclude_models: set[str] | None = None,
+        round_budget_seconds: float | None = None,
+        prefer_lite: bool = False,
+) -> str | None:
+    """Execute one full Gemini model/key/proxy wave without a provider circuit breaker."""
+    global _current_gemini_text_model_idx
     _gemini_call_context.last_model = None
+    _gemini_call_context.last_error_kind = ""
+    _gemini_call_context.fatal_error = ""
     call_started = time.monotonic()
+    budget = float(round_budget_seconds if round_budget_seconds is not None else GEMINI_TEXT_CALL_BUDGET_SECONDS)
+    deadline = call_started + max(0.0, budget)
 
-    with _GEMINI_ROUTER_LOCK:
-        router_wait = max(0.0, _GEMINI_ROUTER_COOLDOWN_UNTIL - time.time())
-        router_reason = _GEMINI_ROUTER_LAST_FAILURE
-    if router_wait > 0:
-        log.info(
-            "[Gemini Circuit] Gemini временно на паузе ещё %.0fс после общего сбоя (%s); для этой операции будет использован Groq fallback.",
-            router_wait, router_reason or "temporary provider outage",
-        )
-        return None
-
-    # Fail closed before selecting a model/key: Google API requests are never sent directly.
-    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
-        log.error("[Gemini Text] Прокси Gemini включён, но список прокси пуст; запрос не отправляю.")
-        return None
-
-    deadline = call_started + float(GEMINI_TEXT_CALL_BUDGET_SECONDS)
-    models = _ordered_gemini_models_for_call(exclude_models, prompt=prompt)
+    models = _ordered_gemini_models_for_call(
+        exclude_models, prompt=prompt, prefer_lite=prefer_lite,
+    )
     if not models:
-        reason = "все поддерживаемые модели исключены для текущего retry" if exclude_models else "ни одна модель не доступна"
-        log.warning("[Gemini Model Router] %s.", reason)
+        _gemini_call_context.last_error_kind = "no_models_available"
+        log.warning("[Gemini Model Router] В этом раунде нет доступных моделей (cooldown/исключения).")
         return None
 
     last_errors: list[str] = []
     attempted_model_requests = 0
+    key_attempt_limit = max(1, len(GEMINI_API_KEYS))
     for model_name in models:
         remaining = deadline - time.monotonic()
-        if remaining < 4.0:
-            log.warning(
-                "[Gemini Model Router] Достигнут лимит времени %.0fс на одну операцию; прекращаю перебор моделей.",
-                GEMINI_TEXT_CALL_BUDGET_SECONDS)
+        if remaining < 1.0:
+            _gemini_call_context.last_error_kind = "round_budget_exhausted"
+            log.warning("[Gemini Model Router] Раунд исчерпал оставшийся общий бюджет времени.")
             break
 
-        # API key restrictions/quota often affect only one key, not the model. On 403/429
-        # try one more key for the same high-priority model before descending to a smaller one.
-        for key_attempt in range(1, 3):
+        # Each model can move across every configured valid key after quota/auth failures.
+        for key_attempt in range(1, key_attempt_limit + 1):
             remaining = deadline - time.monotonic()
-            if remaining < 4.0:
+            if remaining < 1.0:
                 break
             api_key = _get_next_gemini_key(max_wait_seconds=0)
             if not api_key:
-                log.warning("[Gemini Text] Нет свободного API-ключа; останавливаю вызов без ожидания очереди ключей.")
+                viable_keys, ready_keys = _gemini_key_availability()
+                _gemini_call_context.last_error_kind = "keys_temporarily_unavailable" if viable_keys else "no_valid_keys"
+                if viable_keys:
+                    log.warning("[Gemini Text] Все %s валидных ключей временно на cooldown; повторю в следующем раунде.", viable_keys)
+                else:
+                    log.error("[Gemini Text] Нет ни одного валидного Gemini API-ключа.")
                 return None
 
-            # Gemini direct is permitted only when its explicit proxy toggle is OFF.
             proxy = _acquire_next_proxy(max_wait_seconds=0.0) if USE_GEMINI_PROXY else None
             if USE_GEMINI_PROXY and not proxy:
+                _gemini_call_context.last_error_kind = "proxy_temporarily_unavailable"
                 last_errors.append("no proxy available (Gemini proxy route enabled)")
                 log.warning("[Gemini Text] Нет свободного прокси; direct route выключен настройкой.")
-                return None
+                break
+
             p_label = _get_proxy_label(proxy)
             proxies = {"http": proxy, "https": proxy} if proxy else None
             key_tag = f"...{api_key[-8:]}"
@@ -3263,12 +3252,12 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"temperature": 0.6, "topP": 0.9, "maxOutputTokens": 8192},
             }
-            connect_timeout = min(GEMINI_TEXT_CONNECT_TIMEOUT_SECONDS, max(2.0, remaining * 0.15))
-            read_timeout = min(GEMINI_TEXT_READ_TIMEOUT_SECONDS, max(3.0, remaining - connect_timeout - 0.5))
+            connect_timeout = min(GEMINI_TEXT_CONNECT_TIMEOUT_SECONDS, max(1.0, remaining * 0.15))
+            read_timeout = min(GEMINI_TEXT_READ_TIMEOUT_SECONDS, max(2.0, remaining - connect_timeout - 0.25))
             request_started = time.monotonic()
             attempted_model_requests += 1
             try:
-                r = _post_with_transient_retries(
+                response = _post_with_transient_retries(
                     f"{url}?key={api_key}",
                     headers=headers,
                     json=payload,
@@ -3278,14 +3267,16 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                     read_timeout_attempts=1,
                 )
                 elapsed = time.monotonic() - request_started
-                response_text = str(getattr(r, "text", "") or "")
+                response_text = str(getattr(response, "text", "") or "")
+                status_code = int(getattr(response, "status_code", 0) or 0)
 
-                if r.status_code == 200:
+                if status_code == 200:
                     try:
-                        data = r.json()
+                        data = response.json()
                     except Exception as exc:
                         _record_gemini_model_failure(model_name, f"invalid JSON response: {exc}")
                         last_errors.append(f"{model_name}: invalid JSON")
+                        _gemini_call_context.last_error_kind = "invalid_response"
                         break
                     candidates = data.get("candidates", []) if isinstance(data, dict) else []
                     result_text = ""
@@ -3293,16 +3284,19 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                         content = candidates[0].get("content", {}) if isinstance(candidates[0], dict) else {}
                         parts = content.get("parts", []) if isinstance(content, dict) else []
                         if isinstance(parts, list):
-                            result_text = "\n".join(str(part.get("text", "")) for part in parts if
-                                                    isinstance(part, dict) and part.get("text")).strip()
+                            result_text = "\n".join(
+                                str(part.get("text", "")) for part in parts
+                                if isinstance(part, dict) and part.get("text")
+                            ).strip()
                     if result_text:
                         _clear_gemini_proxy_model_timeouts(proxy)
                         _record_gemini_model_success(model_name, elapsed)
-                        with _GEMINI_ROUTER_LOCK:
-                            _GEMINI_ROUTER_COOLDOWN_UNTIL = 0.0
-                            _GEMINI_ROUTER_LAST_FAILURE = ""
-                        _current_gemini_text_model_idx = GEMINI_TEXT_MODELS.index(model_name)
+                        _current_gemini_text_model_idx = (
+                            GEMINI_TEXT_MODELS.index(model_name) if model_name in GEMINI_TEXT_MODELS else 0
+                        )
                         _gemini_call_context.last_model = model_name
+                        _gemini_call_context.last_error_kind = ""
+                        _gemini_call_context.fatal_error = ""
                         router_position = models.index(model_name) + 1
                         note = "" if router_position == 1 else f"; fallback #{router_position}"
                         log.info(
@@ -3311,78 +3305,94 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
                         )
                         return result_text
                     feedback = data.get("promptFeedback", {}) if isinstance(data, dict) else {}
-                    reason = feedback.get("blockReason", "empty candidates/parts") if isinstance(feedback,
-                                                                                                 dict) else "empty candidates/parts"
+                    reason = feedback.get("blockReason", "empty candidates/parts") if isinstance(feedback, dict) else "empty candidates/parts"
                     _record_gemini_model_failure(model_name, f"empty response: {reason}")
                     last_errors.append(f"{model_name}: empty response ({reason})")
+                    _gemini_call_context.last_error_kind = "invalid_response"
                     break
 
-                if _gemini_model_is_unavailable_response(r.status_code, response_text, model_name):
-                    _record_gemini_model_failure(model_name, f"HTTP {r.status_code}: {response_text[:180]}",
-                                                 unsupported=True)
+                if _gemini_model_is_unavailable_response(status_code, response_text, model_name):
+                    _record_gemini_model_failure(
+                        model_name, f"HTTP {status_code}: {response_text[:180]}", unsupported=True,
+                    )
                     last_errors.append(f"{model_name}: model ID unavailable")
+                    _gemini_call_context.last_error_kind = "unsupported_model"
                     break
 
-                if r.status_code == 429:
-                    _kill_gemini_key(api_key, "лимит 429", is_temporary=True, cooldown_minutes=5)
-                    if key_attempt < 2:
-                        log.warning(
-                            "[Gemini Text] HTTP 429 на ключе %s для %s; проверяю тот же приоритетный endpoint на другом ключе (%s/2).",
-                            key_tag, model_name, key_attempt + 1)
-                        continue
-                    _record_gemini_model_failure(model_name, f"HTTP 429 on two keys: {response_text[:180]}",
-                                                 cooldown_seconds=GEMINI_MODEL_RATE_LIMIT_COOLDOWN_SECONDS)
-                    last_errors.append(f"{model_name}: rate limited")
-                    break
-
-                if r.status_code == 403:
+                if status_code in {401, 403} or (status_code == 400 and "api_key_invalid" in response_text.casefold()):
                     detail = re.sub(r"\s+", " ", response_text)[:220]
-                    _kill_gemini_key(api_key, f"HTTP 403 (API access): {detail}", is_temporary=True,
-                                     cooldown_minutes=15)
-                    if key_attempt < 2:
-                        log.warning("[Gemini Text] HTTP 403 для ключа %s; пробую тот же endpoint %s на другом ключе.",
-                                    key_tag, model_name)
+                    _kill_gemini_key(api_key, f"HTTP {status_code}: {detail}", is_temporary=False)
+                    last_errors.append(f"{model_name}: invalid/blocked API key HTTP {status_code}")
+                    _gemini_call_context.last_error_kind = "invalid_key"
+                    if _gemini_key_availability()[0] <= 0:
+                        return None
+                    continue
+
+                if status_code == 429:
+                    _kill_gemini_key(api_key, f"HTTP 429: {response_text[:180]}", is_temporary=True, cooldown_minutes=5)
+                    last_errors.append(f"{model_name}: rate limited (HTTP 429)")
+                    _gemini_call_context.last_error_kind = "rate_limited"
+                    if key_attempt < key_attempt_limit:
                         continue
-                    # No model-level blacklist for a key/project permission error.
-                    last_errors.append(f"{model_name}: API key/project permission denied")
+                    _record_gemini_model_failure(
+                        model_name, f"HTTP 429: {response_text[:180]}",
+                        cooldown_seconds=GEMINI_MODEL_RATE_LIMIT_COOLDOWN_SECONDS,
+                    )
                     break
 
-                if r.status_code == 400 and "api_key_invalid" in response_text.casefold():
-                    _kill_gemini_key(api_key, "невалидный ключ 400", is_temporary=False)
-                    if key_attempt < 2:
-                        continue
-                    last_errors.append(f"{model_name}: invalid API key")
+                if status_code in {408, 500, 502, 503, 504} or status_code >= 500:
+                    _record_gemini_model_failure(
+                        model_name, f"HTTP {status_code}: {response_text[:180]}",
+                        cooldown_seconds=GEMINI_MODEL_FAILURE_COOLDOWN_SECONDS,
+                    )
+                    last_errors.append(f"{model_name}: HTTP {status_code}")
+                    _gemini_call_context.last_error_kind = "temporary_http_error"
                     break
+
+                # A malformed request/payload is deterministic and must not consume the retry budget.
+                if status_code == 400:
+                    detail = re.sub(r"\s+", " ", response_text)[:260]
+                    _gemini_call_context.fatal_error = f"HTTP 400 request/payload error: {detail}"
+                    _gemini_call_context.last_error_kind = "fatal_request_error"
+                    log.error("[Gemini Text] Фатальная ошибка запроса HTTP 400; повторные раунды остановлены: %s", detail)
+                    return None
 
                 _clear_gemini_proxy_model_timeouts(proxy)
-                reason = f"HTTP {r.status_code}: {response_text[:180]}"
+                reason = f"HTTP {status_code}: {response_text[:180]}"
                 _record_gemini_model_failure(model_name, reason)
-                last_errors.append(f"{model_name}: HTTP {r.status_code}")
+                last_errors.append(f"{model_name}: HTTP {status_code}")
+                _gemini_call_context.last_error_kind = "http_error"
                 break
 
-            except requests.exceptions.ReadTimeout as exc:
+            except requests.exceptions.ReadTimeout:
                 _record_gemini_proxy_model_timeout(proxy, model_name)
                 _record_gemini_model_failure(
                     model_name, f"ReadTimeout after {time.monotonic() - request_started:.1f}s",
                     cooldown_seconds=GEMINI_MODEL_TIMEOUT_COOLDOWN_SECONDS,
                 )
                 last_errors.append(f"{model_name}: ReadTimeout")
+                _gemini_call_context.last_error_kind = "read_timeout"
                 break
             except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError,
                     requests.exceptions.ConnectionError) as exc:
                 _clear_gemini_proxy_model_timeouts(proxy)
                 if proxy:
-                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Gemini text call",
-                                           duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
+                    _put_proxy_on_cooldown(
+                        proxy, f"{type(exc).__name__} during Gemini text call",
+                        duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS,
+                    )
                 log.warning(
-                    "[Gemini Text] Сеть/прокси не ответили для %s: %s; перехожу к следующему endpoint без ожидания полной серии повторов.",
-                    model_name, type(exc).__name__)
+                    "[Gemini Text] Сеть/прокси не ответили для %s: %s; следующая модель/прокси будет проверена без circuit breaker.",
+                    model_name, type(exc).__name__,
+                )
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
+                _gemini_call_context.last_error_kind = "network_error"
                 break
             except Exception as exc:
                 _clear_gemini_proxy_model_timeouts(proxy)
                 _record_gemini_model_failure(model_name, f"{type(exc).__name__}: {exc}")
                 last_errors.append(f"{model_name}: {type(exc).__name__}")
+                _gemini_call_context.last_error_kind = "unexpected_error"
                 log.warning("[Gemini Text] Ошибка модели %s: %s", model_name, exc)
                 break
             finally:
@@ -3390,284 +3400,144 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
 
         if time.monotonic() >= deadline:
             break
-        # Tiny inter-model pause gives the key/proxy state a scheduling turn without
-        # introducing multi-second sleeps between fallback models.
         time.sleep(0.15)
 
     if last_errors:
-        error_summary = "; ".join(last_errors[-8:])
-        log.error(
-            "[Gemini Model Router] Не удалось выполнить операцию за %.1fс; проверенные модели: %s",
-            time.monotonic() - call_started, error_summary,
+        log.warning(
+            "[Gemini Model Router] Раунд завершён за %.1fс; запросы/ошибки: %s",
+            time.monotonic() - call_started, "; ".join(last_errors[-8:]),
         )
-        if attempted_model_requests > 0:
-            with _GEMINI_ROUTER_LOCK:
-                _GEMINI_ROUTER_COOLDOWN_UNTIL = max(
-                    _GEMINI_ROUTER_COOLDOWN_UNTIL,
-                    time.time() + GEMINI_ROUTER_RECOVERY_COOLDOWN_SECONDS,
-                )
-                _GEMINI_ROUTER_LAST_FAILURE = error_summary[:220]
-            log.warning(
-                "[Gemini Circuit] Все проверенные Gemini-модели не ответили. На %.0fс переключаю текстовые задачи на Groq; после паузы снова проверю Gemini.",
-                GEMINI_ROUTER_RECOVERY_COOLDOWN_SECONDS,
-            )
+    if attempted_model_requests == 0 and not getattr(_gemini_call_context, "last_error_kind", ""):
+        _gemini_call_context.last_error_kind = "no_request_attempted"
     return None
 
 
-def _get_next_groq_key(*, max_wait_seconds: float | None = 0) -> str | None:
-    """Round-robin Groq key selection with temporary cooldowns and invalid-key quarantine."""
-    global _groq_key_index
-    with _groq_key_lock:
-        now = time.time()
-        active = [
-            key for key in GROQ_API_KEYS
-            if key not in _groq_dead_keys and float(_groq_key_cooldowns.get(key, 0.0) or 0.0) <= now
-        ]
-        if active:
-            key = active[_groq_key_index % len(active)]
-            _groq_key_index += 1
-            return key
-
-        viable = [key for key in GROQ_API_KEYS if key not in _groq_dead_keys]
-        if not viable:
-            log.error(
-                "[Groq Key Engine] Нет доступных Groq API-ключей: список пуст или все ключи признаны невалидными.")
-            return None
-        unlocks = [float(_groq_key_cooldowns.get(key, 0.0) or 0.0) for key in viable]
-        sleep_seconds = max(1.0, min(unlocks) - now) if unlocks else 1.0
-
-    if max_wait_seconds is not None and sleep_seconds > max(0.0, float(max_wait_seconds)):
-        log.warning("[Groq Key Engine] Все ключи временно на паузе ещё примерно %.0fс.", sleep_seconds)
-        return None
-    time.sleep(min(sleep_seconds, 15.0))
-    return _get_next_groq_key(max_wait_seconds=0)
-
-
-def _cooldown_groq_key(key: str, reason: str, duration_seconds: float, *, permanent: bool = False) -> None:
-    tag = f"...{key[-8:]}"
-    with _groq_key_lock:
-        if permanent:
-            _groq_dead_keys.add(key)
-            _groq_key_cooldowns.pop(key, None)
-            log.error("[Groq Key Engine] Ключ %s исключён как невалидный: %s | активных=%s/%s", tag, reason,
-                      len(GROQ_API_KEYS) - len(_groq_dead_keys), len(GROQ_API_KEYS))
-        else:
-            _groq_key_cooldowns[key] = time.time() + max(1.0, float(duration_seconds))
-            log.warning("[Groq Key Engine] Ключ %s на паузе %.0fс: %s", tag, duration_seconds, reason)
-
-
-def call_groq_api(prompt: str, *, proxy_wait_seconds: float = GROQ_FALLBACK_PROXY_WAIT_SECONDS) -> str | None:
-    """Text-only Groq completion with key rotation; proxy is mandatory, never direct."""
-    if not GROQ_API_KEYS:
-        log.error("[Groq] Нет API-ключей. Создай groq_keys.txt и добавь по одному ключу на строку: %s", GROQ_KEYS_FILE)
-        return None
-    if not USE_GROQ_PROXY or not GEMINI_PROXIES_LIST:
-        log.error("[Groq] Нет настроенного прокси. Прямой Groq-запрос запрещён; fallback не отправляется.")
-        return None
-
+def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> str | None:
+    """Persistently retry complete Gemini model/key/proxy rounds until success or hard limits."""
+    _gemini_call_context.last_model = None
+    _gemini_call_context.last_error_kind = ""
+    _gemini_call_context.fatal_error = ""
     call_started = time.monotonic()
-    wait_budget = max(0.0, float(proxy_wait_seconds))
-    deadline = call_started + wait_budget + float(GROQ_TEXT_CALL_BUDGET_SECONDS)
-    last_errors: list[str] = []
-    attempted_keys: set[str] = set()
-    proxy_attempt_budget = min(3, len(GEMINI_PROXIES_LIST))
-    fatal_model_error = False
-    proxy_unavailable = False
-    proxy_wait_used = False
+    max_rounds = max(1, int(GEMINI_TEXT_MAX_ROUNDS))
+    max_wait = max(0.0, float(GEMINI_TEXT_MAX_WAIT_SEC))
+    deadline = call_started + max_wait
 
-    while time.monotonic() < deadline and len(attempted_keys) < len(GROQ_API_KEYS):
-        key = _get_next_groq_key(max_wait_seconds=0)
-        if not key or key in attempted_keys:
-            break
-        attempted_keys.add(key)
-        key_tag = f"...{key[-8:]}"
+    if GEMINI_TEXT_STOP_EVENT.is_set():
+        log.warning("[Gemini Text Retry] Запрос отменён до начала: установлен флаг остановки пайплайна.")
+        return None
+    if not GEMINI_API_KEYS:
+        _gemini_call_context.last_error_kind = "no_valid_keys"
+        log.error("[Gemini Text Retry] Нет Gemini API-ключей; повторные раунды не запускаются.")
+        return None
+    if USE_GEMINI_PROXY and not GEMINI_PROXIES_LIST:
+        _gemini_call_context.last_error_kind = "no_proxy_configured"
+        log.error("[Gemini Text Retry] Gemini proxy включён, но список прокси пуст; запрос не отправлен.")
+        return None
 
-        # A network failure tries the next proxy with the SAME Groq key first.
-        # API-level 401/403/429 responses rotate the key instead of blaming the proxy.
-        for proxy_attempt in range(1, proxy_attempt_budget + 1):
-            if time.monotonic() >= deadline:
-                break
-            remaining_proxy_wait = 0.0 if proxy_wait_used else max(0.0,
-                                                                   deadline - time.monotonic() - GROQ_TEXT_CALL_BUDGET_SECONDS)
-            proxy = _acquire_required_proxy(
-                "Groq Text",
-                max_wait_seconds=remaining_proxy_wait,
-            )
-            if not proxy:
-                last_errors.append("no proxy available (direct route disabled)")
-                log.warning("[Groq] Нет доступного прокси; прямой запрос не выполняю.")
-                proxy_unavailable = True
-                break
-            proxy_wait_used = True
-            proxy_label = _get_proxy_label(proxy)
-            proxy_map = {"http": proxy, "https": proxy}
-            remaining = max(4.0, deadline - time.monotonic())
-            timeout = (
-                min(GROQ_TEXT_CONNECT_TIMEOUT_SECONDS, max(2.0, remaining * 0.15)),
-                min(GROQ_TEXT_READ_TIMEOUT_SECONDS, max(3.0, remaining - GROQ_TEXT_CONNECT_TIMEOUT_SECONDS - 0.5)),
-            )
-            try:
-                response = _post_with_transient_retries(
-                    GROQ_API_URL,
-                    headers={
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": GROQ_TEXT_MODEL,
-                        "messages": [{"role": "user", "content": str(prompt or "")}],
-                        "temperature": 0.6,
-                        "max_completion_tokens": 8192,
-                        "stream": False,
-                    },
-                    timeout=timeout,
-                    proxies=proxy_map,
-                    retry_limit=2,
-                    read_timeout_attempts=1,
-                )
-                elapsed = time.monotonic() - call_started
-                body_text = str(getattr(response, "text", "") or "")
+    supported_models = [
+        model for model in _effective_gemini_model_order()
+        if not _GEMINI_MODEL_HEALTH.get(model, {}).get("unsupported", False)
+    ]
+    eligible_models = [model for model in supported_models if model not in set(exclude_models or ())]
+    if not eligible_models:
+        _gemini_call_context.last_error_kind = "no_eligible_models"
+        log.error("[Gemini Text Retry] Нет подходящих Gemini-моделей после исключений вызывающего кода.")
+        return None
 
-                if response.status_code == 200:
-                    try:
-                        data = response.json()
-                        choices = data.get("choices", []) if isinstance(data, dict) else []
-                        message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
-                        content = message.get("content", "") if isinstance(message, dict) else ""
-                        if isinstance(content, list):
-                            content = "\n".join(
-                                str(part.get("text", "")) for part in content
-                                if isinstance(part, dict) and part.get("text")
-                            )
-                        result = str(content or "").strip()
-                    except Exception as exc:
-                        last_errors.append(f"invalid response JSON: {type(exc).__name__}")
-                        log.warning("[Groq] Не удалось разобрать JSON-ответ: %s", exc)
-                        break
-
-                    if result:
-                        _gemini_call_context.last_model = f"groq:{GROQ_TEXT_MODEL}"
-                        log.info(
-                            "✅ [Groq Text] %s ответил за %.2fс (%s символов, ключ=%s, proxy=%s)",
-                            GROQ_TEXT_MODEL, elapsed, len(result), key_tag, proxy_label,
-                        )
-                        return result
-                    last_errors.append("empty completion content")
-                    log.warning("[Groq] Модель вернула пустой content (ключ=%s).", key_tag)
-                    break
-
-                if response.status_code == 401:
-                    _cooldown_groq_key(key, f"HTTP 401: {body_text[:180]}", 0, permanent=True)
-                    last_errors.append("HTTP 401 invalid API key")
-                    break
-                if response.status_code == 403:
-                    _cooldown_groq_key(key, f"HTTP 403: {body_text[:180]}", GROQ_KEY_AUTH_COOLDOWN_SECONDS)
-                    last_errors.append("HTTP 403 access denied")
-                    break
-                if response.status_code == 429:
-                    _cooldown_groq_key(key, f"HTTP 429 rate limit: {body_text[:180]}",
-                                       GROQ_KEY_RATE_LIMIT_COOLDOWN_SECONDS)
-                    last_errors.append("HTTP 429 rate limited")
-                    break
-                if response.status_code in {400, 404}:
-                    # An unsupported/retired model ID is not fixed by rotating a key or proxy.
-                    last_errors.append(f"HTTP {response.status_code}: {body_text[:260]}")
-                    log.error(
-                        "[Groq] Модель %s отклонила запрос (HTTP %s). Смена ключа/прокси это не исправит: %s",
-                        GROQ_TEXT_MODEL, response.status_code, re.sub(r"\s+", " ", body_text)[:260],
-                    )
-                    fatal_model_error = True
-                    break
-                if response.status_code >= 500:
-                    last_errors.append(f"HTTP {response.status_code}")
-                    log.warning("[Groq] Сервер вернул HTTP %s (ключ=%s, proxy=%s); пробую следующий маршрут.",
-                                response.status_code, key_tag, proxy_label)
-                    if proxy is None:
-                        break
-                    continue
-
-                last_errors.append(f"HTTP {response.status_code}: {body_text[:180]}")
-                log.error("[Groq] Неожиданный HTTP %s: %s", response.status_code, body_text[:220])
-                break
-
-            except requests.exceptions.ReadTimeout as exc:
-                last_errors.append(f"ReadTimeout via {proxy_label}")
-                log.warning("[Groq] ReadTimeout через %s; %s/%s попытка с другим маршрутом.", proxy_label,
-                            proxy_attempt, proxy_attempt_budget)
-                if proxy is None:
-                    break
-                continue
-            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError,
-                    requests.exceptions.ConnectionError) as exc:
-                if proxy:
-                    _put_proxy_on_cooldown(proxy, f"{type(exc).__name__} during Groq text call",
-                                           duration_sec=PROXY_CONNECT_COOLDOWN_SECONDS)
-                last_errors.append(f"{type(exc).__name__} via {proxy_label}")
-                log.warning("[Groq] Сетевая ошибка через %s: %s; пробую следующий прокси с тем же ключом.", proxy_label,
-                            type(exc).__name__)
-                if proxy is None:
-                    break
-                continue
-            except Exception as exc:
-                last_errors.append(f"{type(exc).__name__}: {exc}")
-                log.exception("[Groq] Неожиданная ошибка запроса.")
-                break
-            finally:
-                _release_proxy(proxy)
-
-        if fatal_model_error or proxy_unavailable:
+    for round_number in range(1, max_rounds + 1):
+        if GEMINI_TEXT_STOP_EVENT.is_set():
+            _gemini_call_context.last_error_kind = "cancelled"
+            log.warning("[Gemini Text Retry] Запрос остановлен флагом отмены перед раундом %s.", round_number)
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _gemini_call_context.last_error_kind = "total_timeout"
             break
 
-    log.error(
-        "[Groq] Не удалось выполнить текстовый запрос за %.1fс; проверено ключей=%s/%s; ошибки=%s",
-        time.monotonic() - call_started, len(attempted_keys), len(GROQ_API_KEYS),
-        "; ".join(last_errors[-8:]) or "no usable key",
-    )
+        # Old model cooldowns are temporary failure memory, not a provider circuit.
+        # Clear them before each full wave so every supported endpoint is re-tested.
+        _reset_gemini_transient_model_cooldowns()
+        result = _call_gemini_api_round(
+            prompt,
+            exclude_models=exclude_models,
+            round_budget_seconds=remaining,
+            prefer_lite=(round_number > 1),
+        )
+        if result and result.strip():
+            return result
+
+        still_supported = [
+            model for model in _effective_gemini_model_order()
+            if model not in set(exclude_models or ())
+            and not _GEMINI_MODEL_HEALTH.get(model, {}).get("unsupported", False)
+        ]
+        if not still_supported:
+            _gemini_call_context.last_error_kind = "no_supported_models"
+            log.error("[Gemini Text Retry] Все настроенные Gemini-модели отмечены как неподдерживаемые; прекращаю повторы.")
+            return None
+
+        fatal_error = str(getattr(_gemini_call_context, "fatal_error", "") or "").strip()
+        if fatal_error:
+            log.error("[Gemini Text Retry] Фатальная ошибка; прекращаю запрос без повторов: %s", fatal_error)
+            return None
+
+        valid_keys, ready_keys = _gemini_key_availability()
+        if valid_keys <= 0:
+            _gemini_call_context.last_error_kind = "no_valid_keys"
+            log.error("[Gemini Text Retry] Все Gemini-ключи исключены (401/403/invalid key); прекращаю повторы.")
+            return None
+
+        if round_number >= max_rounds:
+            _gemini_call_context.last_error_kind = "max_rounds"
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _gemini_call_context.last_error_kind = "total_timeout"
+            break
+
+        wait_seconds = min(_gemini_text_backoff_seconds(round_number), remaining, 60.0)
+        error_kind = str(getattr(_gemini_call_context, "last_error_kind", "temporary_failure") or "temporary_failure")
+        log.warning(
+            "[Gemini Text Retry] Раунд %s/%s: все модели временно недоступны (%s); пауза %.1fs перед повтором...",
+            round_number, max_rounds, error_kind, wait_seconds,
+        )
+        if not _wait_gemini_text_retry(wait_seconds):
+            _gemini_call_context.last_error_kind = "cancelled"
+            log.warning("[Gemini Text Retry] Ожидание прервано: установлен флаг остановки пайплайна.")
+            return None
+
+    elapsed = time.monotonic() - call_started
+    reason = str(getattr(_gemini_call_context, "last_error_kind", "temporary_failure") or "temporary_failure")
+    if elapsed >= max_wait and max_wait > 0:
+        _gemini_call_context.last_error_kind = "total_timeout"
+        log.error(
+            "[Gemini Text Retry] Исчерпан общий лимит %.1fс (%s раундов настроено); ответ не получен.",
+            max_wait, max_rounds,
+        )
+    else:
+        log.error(
+            "[Gemini Text Retry] Исчерпан лимит %s раундов за %.1fс; последний статус=%s.",
+            max_rounds, elapsed, reason,
+        )
     return None
 
 
 def normalize_text_provider(provider: str | None) -> str:
-    value = str(provider or "gemini").strip().casefold()
-    return value if value in {"gemini", "groq"} else "gemini"
+    """Backward-compatible provider normalization; every legacy value maps to Gemini."""
+    return "gemini"
 
 
 def set_active_text_provider(provider: str | None) -> str:
-    """Set the selected text-model backend; Gemini remains the default."""
+    """Keep the legacy argument/API while enforcing Gemini as the only text backend."""
     global ACTIVE_TEXT_PROVIDER
-    ACTIVE_TEXT_PROVIDER = normalize_text_provider(provider)
+    ACTIVE_TEXT_PROVIDER = "gemini"
     return ACTIVE_TEXT_PROVIDER
 
 
 def call_text_api(prompt: str, *, exclude_models: set[str] | None = None) -> str | None:
-    """Use the selected provider; when Gemini fails, make one Groq fallback for this operation.
-
-    ACTIVE_TEXT_PROVIDER remains Gemini. Thus the next independent text operation probes
-    Gemini again after its circuit/model cooldown, and only falls back to Groq if needed.
-    """
-    if ACTIVE_TEXT_PROVIDER == "groq":
-        _gemini_call_context.last_model = None
-        return call_groq_api(prompt)
-
-    gemini_result = call_gemini_api(prompt, exclude_models=exclude_models)
-    if gemini_result and gemini_result.strip():
-        return gemini_result
-
-    if not GROQ_FALLBACK_ON_GEMINI_FAILURE:
-        return None
-    if not GROQ_API_KEYS:
-        log.error("[Text Provider] Gemini не ответил, но Groq fallback отключён: нет Groq API-ключей.")
-        return None
-
-    log.warning(
-        "[Text Provider] Gemini не ответил для текущей текстовой операции; делаю один Groq fallback. Следующая операция снова сначала проверит Gemini."
-    )
-    groq_result = call_groq_api(prompt, proxy_wait_seconds=GROQ_FALLBACK_PROXY_WAIT_SECONDS)
-    if groq_result and groq_result.strip():
-        log.info(
-            "[Text Provider] ✅ Текущая операция выполнена через Groq fallback; выбранный провайдер Gemini не меняется.")
-        return groq_result
-    log.error("[Text Provider] Не ответили ни Gemini, ни одноразовый Groq fallback для текущей текстовой операции.")
-    return None
+    """Route every text task through the persistent Gemini-only model/key/proxy router."""
+    set_active_text_provider("gemini")
+    return call_gemini_api(prompt, exclude_models=exclude_models)
 
 
 # ==============================================================================
@@ -9238,25 +9108,6 @@ def _scene_plan_recovery_wait(attempt_number: int) -> tuple[float | None, str]:
     now = time.time()
     waits: list[tuple[str, float]] = []
 
-    if ACTIVE_TEXT_PROVIDER == "groq":
-        with _groq_key_lock:
-            viable_keys = [key for key in GROQ_API_KEYS if key not in _groq_dead_keys]
-            if not viable_keys:
-                return None, "все Groq API-ключи невалидны или файл groq_keys.txt пуст"
-            ready_keys = [key for key in viable_keys if float(_groq_key_cooldowns.get(key, 0.0) or 0.0) <= now]
-            if not ready_keys:
-                unlocks = [float(_groq_key_cooldowns.get(key, 0.0) or 0.0) for key in viable_keys]
-                waits.append(("Groq API keys", max(0.0, min(unlocks) - now)))
-        backoff = min(
-            SCENE_PLAN_RETRY_MAX_BACKOFF_SECONDS,
-            SCENE_PLAN_RETRY_BASE_SECONDS * (2 ** max(0, min(attempt_number - 1, 4))),
-        )
-        if not waits:
-            return backoff, f"Groq keys formally available; backoff {backoff:.0f}s"
-        resource_wait = max(wait for _, wait in waits)
-        detail = ", ".join(f"{name}: {wait:.0f}s" for name, wait in waits)
-        return max(backoff, resource_wait), detail
-
     with _gemini_key_lock:
         viable_keys = [key for key in GEMINI_API_KEYS if key not in _gemini_dead_keys]
         if not viable_keys:
@@ -9929,8 +9780,6 @@ CLIPS:
         for api_attempt in range(1, SCENE_PLAN_MAX_API_ATTEMPTS + 1):
             response = call_text_api(prompt, exclude_models=excluded_models)
             model_used = getattr(_gemini_call_context, "last_model", None)
-            if ACTIVE_TEXT_PROVIDER == "groq" and model_used is None:
-                model_used = f"groq:{GROQ_TEXT_MODEL}"
             if response:
                 rows = parse_rows(response, clip_indices, accepted)
                 for idx, row in rows.items():
@@ -9986,14 +9835,12 @@ CLIPS:
                     continue
             else:
                 consecutive_format_failures = 0
-                last_failure = f"{ACTIVE_TEXT_PROVIDER.upper()} API returned None (key/proxy unavailable or timed out)"
-                if excluded_models:
-                    # A transport outage is not evidence that the previously malformed
-                    # model is bad permanently. Once the router returns None, clear the
-                    # temporary format exclusions before the cooldown-aware retry cycle.
-                    log.info(
-                        "[Scene Plan Retry] API unavailable; clearing temporary malformed-response model exclusions before recovery retry.")
-                    excluded_models.clear()
+                last_failure = f"{ACTIVE_TEXT_PROVIDER.upper()} API returned None after persistent retry exhaustion or a fatal configuration/key error"
+                raise RuntimeError(
+                    f"Storyboard clips {min(clip_indices) + 1}-{max(clip_indices) + 1} cannot be completed: "
+                    f"{last_failure}. The Gemini text router has already exhausted its own retry policy; "
+                    "no placeholder scenes were generated."
+                )
 
             if api_attempt >= SCENE_PLAN_MAX_API_ATTEMPTS:
                 break
@@ -17942,7 +17789,7 @@ CURRENT VISUAL PROMPT:
             )
             return finalized
 
-    # Deterministic local fallback if Gemini/Groq is unavailable or returns a near-copy.
+    # Deterministic local fallback if Gemini is unavailable or returns a near-copy.
     # Remove standalone sound-focused sentences, but keep the visual prompt whenever
     # sentence splitting would remove too much useful narrative context.
     audio_terms = re.compile(
@@ -18059,7 +17906,7 @@ async def generate_flow_with_failover(
     """Generate with bounded retries, one general simplification pass, and one audio-silent fallback.
 
     An explicit audio-backend failure never repeats the same prompt: it triggers one
-    Gemini/Groq rewrite to a silent visual-only clip, tried once on at most two profiles.
+    Gemini rewrite to a silent visual-only clip, tried once on at most two profiles.
     """
     if kind not in {"video", "image"}:
         raise ValueError(kind)
@@ -18444,7 +18291,7 @@ async def generate_flow_with_failover(
 
             if kind == "video" and _audio_rewrite_round == 0:
                 log.warning(
-                    "[Flow Audio Rewrite] Один раз прошу Gemini/Groq убрать звуковые требования, "
+                    "[Flow Audio Rewrite] Один раз прошу Gemini убрать звуковые требования, "
                     "сохранить видимую сцену и сделать полностью silent visual-only video."
                 )
                 try:
@@ -30621,26 +30468,10 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
     language_choice_state = {"explicit": language_was_saved}
     combo_lang.bind("<<ComboboxSelected>>", lambda _event: language_choice_state.__setitem__("explicit", True))
 
-    ttk.Label(root, text="ИИ для текста / раскадровки:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
-    text_provider_map = {
-        "Gemini (по умолчанию)": "gemini",
-        "Groq — openai/gpt-oss-120b": "groq",
-    }
-    text_provider_label_by_id = {provider_id: label for label, provider_id in text_provider_map.items()}
-    combo_text_provider = ttk.Combobox(
-        root, values=list(text_provider_map.keys()), width=50, state="readonly"
-    )
+    ttk.Label(root, text="ИИ для текста / раскадровки: Gemini (единственный текстовый провайдер)",
+              font=("Arial", 10, "bold")).pack(pady=(12, 3))
+    # Legacy non-Gemini provider settings are normalized and saved as Gemini.
     saved_text_provider = normalize_text_provider(str(saved_settings.get("text_provider", "gemini")))
-    combo_text_provider.current(list(text_provider_map.keys()).index(text_provider_label_by_id[saved_text_provider]))
-    combo_text_provider.pack()
-    ttk.Label(
-        root,
-        text=(
-            "Groq работает только с текстом/сценами. Превью — Gemini; картинки и видео — Flow; озвучка — Gemini TTS. "
-            "Модель Groq: openai/gpt-oss-120b."
-        ),
-        justify="center", wraplength=560,
-    ).pack(pady=(3, 2))
 
     def maybe_infer_language_for_channel(_event=None):
         if language_choice_state["explicit"]:
@@ -30756,15 +30587,7 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
         burn_subtitles_enabled = bool(burn_subtitles_var.get())
         parallel_workers = normalize_parallel_workers(combo_parallel_workers.get(), default=FLOW_PARALLEL_WORKERS)
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
-        text_provider = text_provider_map.get(combo_text_provider.get(), "gemini")
-        if text_provider == "groq" and not GROQ_API_KEYS:
-            messagebox.showerror(
-                "Groq API-ключи не найдены",
-                "Не удалось загрузить ни одного ключа из groq_keys.txt.\n\n"
-                f"Проверь файл: {GROQ_KEYS_FILE}\n"
-                "Также можно положить groq_keys.txt рядом со скриптом.",
-            )
-            return
+        text_provider = saved_text_provider
         updated_styles_by_channel = dict(styles_by_channel)
         updated_styles_by_channel[channel] = visual_style_id
         save_gui_settings({
@@ -31018,6 +30841,7 @@ async def run_pipeline(
 ) -> None:
     global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED
     CALLOUTS_GUI_ENABLED = bool(callouts_enabled)
+    GEMINI_TEXT_STOP_EVENT.clear()
     FLOW_PARALLEL_WORKERS = normalize_parallel_workers(
         parallel_workers if parallel_workers is not None else FLOW_PARALLEL_WORKERS,
         default=4,
@@ -31034,11 +30858,7 @@ async def run_pipeline(
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
-    if selected_text_provider == "groq" and not GROQ_API_KEYS:
-        raise RuntimeError(
-            f"Groq выбран, но API-ключи не загружены. Проверь {GROQ_KEYS_FILE} или groq_keys.txt рядом со скриптом.")
-    log.info("[Text Provider] Активен %s | model=%s", selected_text_provider.upper(),
-             GROQ_TEXT_MODEL if selected_text_provider == "groq" else "Gemini model router")
+    log.info("[Text Provider] Активен %s | Gemini persistent model/key/proxy router", selected_text_provider.upper())
     channel_dir = INPUT_ROOT / channel_name
     if not channel_dir.exists():
         raise RuntimeError(f"Канал не найден: {channel_dir}")
