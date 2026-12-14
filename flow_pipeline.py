@@ -36,7 +36,7 @@ from typing import Any
 
 import psutil
 import requests
-from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageChops
+from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageChops, ImageFilter
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
@@ -168,7 +168,8 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-14-V88.5.2-GEMINI-ONLY-PERSISTENT-RETRY"
+PIPELINE_VERSION = "2026-12-14-V88.6.1-IMAGE-GRID-FILTER-COOLDOWN-FIX"
+ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -3454,9 +3455,21 @@ def call_gemini_api(prompt: str, *, exclude_models: set[str] | None = None) -> s
             _gemini_call_context.last_error_kind = "total_timeout"
             break
 
-        # Old model cooldowns are temporary failure memory, not a provider circuit.
-        # Clear them before each full wave so every supported endpoint is re-tested.
-        _reset_gemini_transient_model_cooldowns()
+        # Respect per-model cooldowns across consecutive call_gemini_api() invocations.
+        # Only when every eligible supported model is cooling down do we clear temporary
+        # cooldowns before a new retry wave; a free lite model must remain preferred.
+        with _GEMINI_MODEL_HEALTH_LOCK:
+            has_ready_model = any(
+                not _GEMINI_MODEL_HEALTH.setdefault(model, {}).get("unsupported", False)
+                and float(_GEMINI_MODEL_HEALTH.setdefault(model, {}).get("cooldown_until", 0.0) or 0.0)
+                    <= time.time()
+                for model in eligible_models
+            )
+        if not has_ready_model:
+            log.info(
+                "[Gemini Model Router] Все доступные модели на cooldown; сбрасываю временные паузы перед новым раундом."
+            )
+            _reset_gemini_transient_model_cooldowns()
         result = _call_gemini_api_round(
             prompt,
             exclude_models=exclude_models,
@@ -9200,9 +9213,11 @@ def universal_visual_guardrails(target_lang: str = "ru", cast_mode: str = "NONE"
     )
 
 
-def _sanitize_flow_prompt_composition(prompt: str) -> str:
-    """Rewrite scene-body split/multi-panel language before the prompt reaches Flow."""
+def _sanitize_flow_prompt_composition(prompt: str, allow_grid: bool = False) -> str:
+    """Collapse panel language for normal shots, but retain explicit 2x2 grid contracts."""
     value = str(prompt or "")
+    if allow_grid:
+        return value
     if not value.strip():
         return value
     boundary_patterns = (
@@ -13393,6 +13408,646 @@ def _flow_image_matches_local_reference(image: Image.Image, reference_paths: lis
     return False
 
 
+# ============================================================================
+# FLOW IMAGE GRID 2x2 — main-story still-image batching only
+# ============================================================================
+
+FLOW_IMAGE_GRID_2X2_MARKER = "[FLOW IMAGE GRID 2X2]"
+FLOW_IMAGE_GRID_2X2_SLOTS = ("TL", "TR", "BL", "BR")
+FLOW_IMAGE_GRID_TEXT_MARKERS = re.compile(
+    r"\b(?:readable\s+text|written\s+text|printed\s+text|handwritten\s+(?:note|letter)|"
+    r"documents?|letters?|newspapers?|receipts?|contracts?|calendars?|"
+    r"street\s+signs?|road\s+signs?|shop\s+signs?|signboards?|plaques?|inscriptions?|headlines?)\b|"
+    r"(?:документ\w*|записк\w*|письм\w*|газет\w*|квитанц\w*|вывеск\w*|табличк\w*|"
+    r"надпис\w*|календар\w*|читаем\w*\s+текст|читаем\w*\s+надпис)",
+    re.IGNORECASE,
+)
+
+_FLOW_GRID_SCENE_BOILERPLATE_MARKERS = (
+    "ABSOLUTE FINAL VISUAL STYLE LOCK",
+    "GLOBAL CHARACTER CONTINUITY:",
+    "UNIVERSAL VISUAL GUARDRAILS",
+    "STRICTLY full-bleed edge-to-edge",
+    "NO SPLIT SCREEN RULE",
+    "LOCATION REFERENCE ONLY —",
+    "FLOW VIDEO AUDIO POLICY —",
+    "FLOW VIDEO SILENT AUDIO FALLBACK —",
+)
+_FLOW_GRID_NEGATIVE_INSTRUCTION_RE = re.compile(
+    r"(?i)\b(?:no|without|avoid|never|exclude|excluding|free\s+of|do\s+not|must\s+not)\b[^.!?;\n]*"
+    r"|\b(?:без|не\s+(?:показывай|изображай|добавляй|должно\s+быть)|никаких)\b[^.!?;\n]*"
+)
+
+
+def _flow_grid_clean_scene_evidence(value: Any) -> str:
+    """Remove service/style boilerplate and negative guardrails from scene-only evidence."""
+    source = str(value or "").strip()
+    if not source:
+        return ""
+    lowered = source.casefold()
+    cut_positions = [
+        position for marker in _FLOW_GRID_SCENE_BOILERPLATE_MARKERS
+        if (position := lowered.find(marker.casefold())) >= 0
+    ]
+    if cut_positions:
+        source = source[:min(cut_positions)]
+    # Remove negative prompt clauses (e.g. "no readable text") without suppressing
+    # positive scene clauses that precede them.
+    source = _FLOW_GRID_NEGATIVE_INSTRUCTION_RE.sub(" ", source)
+    return re.sub(r"\s+", " ", source).strip()
+
+
+def _flow_grid_text_scene(job: dict[str, Any]) -> bool:
+    """Detect only positive, scene-specific readable-text/document requirements."""
+    evidence_fields = (
+        "scene_description", "visual_prompt", "scene_text", "narration_text",
+    )
+    evidence = " ".join(
+        cleaned for field in evidence_fields
+        if (cleaned := _flow_grid_clean_scene_evidence(job.get(field, "")))
+    )
+    return bool(FLOW_IMAGE_GRID_TEXT_MARKERS.search(evidence))
+
+
+def _flow_grid_reference_key(reference_images: Any) -> tuple[str, ...]:
+    values = []
+    for item in list(reference_images or []):
+        try:
+            values.append(str(Path(item).resolve()))
+        except Exception:
+            values.append(str(item))
+    return tuple(values)
+
+
+def _flow_grid_job_location_scope(job: dict[str, Any]) -> str:
+    return scene_location_scope(
+        str(job.get("scene_plan", "") or ""),
+        str(job.get("scene_text", "") or ""),
+        str(job.get("scene_description", "") or ""),
+    )
+
+
+def _flow_image_grid_job_rejection_reason(job: dict[str, Any]) -> str | None:
+    """Keep video, non-scene assets, multi-reference and text-heavy shots in 1x1 mode."""
+    if str(job.get("kind", "image")).casefold() != "image":
+        return "veo_video"
+    if job.get("from_grid_fallback"):
+        return "from_grid_fallback"
+    if str(job.get("media_type", "image")).casefold() != "image":
+        return "veo_video"
+    target = Path(str(job.get("target_file", "")))
+    if not re.fullmatch(r"scene[_-]?\d+", target.stem, flags=re.IGNORECASE):
+        return "not_main_scene_image"
+    cast_mode = str(job.get("cast_mode") or _scene_cast_mode(str(job.get("scene_plan", ""))) or "NONE").upper()
+    if cast_mode == "BOTH":
+        return "cast_both"
+    refs = list(job.get("reference_images", []) or [])
+    if len(refs) > 1:
+        return "multiple_references"
+    # CAST=NONE may have no etalon or one animal/location reference. A single
+    # recurring human/animal subject is eligible only when exactly one identity
+    # reference is attached, so panels cannot drift into different faces.
+    if cast_mode in {"PROTAGONIST", "SUPPORTING"} and len(refs) != 1:
+        return "missing_single_cast_reference"
+    if _flow_grid_text_scene(job):
+        return "text_scenes"
+    return None
+
+
+def _flow_grid_prompt_panel_text(job: dict[str, Any]) -> str:
+    prompt = str(job.get("prompt", "") or "").strip()
+    # Remove instructions that conflict with the outer grid contract while retaining
+    # the scene-specific identity, action, setting, style and safety instructions.
+    drop_patterns = (
+        r"(?im)^.*(?:NEVER propose split-screen|always describe one single continuous unified camera frame).*$",
+        r"(?im)^.*(?:STRICTLY full-bleed edge-to-edge|The image must fill a landscape 16:9 canvas).*$",
+        r"(?im)^.*(?:NO SPLIT SCREEN RULE|one uninterrupted scene).*$",
+    )
+    for pattern in drop_patterns:
+        prompt = re.sub(pattern, " ", prompt)
+    prompt = re.sub(r"\n{3,}", "\n\n", prompt).strip()
+    return prompt[:7000]
+
+
+def build_flow_grid_2x2_prompt(
+        scene_jobs: list[dict[str, Any]], visual_style_id: str | None = None,
+) -> str:
+    """Build the strict four-slot prompt used for one Flow image generation request."""
+    if len(scene_jobs) != 4:
+        raise ValueError("A 2x2 image grid requires exactly four scene jobs")
+    style_name = visual_style_label(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    style_description = visual_style_description("image", visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    headings = (
+        "TOP-LEFT PANEL", "TOP-RIGHT PANEL", "BOTTOM-LEFT PANEL", "BOTTOM-RIGHT PANEL",
+    )
+    sections = []
+    for slot, heading, job in zip(FLOW_IMAGE_GRID_2X2_SLOTS, headings, scene_jobs):
+        scene_number = int(job.get("scene_index", -1)) + 1
+        narration = str(job.get("scene_text", "") or "").strip()
+        plan = str(job.get("scene_plan", "") or "").strip()
+        description = str(job.get("scene_description", "") or "").strip()
+        panel_prompt = _flow_grid_prompt_panel_text(job)
+        sections.append(
+            f"{heading}: scene_{scene_number:04d} (slot {slot}).\n"
+            f"NARRATION BEAT: {narration[:1400]}\n"
+            f"SCENE DESCRIPTION: {description[:1200]}\n"
+            f"SHOT PLAN / LOCATION LOCK: {plan[:1800]}\n"
+            f"FULL SCENE VISUAL PROMPT: {panel_prompt}"
+        )
+    refs = list(scene_jobs[0].get("reference_images", []) or [])
+    shared_reference_rule = (
+        "There is exactly one shared attached reference image. Attach/use it once for this grid request; "
+        "follow its existing reference-usage instructions and intended semantics (character identity/wardrobe "
+        "or location architecture/materials/era) consistently across the four panels. It is not a fifth panel. "
+        if refs else "No reference image is attached. Do not invent or add reference subjects. "
+    )
+    return (
+        f"{FLOW_IMAGE_GRID_2X2_MARKER}\n"
+        "GENERATE ONE LANDSCAPE 16:9 IMAGE CONTAINING EXACTLY FOUR INDEPENDENT DOCUMENTARY FRAMES.\n"
+        "GRID GEOMETRY IS MANDATORY: exactly 2 columns x 2 rows (2x2), not 1x1, 1x2, 2x1, 3x3, collage, or any other layout.\n"
+        "Each of the four panels is its own independent landscape 16:9 documentary camera frame, with its own subject, "
+        "action, composition, and environment. Panels must not share subjects, objects, horizons, scenery, or continuous backgrounds.\n"
+        "Separate the four panels only with one thin, straight, solid pure black vertical divider exactly at the horizontal center "
+        "and one thin, straight, solid pure black horizontal divider exactly at the vertical center. The two dividers form a precise cross.\n"
+        "Do not add any outer border, frame, margin, panel labels, captions, letters, numbers 1-4, typography, watermark, logo, "
+        "arrows, UI, legends, or text. Never merge or let any object cross a divider. No continuous background between panels.\n"
+        f"SELECTED VISUAL STYLE: {style_name}. Apply consistently to all panels: {style_description}.\n"
+        f"{shared_reference_rule}Preserve each slot's own location_lock, era, time of day, subject identity, clothing and narration-specific action.\n\n"
+        + "\n\n".join(sections)
+        + "\n\nFINAL VALIDATION: output exactly four distinct independent 16:9 landscape scenes in TL, TR, BL, BR order, "
+        "with the thin black center cross and no other panels or text."
+    ).strip()
+
+
+def build_flow_image_grid_batches(
+        image_jobs: list[dict[str, Any]], work_dir: Path, *, enabled: bool = True,
+        visual_style_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Pack strict full-four buckets, then pool only unreferenced CAST=NONE non-FLASHBACK leftovers."""
+    jobs = [dict(job) for job in list(image_jobs or [])]
+    work_dir = Path(work_dir)
+    if not enabled:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        empty_manifest = {"version": 1, "created_at": now_iso(), "grids": []}
+        atomic_write_json(work_dir / "grid_manifest.json", empty_manifest)
+        return [], jobs, empty_manifest
+
+    buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    standalone: list[dict[str, Any]] = []
+    skipped: dict[str, int] = defaultdict(int)
+    order_by_key = {str(job.get("key", f"__index_{index}")): index for index, job in enumerate(jobs)}
+    first_pass_remainders: list[dict[str, Any]] = []
+
+    for job in jobs:
+        reason = _flow_image_grid_job_rejection_reason(job)
+        if reason:
+            skipped[reason] += 1
+            standalone.append(job)
+            continue
+        cast_mode = str(job.get("cast_mode") or _scene_cast_mode(str(job.get("scene_plan", ""))) or "NONE").upper()
+        refs = _flow_grid_reference_key(job.get("reference_images", []))
+        location_scope = _flow_grid_job_location_scope(job)
+        bucket_key = (cast_mode, refs, location_scope)
+        buckets.setdefault(bucket_key, []).append(job)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    grid_jobs: list[dict[str, Any]] = []
+    manifest: dict[str, Any] = {"version": 1, "created_at": now_iso(), "grids": []}
+    grid_number = 0
+
+    def emit_grid(bucket_key: tuple[Any, ...], group: list[dict[str, Any]], *, mixed_non_flashback: bool = False) -> None:
+        nonlocal grid_number
+        if len(group) != 4:
+            raise ValueError("Internal grid packer error: only complete groups of four are allowed")
+        grid_number += 1
+        grid_id = f"grid_{grid_number:02d}"
+        raw_path = work_dir / f"{grid_id}_raw.jpg"
+        raw_path.unlink(missing_ok=True)
+        slots: dict[str, Any] = {}
+        for slot, job in zip(FLOW_IMAGE_GRID_2X2_SLOTS, group):
+            slots[slot] = {
+                "scene_index": int(job.get("scene_index", -1)),
+                "job_id": str(job.get("key", "")),
+                "target_path": str(Path(job["target_file"])),
+                "ref_files": [str(item) for item in list(job.get("reference_images", []) or [])],
+                "location_scope": _flow_grid_job_location_scope(job),
+                "status": "pending",
+            }
+        bucket_document = {
+            "cast_mode": bucket_key[0],
+            "ref_files": list(bucket_key[1]),
+            "location_scope": bucket_key[2],
+        }
+        if mixed_non_flashback:
+            bucket_document["source_location_scopes"] = sorted({
+                _flow_grid_job_location_scope(job) for job in group
+            })
+        grid_record = {
+            "grid_id": grid_id,
+            "bucket_key": bucket_document,
+            "raw_grid_path": str(raw_path),
+            "status": "planned",
+            "slots": slots,
+        }
+        manifest["grids"].append(grid_record)
+        grid_jobs.append({
+            "key": f"image-grid:{grid_id}",
+            "kind": "image",
+            "prompt": build_flow_grid_2x2_prompt(group, visual_style_id),
+            "target_file": raw_path,
+            "reference_images": list(group[0].get("reference_images", []) or []),
+            "setting_era_lock": str(group[0].get("setting_era_lock", "") or ""),
+            "grid_id": grid_id,
+            "grid_slots": slots,
+            "is_grid_job": True,
+        })
+
+    # Pass 1: preserve the original strict (cast, refs, location_scope) key.
+    for bucket_key, members in buckets.items():
+        full_count = len(members) // 4
+        for batch_number in range(full_count):
+            group = members[batch_number * 4:(batch_number + 1) * 4]
+            emit_grid(bucket_key, group)
+        first_pass_remainders.extend(members[full_count * 4:])
+
+    # Pass 2: only unconsumed CAST=NONE/no-ref scenes can mix PRIMARY/EXTERIOR.
+    # FLASHBACK stays isolated, and character/ref buckets never participate.
+    secondary_candidates: list[dict[str, Any]] = []
+    for job in first_pass_remainders:
+        cast_mode = str(job.get("cast_mode") or _scene_cast_mode(str(job.get("scene_plan", ""))) or "NONE").upper()
+        refs = _flow_grid_reference_key(job.get("reference_images", []))
+        location_scope = _flow_grid_job_location_scope(job).upper()
+        if cast_mode == "NONE" and not refs and location_scope != "FLASHBACK":
+            secondary_candidates.append(job)
+        else:
+            standalone.append(job)
+
+    secondary_candidates.sort(key=lambda item: order_by_key.get(str(item.get("key", "")), len(jobs)))
+    secondary_full_count = len(secondary_candidates) // 4
+    mixed_bucket_key = ("NONE", (), "NON_FLASHBACK_MIXED")
+    for batch_number in range(secondary_full_count):
+        group = secondary_candidates[batch_number * 4:(batch_number + 1) * 4]
+        emit_grid(mixed_bucket_key, group, mixed_non_flashback=True)
+    remainder_jobs = secondary_candidates[secondary_full_count * 4:]
+    standalone.extend(remainder_jobs)
+
+    # Keep the caller-facing standalone queue in original scene order for deterministic scheduling.
+    standalone.sort(key=lambda item: order_by_key.get(str(item.get("key", "")), len(jobs)))
+    remainder_count = len(first_pass_remainders) - secondary_full_count * 4
+    manifest_path = work_dir / "grid_manifest.json"
+    atomic_write_json(manifest_path, manifest)
+
+    skipped_order = ("cast_both", "multiple_references", "missing_single_cast_reference", "text_scenes")
+    other_skips = {
+        reason: count for reason, count in sorted(skipped.items())
+        if reason not in set(skipped_order)
+    }
+    other_label = ",".join(f"{reason}={count}" for reason, count in other_skips.items()) or "none"
+    summary = (
+        "skipped: cast_both=%s, multi_ref=%s, no_ref_cast=%s, text_scenes=%s, remainder=%s, other=%s"
+        % (
+            skipped.get("cast_both", 0), skipped.get("multiple_references", 0),
+            skipped.get("missing_single_cast_reference", 0), skipped.get("text_scenes", 0),
+            remainder_count, other_label,
+        )
+    )
+    if grid_jobs:
+        log.info(
+            "[Image Grid 2x2] Packed %s grids (%s scenes) + %s standalone 1x1 scenes (%s)",
+            len(grid_jobs), len(grid_jobs) * 4, len(standalone), summary,
+        )
+    else:
+        log.info(
+            "[Image Grid 2x2] No complete compatible four-scene buckets; %s standalone 1x1 scenes (%s)",
+            len(standalone), summary,
+        )
+    return grid_jobs, standalone, manifest
+
+
+def make_flow_grid_fallback_jobs(
+        grid_record: dict[str, Any], original_jobs_by_key: dict[str, dict[str, Any]], *, reason: str,
+) -> list[dict[str, Any]]:
+    """Re-queue only missing grid slots as explicitly non-packable ordinary 1x1 image jobs."""
+    fallback = []
+    for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+        slot_record = (grid_record.get("slots") or {}).get(slot) or {}
+        job_id = str(slot_record.get("job_id", ""))
+        source = original_jobs_by_key.get(job_id)
+        if not source:
+            continue
+        target = Path(str(slot_record.get("target_path") or source.get("target_file", "")))
+        if is_valid_image(target):
+            continue
+        item = dict(source)
+        item["target_file"] = target
+        item["from_grid_fallback"] = True
+        item["grid_fallback_reason"] = str(reason or "grid_failed")
+        item["key"] = f"{job_id}:grid-fallback"
+        fallback.append(item)
+    return fallback
+
+
+def _flow_grid_find_axis_seam(gray: np.ndarray, axis: str) -> dict[str, Any] | None:
+    """Find a full-span dark, low-variance separator band in the central 45-55% corridor."""
+    if gray.ndim != 2:
+        return None
+    if axis == "vertical":
+        length = int(gray.shape[1])
+        span_start, span_end = int(gray.shape[0] * 0.05), int(gray.shape[0] * 0.95)
+        sample = gray[span_start:span_end, :]
+        axis_means = sample.mean(axis=0)
+        axis_stds = sample.std(axis=0)
+        axis_dark = (sample <= 45).mean(axis=0)
+    elif axis == "horizontal":
+        length = int(gray.shape[0])
+        span_start, span_end = int(gray.shape[1] * 0.05), int(gray.shape[1] * 0.95)
+        sample = gray[:, span_start:span_end]
+        axis_means = sample.mean(axis=1)
+        axis_stds = sample.std(axis=1)
+        axis_dark = (sample <= 45).mean(axis=1)
+    else:
+        raise ValueError(axis)
+
+    mask = (axis_means <= 62.0) & (axis_stds <= 78.0) & (axis_dark >= 0.68)
+    runs = []
+    run_start = None
+    for index, active in enumerate(mask.tolist() + [False]):
+        if active and run_start is None:
+            run_start = index
+        elif not active and run_start is not None:
+            run_end = index
+            run_width = run_end - run_start
+            if 2 <= run_width <= max(48, int(length * 0.025)):
+                center = (run_start + run_end) / 2.0
+                if 0.45 * length <= center <= 0.55 * length:
+                    if axis == "vertical":
+                        band = gray[span_start:span_end, run_start:run_end]
+                        before = gray[span_start:span_end, max(0, run_start - 8):run_start]
+                        after = gray[span_start:span_end, run_end:min(length, run_end + 8)]
+                        support = float((np.mean(band <= 52, axis=1) >= 0.60).mean())
+                    else:
+                        band = gray[run_start:run_end, span_start:span_end]
+                        before = gray[max(0, run_start - 8):run_start, span_start:span_end]
+                        after = gray[run_end:min(length, run_end + 8), span_start:span_end]
+                        support = float((np.mean(band <= 52, axis=0) >= 0.60).mean())
+                    mean_value = float(band.mean()) if band.size else 255.0
+                    std_value = float(band.std()) if band.size else 255.0
+                    dark_share = float((band <= 45).mean()) if band.size else 0.0
+                    neighbor_means = []
+                    if before.size:
+                        neighbor_means.append(float(before.mean()))
+                    if after.size:
+                        neighbor_means.append(float(after.mean()))
+                    contrast = (sum(neighbor_means) / len(neighbor_means) - mean_value) if neighbor_means else 0.0
+                    if support >= 0.75 and dark_share >= 0.68 and mean_value <= 58.0 and std_value <= 80.0:
+                        # The dark/coverage terms dominate. Contrast confirms a crisp separator;
+                        # a near-black image whose neighbouring regions are also black is rejected.
+                        score = (support * 4.0) + (dark_share * 2.0) + (max(-20.0, min(80.0, contrast)) / 80.0)
+                        if contrast >= 8.0 or (support >= 0.94 and dark_share >= 0.94):
+                            runs.append({
+                                "start": run_start, "end": run_end,
+                                "center": int(round(center)), "width": run_width,
+                                "support": support, "dark_share": dark_share,
+                                "mean": mean_value, "std": std_value,
+                                "contrast": contrast, "score": score,
+                            })
+            run_start = None
+    if not runs:
+        return None
+    runs.sort(key=lambda item: (
+        float(item["score"]), -abs(float(item["center"]) - length * 0.5), -int(item["width"])
+    ), reverse=True)
+    return runs[0]
+
+
+def _flow_grid_dhash(image: Image.Image) -> int:
+    sample = image.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    pixels = np.asarray(sample, dtype=np.uint8)
+    bits = (pixels[:, 1:] > pixels[:, :-1]).reshape(-1)
+    value = 0
+    for bit in bits:
+        value = (value << 1) | int(bool(bit))
+    return value
+
+
+def _flow_grid_duplicate(dhash_a: int, image_a: Image.Image, dhash_b: int, image_b: Image.Image) -> bool:
+    distance = int((int(dhash_a) ^ int(dhash_b)).bit_count())
+    if distance > 6:
+        return False
+    preview_a = np.asarray(image_a.convert("RGB").resize((48, 27), Image.Resampling.LANCZOS), dtype=np.int16)
+    preview_b = np.asarray(image_b.convert("RGB").resize((48, 27), Image.Resampling.LANCZOS), dtype=np.int16)
+    mean_abs = float(np.abs(preview_a - preview_b).mean())
+    return mean_abs <= 9.0
+
+
+def _flow_update_grid_manifest(
+        manifest_path: Path | None, grid_id: str, *, status: str | None = None,
+        slot_updates: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    if not manifest_path:
+        return
+    path = Path(manifest_path)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"version": 1, "grids": []}
+        grids = document.get("grids", []) if isinstance(document, dict) else []
+        for grid in grids:
+            if str(grid.get("grid_id")) != str(grid_id):
+                continue
+            if status is not None:
+                grid["status"] = status
+            for slot, values in (slot_updates or {}).items():
+                if slot in grid.get("slots", {}):
+                    grid["slots"][slot].update(values)
+            grid["updated_at"] = now_iso()
+            break
+        atomic_write_json(path, document)
+    except Exception as exc:
+        log.warning("[Image Grid 2x2] Не удалось обновить grid_manifest.json для %s: %s", grid_id, exc)
+
+
+def split_and_validate_grid_2x2(
+        raw_path: Path, slots_spec: dict[str, Any], *, reference_paths: list[Path] | None = None,
+        manifest_path: Path | None = None, visual_style_id: str | None = None,
+        min_width: int = 1800, min_height: int = 1000, seam_inset: int = 10, outer_margin: int = 8,
+) -> dict[str, Any]:
+    """Find a real off-centre 2x2 black cross, split/QA tiles, protect etalons, and atomically save valid slots."""
+    raw_path = Path(raw_path)
+    grid_id = str(slots_spec.get("grid_id", raw_path.stem.replace("_raw", "")))
+    slots = slots_spec.get("slots", {}) if isinstance(slots_spec, dict) else {}
+    if not isinstance(slots, dict) or set(FLOW_IMAGE_GRID_2X2_SLOTS) - set(slots):
+        return {"ok": False, "reason": "invalid_grid_manifest_slots", "saved_slots": [], "rejected_slots": list(FLOW_IMAGE_GRID_2X2_SLOTS)}
+    try:
+        with Image.open(raw_path) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            width, height = image.size
+            if width < int(min_width) or height < int(min_height):
+                reason = f"low_resolution:{width}x{height}"
+                updates = {slot: {"status": "rejected", "reason": reason} for slot in FLOW_IMAGE_GRID_2X2_SLOTS}
+                _flow_update_grid_manifest(manifest_path, grid_id, status="fallback_1x1", slot_updates=updates)
+                return {"ok": False, "reason": reason, "size": (width, height), "saved_slots": [],
+                        "rejected_slots": list(FLOW_IMAGE_GRID_2X2_SLOTS)}
+            try:
+                import cv2
+                rgb = np.asarray(image, dtype=np.uint8)
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                # Compute a Canny edge map as an independent confirmation of both
+                # boundaries. The dark-band support test below remains authoritative.
+                edges = cv2.Canny(gray, 45, 130)
+            except Exception:
+                gray = np.asarray(image.convert("L"), dtype=np.uint8)
+                edges = np.zeros_like(gray)
+            vertical = _flow_grid_find_axis_seam(gray, "vertical")
+            horizontal = _flow_grid_find_axis_seam(gray, "horizontal")
+
+            def edge_boundary_support(seam: dict[str, Any] | None, axis: str) -> float:
+                if seam is None or edges.size == 0:
+                    return 0.0
+                start_edge, end_edge = int(seam["start"]), int(seam["end"])
+                if axis == "vertical":
+                    first = edges[:, max(0, start_edge - 3):min(width, start_edge + 3)]
+                    second = edges[:, max(0, end_edge - 3):min(width, end_edge + 3)]
+                    a = (first.max(axis=1) > 0).mean() if first.size else 0.0
+                    b = (second.max(axis=1) > 0).mean() if second.size else 0.0
+                else:
+                    first = edges[max(0, start_edge - 3):min(height, start_edge + 3), :]
+                    second = edges[max(0, end_edge - 3):min(height, end_edge + 3), :]
+                    a = (first.max(axis=0) > 0).mean() if first.size else 0.0
+                    b = (second.max(axis=0) > 0).mean() if second.size else 0.0
+                return float(min(a, b))
+
+            vertical_edge_support = edge_boundary_support(vertical, "vertical")
+            horizontal_edge_support = edge_boundary_support(horizontal, "horizontal")
+            if (
+                not vertical or not horizontal
+                or (vertical_edge_support < 0.28 and float(vertical.get("contrast", 0.0)) < 18.0)
+                or (horizontal_edge_support < 0.28 and float(horizontal.get("contrast", 0.0)) < 18.0)
+            ):
+                reason = "no_valid_2x2_seam"
+                updates = {slot: {"status": "rejected", "reason": reason} for slot in FLOW_IMAGE_GRID_2X2_SLOTS}
+                _flow_update_grid_manifest(manifest_path, grid_id, status="fallback_1x1", slot_updates=updates)
+                return {"ok": False, "reason": reason, "size": (width, height), "saved_slots": [],
+                        "rejected_slots": list(FLOW_IMAGE_GRID_2X2_SLOTS)}
+            x0, x1 = int(vertical["start"]), int(vertical["end"])
+            y0, y1 = int(horizontal["start"]), int(horizontal["end"])
+            # Confirm the two detected separators actually intersect as one cross.
+            cross = gray[max(0, y0 - 2):min(height, y1 + 2), max(0, x0 - 2):min(width, x1 + 2)]
+            if cross.size == 0 or float((cross <= 65).mean()) < 0.70:
+                reason = "no_valid_2x2_seam"
+                updates = {slot: {"status": "rejected", "reason": reason} for slot in FLOW_IMAGE_GRID_2X2_SLOTS}
+                _flow_update_grid_manifest(manifest_path, grid_id, status="fallback_1x1", slot_updates=updates)
+                return {"ok": False, "reason": reason, "size": (width, height), "saved_slots": [],
+                        "rejected_slots": list(FLOW_IMAGE_GRID_2X2_SLOTS)}
+
+            left_end = x0 - int(seam_inset)
+            right_start = x1 + int(seam_inset)
+            top_end = y0 - int(seam_inset)
+            bottom_start = y1 + int(seam_inset)
+            bounds = {
+                "TL": (int(outer_margin), int(outer_margin), left_end, top_end),
+                "TR": (right_start, int(outer_margin), width - int(outer_margin), top_end),
+                "BL": (int(outer_margin), bottom_start, left_end, height - int(outer_margin)),
+                "BR": (right_start, bottom_start, width - int(outer_margin), height - int(outer_margin)),
+            }
+            reference_list = list(reference_paths or [])
+            if not reference_list:
+                reference_list = [Path(value) for slot in slots.values() for value in slot.get("ref_files", [])]
+            candidate_tiles: dict[str, Image.Image] = {}
+            rejected: dict[str, str] = {}
+            dhashes: dict[str, int] = {}
+            for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+                box = bounds[slot]
+                if box[2] <= box[0] or box[3] <= box[1]:
+                    rejected[slot] = "invalid_crop_bounds"
+                    continue
+                tile = image.crop(box).convert("RGB")
+                tile_width, tile_height = tile.size
+                ratio = tile_width / max(1, tile_height)
+                if tile_width < 640 or tile_height < 360:
+                    rejected[slot] = f"tile_too_small:{tile_width}x{tile_height}"
+                    continue
+                if ratio < 1.55 or ratio > 1.98:
+                    rejected[slot] = f"invalid_tile_aspect:{ratio:.3f}"
+                    continue
+                if _flow_image_matches_local_reference(tile, reference_list):
+                    rejected[slot] = "matches_local_reference"
+                    continue
+                # Fit/crop to 16:9 without stretching, then upscale and gently sharpen.
+                tile = ImageOps.fit(
+                    tile, (1920, 1080), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5),
+                ).convert("RGB")
+                tile = tile.filter(ImageFilter.UnsharpMask(radius=1.0, percent=65, threshold=3))
+                candidate_tiles[slot] = tile
+                dhashes[slot] = _flow_grid_dhash(tile)
+
+            # Compare all six possible pairs. Keep the earliest unique panel and route
+            # later duplicate slots back to 1x1; unaffected unique panels are preserved.
+            duplicate_of: dict[str, str] = {}
+            for left_index, left_slot in enumerate(FLOW_IMAGE_GRID_2X2_SLOTS):
+                if left_slot not in candidate_tiles or left_slot in duplicate_of:
+                    continue
+                for right_slot in FLOW_IMAGE_GRID_2X2_SLOTS[left_index + 1:]:
+                    if right_slot not in candidate_tiles or right_slot in duplicate_of:
+                        continue
+                    if _flow_grid_duplicate(
+                        dhashes[left_slot], candidate_tiles[left_slot],
+                        dhashes[right_slot], candidate_tiles[right_slot],
+                    ):
+                        duplicate_of[right_slot] = left_slot
+                        rejected[right_slot] = f"duplicate_panel:{left_slot}"
+
+            saved_slots: list[str] = []
+            slot_updates: dict[str, dict[str, Any]] = {}
+            for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+                if slot in rejected:
+                    slot_updates[slot] = {"status": "fallback_1x1", "reason": rejected[slot]}
+                    continue
+                target = Path(str(slots[slot].get("target_path", "")))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = target.with_name(target.stem + ".grid.tmp.jpg")
+                try:
+                    candidate_tiles[slot].save(
+                        temp_path, format="JPEG", quality=95, subsampling=0, optimize=True,
+                    )
+                    qa_issues = image_quality_issues(temp_path, visual_style_id)
+                    if qa_issues:
+                        temp_path.unlink(missing_ok=True)
+                        rejected[slot] = "image_qa:" + ";".join(qa_issues[:5])
+                        slot_updates[slot] = {"status": "fallback_1x1", "reason": rejected[slot]}
+                        continue
+                    if not temp_path.is_file() or temp_path.stat().st_size < 1024:
+                        raise OSError("tile JPEG is empty or truncated")
+                    with Image.open(temp_path) as verify:
+                        verify.verify()
+                    os.replace(temp_path, target)
+                    saved_slots.append(slot)
+                    slot_updates[slot] = {
+                        "status": "saved", "saved_path": str(target), "output_width": 1920, "output_height": 1080,
+                    }
+                except Exception as exc:
+                    temp_path.unlink(missing_ok=True)
+                    rejected[slot] = f"atomic_save_failed:{str(exc)[:180]}"
+                    slot_updates[slot] = {"status": "fallback_1x1", "reason": rejected[slot]}
+            status = "split_ok" if len(saved_slots) == 4 else ("partial" if saved_slots else "fallback_1x1")
+            _flow_update_grid_manifest(manifest_path, grid_id, status=status, slot_updates=slot_updates)
+            return {
+                "ok": bool(saved_slots), "reason": None if saved_slots else "all_slots_rejected",
+                "size": (width, height),
+                "seam": {"x": (x0, x1), "y": (y0, y1), "center_x": vertical["center"],
+                         "center_y": horizontal["center"], "vertical_edge_support": vertical_edge_support,
+                         "horizontal_edge_support": horizontal_edge_support},
+                "saved_slots": saved_slots,
+                "rejected_slots": [slot for slot in FLOW_IMAGE_GRID_2X2_SLOTS if slot not in saved_slots],
+                "rejected_reasons": rejected,
+            }
+    except Exception as exc:
+        reason = f"split_exception:{str(exc)[:220]}"
+        updates = {slot: {"status": "fallback_1x1", "reason": reason} for slot in FLOW_IMAGE_GRID_2X2_SLOTS}
+        _flow_update_grid_manifest(manifest_path, grid_id, status="fallback_1x1", slot_updates=updates)
+        log.warning("[Image Grid 2x2] Не удалось обработать %s: %s", raw_path, exc)
+        return {"ok": False, "reason": reason, "saved_slots": [],
+                "rejected_slots": list(FLOW_IMAGE_GRID_2X2_SLOTS)}
+
+
 async def _flow_direct_image_fallback_from_card(
         page: Any, target: Any, request_context: Any, final_path: Path, *,
         reference_paths: list[Path] | None = None, wait_seconds: float = 2.5,
@@ -16893,7 +17548,9 @@ class FlowController:
                 if reference_images:
                     # Character and location assets have mutually exclusive prompt semantics.
                     prompt = enforce_flow_video_reference_identity_prompt(prompt, reference_images)
-            prompt = _sanitize_flow_prompt_composition(prompt)
+            prompt = _sanitize_flow_prompt_composition(
+                prompt, allow_grid=(kind == "image" and FLOW_IMAGE_GRID_2X2_MARKER in str(prompt or "")),
+            )
             self._last_effective_prompt = prompt
             attempt += 1
             attempts_for_current_prompt += 1
@@ -28305,6 +28962,7 @@ async def process_project(
         parallel_pool = getattr(manager, "parallel_worker_pool", None)
         if parallel_pool is not None:
             parallel_jobs: list[dict[str, Any]] = []
+            parallel_image_jobs: list[dict[str, Any]] = []
             # Prepare only missing raw video files. Mastering remains in the existing
             # sequential video branch, after these source files have been downloaded.
             for scene_index in video_batch_indices:
@@ -28471,26 +29129,100 @@ async def process_project(
                 generation_prompt = apply_scene_shot_framing_prompt(
                     generation_prompt, scene_prompt_plan, reference_attached=bool(scene_references) and cast_mode != "NONE",
                 )
-                parallel_jobs.append({
+                parallel_image_jobs.append({
                     "key": f"scene-image:{scene_index}", "kind": "image",
                     "prompt": generation_prompt, "target_file": image_target,
                     "reference_images": scene_references, "setting_era_lock": setting_era_lock,
+                    "scene_index": scene_index, "scene_text": str(scene_record.get("text", "") or ""),
+                    "scene_plan": str(scene_prompt_plan or ""),
+                    "scene_description": str(scene_record.get("scene_description", "") or ""),
+                    "cast_mode": cast_mode, "media_type": str(scene_record.get("media_type", "image")),
+                    "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
+                    "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
                 })
+            grid_jobs: list[dict[str, Any]] = []
+            image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
+            grid_manifest_path = state.work_dir / "grid_manifest.json"
+            original_image_jobs_by_key = {str(job["key"]): dict(job) for job in parallel_image_jobs}
+            if parallel_image_jobs:
+                grid_jobs, standalone_image_jobs, image_grid_manifest = build_flow_image_grid_batches(
+                    parallel_image_jobs, state.work_dir, enabled=bool(ENABLE_IMAGE_GRID_2X2),
+                    visual_style_id=project_style,
+                )
+                parallel_jobs.extend(grid_jobs)
+                parallel_jobs.extend(standalone_image_jobs)
             if parallel_jobs:
                 log.info(
-                    "[Parallel Flow] Основной этап: сырая генерация %s недостающих видео и JPG; "
+                    "[Parallel Flow] Основной этап: сырая генерация %s заданий (%s grid 2x2 + %s обычных JPG/видео); "
                     "QA, мастеринг, MiDaS и итоговая склейка остаются последовательными.",
-                    len(parallel_jobs),
+                    len(parallel_jobs), len(grid_jobs), len(standalone_image_jobs) if parallel_image_jobs else 0,
                 )
                 parallel_results = await parallel_pool.generate(parallel_jobs)
+
+                grid_fallback_jobs: list[dict[str, Any]] = []
+                for grid_job in grid_jobs:
+                    grid_id = str(grid_job.get("grid_id", ""))
+                    grid_record = next((
+                        item for item in image_grid_manifest.get("grids", [])
+                        if str(item.get("grid_id")) == grid_id
+                    ), None)
+                    if not grid_record:
+                        continue
+                    grid_result = parallel_results.get(str(grid_job["key"]), {})
+                    split_result = {"ok": False, "reason": "flow_generation_failed", "saved_slots": []}
+                    if grid_result.get("ok") and is_valid_image(Path(str(grid_job["target_file"]))):
+                        split_result = split_and_validate_grid_2x2(
+                            Path(str(grid_job["target_file"])), grid_record,
+                            manifest_path=grid_manifest_path, visual_style_id=project_style,
+                        )
+                        if split_result.get("saved_slots"):
+                            seam = split_result.get("seam") or {}
+                            size = split_result.get("size") or (0, 0)
+                            log.info(
+                                "[Image Grid 2x2] Split OK %s (%sx%s) seam=(x=%s, y=%s) -> saved %s/4 tiles",
+                                grid_id, size[0], size[1], seam.get("center_x", "?"), seam.get("center_y", "?"),
+                                len(split_result.get("saved_slots", [])),
+                            )
+                        grid_reason = str(split_result.get("reason") or "partial_grid_validation")
+                    else:
+                        grid_reason = str(grid_result.get("error") or "flow_generation_failed")[:240]
+                        _flow_update_grid_manifest(
+                            grid_manifest_path, grid_id, status="fallback_1x1",
+                            slot_updates={slot: {"status": "fallback_1x1", "reason": grid_reason}
+                                          for slot in FLOW_IMAGE_GRID_2X2_SLOTS},
+                        )
+                    for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+                        slot_record = grid_record.get("slots", {}).get(slot, {})
+                        scene_index = int(slot_record.get("scene_index", -1))
+                        target_path = Path(str(slot_record.get("target_path", "")))
+                        if scene_index >= 0 and is_valid_image(target_path):
+                            parallel_prefetched_images.add(scene_index)
+                    missing_jobs = make_flow_grid_fallback_jobs(
+                        grid_record, original_image_jobs_by_key, reason=grid_reason,
+                    )
+                    if missing_jobs:
+                        grid_fallback_jobs.extend(missing_jobs)
+                        log.warning(
+                            "[Image Grid 2x2] Fallback 1x1 for %s scene(s) from %s: reason=%s",
+                            len(missing_jobs), grid_id, grid_reason,
+                        )
+
+                # Fallback jobs are explicitly marked from_grid_fallback and are sent
+                # directly to the image queue; they are never fed into the packer again.
+                if grid_fallback_jobs:
+                    fallback_results = await parallel_pool.generate(grid_fallback_jobs)
+                    parallel_results.update(fallback_results)
+
                 for scene_index in image_batch_indices:
+                    image_record = state.data["main_clips"][scene_index]
+                    image_path_for_result = Path(str(image_record.get("image_path", "")))
                     result = parallel_results.get(f"scene-image:{scene_index}", {})
-                    image_path_for_result = Path(str(state.data["main_clips"][scene_index].get("image_path", "")))
-                    if result.get("ok") and is_valid_image(image_path_for_result):
+                    fallback_result = parallel_results.get(f"scene-image:{scene_index}:grid-fallback", {})
+                    if ((result.get("ok") or fallback_result.get("ok")) and is_valid_image(image_path_for_result)):
                         parallel_prefetched_images.add(scene_index)
                 log.info(
                     "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
-                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs),
+                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + len(grid_fallback_jobs),
                 )
 
         while generation_position < len(generation_order):
@@ -30413,7 +31145,9 @@ def infer_initial_language_for_channel(channel_dir: Path) -> str | None:
 # ============================================================================
 
 
-def run_gui(default_parallel_workers: int | None = None) -> None:
+def run_gui(
+        default_parallel_workers: int | None = None, default_image_grid: bool | None = None,
+) -> None:
     log.info("[Pipeline] Version: %s", PIPELINE_VERSION)
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -30546,6 +31280,11 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
     combo_channel.bind("<<ComboboxSelected>>", _apply_saved_style_for_selected_channel, add="+")
 
     intro_default = saved_settings.get("intro_enabled", ENABLE_FLOW_INTRO_DEFAULT)
+    image_grid_default = (
+        bool(default_image_grid) if default_image_grid is not None
+        else bool(saved_settings.get("image_grid_2x2", ENABLE_IMAGE_GRID_2X2))
+    )
+    image_grid_var = tk.BooleanVar(value=image_grid_default)
     intro_var = tk.BooleanVar(value=bool(intro_default))
     callouts_var = tk.BooleanVar(value=bool(saved_settings.get("callouts", False)))
     burn_subtitles_var = tk.BooleanVar(value=bool(saved_settings.get("burn_subtitles", False)))
@@ -30563,6 +31302,10 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
         root,
         text="Вшивать субтитры (Hardsub)",
         variable=burn_subtitles_var,
+    ).pack(pady=(0, 6))
+    ttk.Checkbutton(
+        root, text="Генерировать совместимые scene-image задачи сетками 2×2 (одна генерация на 4 сцены)",
+        variable=image_grid_var,
     ).pack(pady=(0, 10))
 
     ttk.Label(
@@ -30585,6 +31328,7 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
         intro_enabled = intro_var.get()
         callouts_enabled = bool(callouts_var.get())
         burn_subtitles_enabled = bool(burn_subtitles_var.get())
+        image_grid_enabled = bool(image_grid_var.get())
         parallel_workers = normalize_parallel_workers(combo_parallel_workers.get(), default=FLOW_PARALLEL_WORKERS)
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = saved_text_provider
@@ -30601,13 +31345,14 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
             "callouts": callouts_enabled,
             "burn_subtitles": burn_subtitles_enabled,
             "parallel_workers": parallel_workers,
+            "image_grid_2x2": image_grid_enabled,
             "text_provider": text_provider,
             "saved_at": now_iso(),
         })
         log.info(
-            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s callouts=%s burn_subtitles=%s text_provider=%s parallel_workers=%s",
+            "[GUI Settings] Saved: channel=%s narration_language=%s visual_style=%s intro=%s callouts=%s burn_subtitles=%s text_provider=%s parallel_workers=%s image_grid_2x2=%s",
             channel, lang.upper(), visual_style_id, intro_enabled, callouts_enabled, burn_subtitles_enabled,
-            text_provider, parallel_workers,
+            text_provider, parallel_workers, image_grid_enabled,
         )
         root.destroy()
 
@@ -30615,7 +31360,7 @@ def run_gui(default_parallel_workers: int | None = None) -> None:
         asyncio.run(run_pipeline(
             channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
             parallel_workers, callouts_enabled,
-            burn_subtitles=burn_subtitles_enabled,
+            burn_subtitles=burn_subtitles_enabled, image_grid_2x2=image_grid_enabled,
         ))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
@@ -30838,9 +31583,12 @@ async def run_pipeline(
         parallel_workers: int | None = None,
         callouts_enabled: bool = False,
         burn_subtitles: bool = False,
+        image_grid_2x2: bool | None = None,
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED
+    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED, ENABLE_IMAGE_GRID_2X2
     CALLOUTS_GUI_ENABLED = bool(callouts_enabled)
+    if image_grid_2x2 is not None:
+        ENABLE_IMAGE_GRID_2X2 = bool(image_grid_2x2)
     GEMINI_TEXT_STOP_EVENT.clear()
     FLOW_PARALLEL_WORKERS = normalize_parallel_workers(
         parallel_workers if parallel_workers is not None else FLOW_PARALLEL_WORKERS,
@@ -31003,19 +31751,33 @@ async def run_pipeline(
             manager.active_profile_name = None
 
 
-if __name__ == "__main__":
-    # Apply Chrome policies before the GUI starts, including when the controller
-    # later attaches to an already-running profile process. PromotionsEnabled is
-    # dynamically refreshed by Chrome; newly launched profiles also reapply it.
-    configure_chrome_suppress_prompts_policy()
+def build_pipeline_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Flow pipeline")
     parser.add_argument(
         "--parallel-workers", type=normalize_parallel_workers, default=None,
         help="число параллельных raw-prefetch окон Flow (1..4; значения вне диапазона автоматически ограничиваются)",
     )
+    image_grid_group = parser.add_mutually_exclusive_group()
+    image_grid_group.add_argument(
+        "--image-grid", dest="image_grid", action="store_true", default=None,
+        help="включить генерацию совместимых scene-image задач сетками 2x2 (по умолчанию)",
+    )
+    image_grid_group.add_argument(
+        "--no-image-grid", dest="image_grid", action="store_false", default=None,
+        help="отключить grid batching и использовать прежний режим 1x1",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    # Apply Chrome policies before the GUI starts, including when the controller
+    # later attaches to an already-running profile process. PromotionsEnabled is
+    # dynamically refreshed by Chrome; newly launched profiles also reapply it.
+    configure_chrome_suppress_prompts_policy()
+    parser = build_pipeline_argument_parser()
     cli_args, _unknown_args = parser.parse_known_args()
     try:
-        run_gui(default_parallel_workers=cli_args.parallel_workers)
+        run_gui(default_parallel_workers=cli_args.parallel_workers, default_image_grid=cli_args.image_grid)
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")
     except Exception as exc:
