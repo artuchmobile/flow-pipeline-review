@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-14-V88.6.1-IMAGE-GRID-FILTER-COOLDOWN-FIX"
+PIPELINE_VERSION = "2026-12-14-V88.6.3-FLOW-GALLERY-PROMINENT-PERSON-FIX"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -238,6 +238,21 @@ SCENE_PLAN_CLIP_FIDELITY_RULES = (
 # A storyboard batch is never silently completed with local guesswork. Gemini/proxy
 # outages are retried with resource-aware backoff; malformed short answers rotate models
 # and split only missing clip IDs into smaller requests. Exhaustion stops safely.
+SUBJECT_GROUNDING_CONTINUITY_RULES = (
+    "SUBJECT GROUNDING — the current narration is the factual shot list, not merely a theme. "
+    "Literally show every key living subject, human role/person, named animal, physical action/state, "
+    "and concrete object that the CURRENT narration makes visually central. If a mother is crying, "
+    "show the crying mother; if the narration names two goats, a small garden and a mule, show those "
+    "specific animals and that garden; if a basket is empty, its inside must visibly be empty. Never "
+    "replace a narrated living subject with an empty room or unrelated scenery. Do not add subjects "
+    "that the current beat does not mention. Preserve exact quantity, species, negation and condition. "
+    "WORLD CONTINUITY — every shot, including a flashback, must belong to the same story world: preserve "
+    "the setting_context / Setting Era Lock's country, region, historical era, architecture, materials, "
+    "palette, lighting logic and selected visual style. A flashback may show an earlier occupied/intact "
+    "state or a different story location in that same world; do not force the present-day empty, ruined "
+    "or abandoned state onto a narrated past event, and do not substitute a generic stock farm or another world."
+)
+
 SCENE_PLAN_MAX_API_ATTEMPTS = 12
 SCENE_PLAN_RETRY_BASE_SECONDS = 15.0
 SCENE_PLAN_RETRY_MAX_BACKOFF_SECONDS = 180.0
@@ -7439,30 +7454,66 @@ def _protagonist_fallback_suppression_reason(
     return ""
 
 
+def _animal_reference_species_family(entry: dict[str, Any]) -> str:
+    """Return a specific animal family from structured bible identity fields."""
+    primary = " ".join(str(entry.get(key, "") or "") for key in ("species", "type")).casefold()
+    secondary = " ".join(str(entry.get(key, "") or "") for key in (
+        "id", "character_id", "canonical_id", "kind", "name", "description", "visual_description",
+        "narrative_role", "role",
+    )).casefold()
+    candidates = (
+        ("donkey", r"donkey|ос[её]л|ослик"),
+        ("mule", r"mule|мул"),
+        ("horse", r"horse|лошад|кон[её]"),
+        ("dog", r"dog|puppy|собак|п[её]с|щен"),
+        ("cat", r"cat|kitten|кошк|кот"),
+        ("goat", r"goat|коз"),
+    )
+    for family, pattern in candidates:
+        if primary.strip() and re.search(pattern, primary, re.I):
+            return family
+    for family, pattern in candidates:
+        if re.search(pattern, secondary, re.I):
+            return family
+    return ""
+
+
 def _should_attach_animal_reference(
         animal_entry: dict[str, Any], scene_text: str, animal_entries: list[dict[str, Any]],
         *, flashback: bool = False,
 ) -> bool:
-    """Do not carry a present-day animal etalon into a flashback based on species alone."""
+    """Attach an animal etalon only when its name or unique matching species is in scene-local evidence."""
     pool = [entry for entry in animal_entries if isinstance(entry, dict)]
-    if _scene_character_is_explicitly_visible(animal_entry, str(scene_text or ""), pool):
-        return True
-    if flashback:
+    evidence = re.sub(r"\s+", " ", str(scene_text or "")).strip()
+    if not evidence:
         return False
-    species_fields = ("kind", "type", "species", "description", "visual_description")
-    species_text = " ".join(str(animal_entry.get(key, "") or "") for key in species_fields).casefold()
-    # Preserve the original non-flashback species-only reference shortcut exactly.
-    species_markers = [token for token in ("donkey", "horse", "dog", "осел", "лошад", "собак")
-                       if token in species_text]
-    combined = str(scene_text or "").casefold()
-    return any(
-        token in combined
-        and sum(
-            1 for candidate in pool
-            if token in " ".join(str(candidate.get(key, "") or "") for key in species_fields).casefold()
-        ) == 1
-        for token in species_markers
+
+    # A comparison is not a visible subject; remove the figurative clause before name/species matching.
+    evidence = re.sub(
+        r"(?i)(?<![\w])(?:like|as|словно|будто|как)\s+(?:(?:a|an|the)\s+)?[^,;.!?:\n]+",
+        " ", evidence,
     )
+    if not evidence.strip():
+        return False
+    if _scene_character_is_explicitly_visible(animal_entry, evidence, pool):
+        return True
+
+    family = _animal_reference_species_family(animal_entry)
+    if not family:
+        return False
+    # A species word cannot identify one particular companion if the bible has multiple animals of that species.
+    same_species_entries = [entry for entry in pool if _animal_reference_species_family(entry) == family]
+    if len(same_species_entries) != 1:
+        return False
+    species_patterns = {
+        "donkey": r"(?:donkey|ос[её]л\w*|ослик\w*)",
+        "mule": r"(?:mule|мул\w*)",
+        "horse": r"(?:horse|лошад\w*|кон[её]\w*)",
+        "dog": r"(?:dog|puppy|собак\w*|п[её]с\w*|щен\w*)",
+        "cat": r"(?:cat|kitten|кошк\w*|кот\w*)",
+        "goat": r"(?:goat|коз\w*)",
+    }
+    return bool(re.search(species_patterns[family], evidence, re.I))
 
 
 def references_for_scene(
@@ -7470,6 +7521,7 @@ def references_for_scene(
         location_bible: dict[str, Any] | None = None,
         scene_index: int | None = None,
         scene_narration: str = "",
+        scene_description: str = "",
 ) -> list[Path]:
     """Resolve explicit CAST modes without leaking unrelated character references."""
     cast_mode = _scene_cast_mode(*context_texts)
@@ -7478,20 +7530,24 @@ def references_for_scene(
         return []
     if cast_mode == "NONE":
         combined = _scene_reference_subject_text(*context_texts, scene_narration)
-        flashback_scope = scene_location_scope(*context_texts, scene_narration)
+        # The full prompt contains generic anti-simile instructions (e.g. "donkey",
+        # "horse") and must never authorize an animal etalon. Use only the current
+        # narration and the current scene's concrete storyboard description.
+        animal_evidence = " ".join((str(scene_narration or ""), str(scene_description or "")))
         pool = [entry for entry in entries if isinstance(entry, dict)]
         animal_entries = [
             entry for entry in pool
             if str(entry.get("kind", "")).casefold() == "animal"
+            or _animal_reference_species_family(entry) in {"donkey", "mule", "horse", "dog", "cat", "goat"}
             or any(token in " ".join(str(entry.get(key, "") or "") for key in
-                                      ("kind", "type", "species", "narrative_role", "role")).casefold()
+                                      ("kind", "type", "species", "narrative_role", "role", "id", "character_id" )).casefold()
                    for token in ("donkey", "horse", "dog", "animal", "осел", "лошад", "собак"))
         ]
         for animal in animal_entries:
-            # In a flashback only this animal's own name/alias can authorize its etalon;
-            # the unique-species shortcut is safe only in the present-day storyline.
+            # Strictly scene-local evidence prevents a generic Flow prompt rule from
+            # attaching an unrelated donkey/dog etalon to every CAST=NONE shot.
             reference_relevant = _should_attach_animal_reference(
-                animal, combined, animal_entries, flashback=(flashback_scope == "FLASHBACK"),
+                animal, animal_evidence, animal_entries,
             )
             if reference_relevant:
                 raw_animal_path = str(animal.get("reference_image_path", "") or "").strip()
@@ -8846,6 +8902,67 @@ Example shape:
     return fallback
 
 
+def _scene_has_explicit_human_subject_and_visible_action(
+        narration: str, scene_description: str = "",
+        character_bible: dict[str, Any] | None = None,
+) -> bool:
+    """Detect a human role/name tied to a concrete visible action, state, or presence cue."""
+    raw_current = " ".join((str(narration or ""), str(scene_description or "")))
+    current = _normalize_character_match_text(raw_current).casefold()
+    if not current.strip():
+        return False
+
+    # Exclude well-known personified concepts so a literary metaphor does not create a cast member.
+    metaphor_patterns = (
+        r"(?<![\w])mother\s+(?:earth|nature|land)(?![\w])",
+        r"(?<![\w])mother\s+of\s+(?:all|nature|earth|invention|civilization)(?![\w])",
+        r"(?<![\w])(?:мать[- ]земля|матушка[- ]земля|мать\s+природы|матерь\s+земли)(?![\w])",
+    )
+    for pattern in metaphor_patterns:
+        current = re.sub(pattern, " ", current, flags=re.IGNORECASE)
+
+    human_role = re.compile(
+        r"(?<![\w])(?:mother|mom|mum|father|dad|husband|wife|son|daughter|brother|sister|"
+        r"boy|girl|child|woman|man|old\s+man|old\s+woman|doctor|judge|police(?:\s+officer)?|"
+        r"officer|detective|investigator|neighbor|neighbour|friend|girlfriend|boyfriend|"
+        r"мать|матер\w*|мам\w*|отец|отц\w*|пап\w*|муж\w*|жен\w*|сын|сынов\w*|"
+        r"дочер\w*|брат\w*|сестр\w*|мальчик\w*|девочк\w*|реб[её]нок|дет\w*|"
+        r"женщин\w*|мужчин\w*|старик\w*|старух\w*|врач\w*|судь[яе]\w*|"
+        r"полицейск\w*|следователь\w*|сосед\w*|подруг\w*|друг\w*|медсестр\w*|учител\w*)"
+        r"(?![\w])", re.IGNORECASE,
+    )
+    named_human = False
+    entries = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict) or str(entry.get("kind", "human")).casefold() == "animal":
+                continue
+            if _text_mentions_character(current, entry):
+                named_human = True
+                break
+    if not human_role.search(current) and not named_human:
+        return False
+
+    # A role mention alone is insufficient. Require an observable action, condition, or physical presence.
+    visible_cue = re.compile(
+        r"(?<![\w])(?:cry(?:ing)?|cries|cried|weep(?:ing|s|t)|sob(?:bing|s|bed)|mourning|grieving|"
+        r"sleep(?:ing|s|t)?|sitting|sits?|seated|stands?|standing|lying|lies|wait(?:ing|s|ed)?|"
+        r"watch(?:ing|es|ed)?|look(?:ing|s|ed)?|walk(?:ing|s|ed)?|run(?:ning|s|ran)?|"
+        r"enter(?:ing|s|ed)?|leave(?:s|d|ing)?|speak(?:ing|s|spoke)?|talk(?:ing|s|ed)?|"
+        r"whisper(?:ing|s|ed)?|shout(?:ing|s|ed)?|smil(?:ing|es|ed)|hug(?:ging|s|ged)?|"
+        r"hold(?:ing|s|s)?|kneel(?:ing|s|ed)?|praying|working|carrying|dancing|"
+        r"present|appears?|is\s+(?:in|at|inside|near|beside|by)|was\s+(?:in|at|inside|near|beside|by)|"
+        r"are\s+(?:in|at|inside|near|beside|by)|were\s+(?:in|at|inside|near|beside|by)|"
+        r"плач\w*|рыда\w*|всхлип\w*|гор\w*|скорб\w*|сп\w*|сид\w*|сто\w*|леж\w*|"
+        r"жд\w*|смотр\w*|гляд\w*|ид[её]т|ш[её]л|шла|вош[её]л\w*|вошла|выш[её]л\w*|вышла|"
+        r"говор\w*|сказ\w*|шепта\w*|крич\w*|улыба\w*|обнима\w*|держ\w*|мол\w*|"
+        r"заснул\w*|спит|проснул\w*|находит\w*|присутству\w*|был\w*|была|были|"
+        r"стоит\s+(?:перед|рядом|у|в)|сидит\s+(?:рядом|у|в)|находится|рядом\s+с)"
+        r"(?![\w])", re.IGNORECASE,
+    )
+    return bool(visible_cue.search(current))
+
+
 def _scene_requires_visible_person(text: str, context_before: str = "", context_after: str = "",
                                    character_bible: dict[str, Any] | None = None) -> bool:
     """High-confidence cue that a scene contains a person acting or speaking.
@@ -9317,14 +9434,25 @@ def _strip_scene_plan_metadata(text: Any) -> str:
     return re.sub(r"^[\s|;:-]+|[\s|;:-]+$", "", re.sub(r"\s+", " ", value)).strip()
 
 
+def _has_explicit_past_memory_cue(*texts: str) -> bool:
+    """Recognize explicit Russian/English memory/backstory cues in the current narration."""
+    value = unicodedata.normalize("NFKC", " ".join(str(item or "") for item in texts)).casefold()
+    return bool(re.search(
+        r"(?<![\w])(?:когда-то|некогда|раньше|прежде|в прошлом|годы назад|много лет назад|"
+        r"в детстве|однажды|used\s+to|years?\s+ago|back\s+then|once\s+they\s+had|"
+        r"once\s+they\s+owned|in\s+the\s+past)(?![\w])",
+        value, flags=re.IGNORECASE,
+    ))
+
+
 def infer_location_scope(*texts: str) -> str:
     """Conservative multilingual scope fallback when the storyboard model omits the field."""
     value = " ".join(str(item or "") for item in texts)
     folded = unicodedata.normalize("NFKC", value).casefold()
     flashback = re.search(
-        r"\b(?:flashback|years? earlier|months? earlier|days? earlier|long before|back when|remembered|"
+        r"\b(?:flashback|years? earlier|months? earlier|days? earlier|long before|back when|remembered|used to|once they had|once they owned|"
         r"in his childhood|in her childhood|once lived|meanwhile|elsewhere|in another (?:city|town|village|place)|"
-        r"раньше|прежде|в прошлом|вспоминал\w*|вспомнил\w*|вспомнила\w*|воспоминан\w*|"
+        r"когда-то|некогда|однажды|раньше|прежде|в прошлом|вспоминал\w*|вспомнил\w*|вспомнила\w*|воспоминан\w*|"
         r"за несколько лет до|годами раньше|много лет назад|в детстве|когда ему было|когда ей было|"
         r"дома, до|прощан\w* дома|на ферме|из родного дома|в тылу|на складе|склады в тылу|"
         r"в другом городе|в другой деревне|тем временем|параллельно|"
@@ -9337,13 +9465,13 @@ def infer_location_scope(*texts: str) -> str:
     )
     expanded_flashback = re.search(
         r"\b(?:"
-        r"\d+\s*(?:months?|years?|weeks?|days?)\s+ago|(?:months?|years?|weeks?|days?)\s+ago|"
+        r"\d+\s*(?:months?|years?|weeks?|days?)\s+ago|(?:months?|years?|weeks?|days?)\s+ago|used\s+to|once\s+they\s+had|once\s+they\s+owned|"
         r"last\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s+(?:morning|afternoon|evening|night))?|"
         r"previous\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
         r"on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:morning|afternoon|evening|night)|"
         r"back\s+in\s+(?:19|18|17|20)\d{2}|back\s+at\s+(?:the\s+)?(?:auction|farm|ranch|depot)|"
         r"returned?\s+from|came\s+back\s+from|left\s+.{0,35}\s+behind|previously|before\s+that|earlier\s+that\s+day|"
-        r"месяц\w*\s+назад|лет\s+назад|год\w*\s+назад|недел\w*\s+назад|дн\w*\s+назад|"
+        r"когда-то|некогда|однажды|месяц\w*\s+назад|лет\s+назад|год\w*\s+назад|недел\w*\s+назад|дн\w*\s+назад|"
         r"в\s+прошл\w*\s+(?:понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)|"
         r"в\s+(?:понедельник\w*|вторник\w*|сред\w|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)\s+(?:утром|днём|днем|вечером|ночью)|"
         r"вернул\w*\s+из|вернулась\s+из|вернулся\s+из|оставив\s+за\s+спиной|оставил\w*\s+за\s+спиной|"
@@ -9716,6 +9844,7 @@ You are a precise storyboard director creating one visual plan per narration cli
 SETTING ERA LOCK — applies to every clip: {setting_era_lock or "Use only the era, region, clothing and environment explicitly established by the narration; invent no date or location."}
 LOCATION BIBLE — match recurring places using canonical IDs and short aliases, including generic descriptions: {json.dumps((location_bible or {}).get("locations", [])[:2], ensure_ascii=False)[:2600]}
 {SETTING_ERA_PROMPT_RULES}
+{SUBJECT_GROUNDING_CONTINUITY_RULES}
 NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
 {SCENE_PLAN_CLIP_FIDELITY_RULES}
 For each clip, describe the actual event, people, objects and setting that best match the CURRENT NARRATION. The image must illustrate what the narrator is saying, not just the general theme. Resolve figurative animal comparisons (e.g. “like a bird of prey”, “like a predator”, “как хищная птица”, “словно ворон”) only through real-subject lighting, natural shadows, facial expression and atmosphere; never materialize an animal, silhouette, shadow-creature, wall drawing, mural, stencil, emblem or decoration from a simile. Lock each recurring character to a concrete numeric age/range and age-appropriate build; preserve exact animal species and permanent markings; preserve negation/empty states, stated time of day and environmental materials and technology actually established by general_context. Never render a shaded face as a solid black mask. Direct audience-meta lines (greetings, viewer/commenter/city mentions, "if you're new here", stay/subscribe requests) should use CAST=NONE with an atmospheric environmental/detail cutaway, not a host portrait.
@@ -9918,18 +10047,23 @@ CLIPS:
                     "[Scene Plan] Clip %s: audience-meta narration -> CAST=NONE environmental cutaway.",
                     clip_number,
                 )
-            elif (mode == "NONE" and not empty_character_bible
-                  and _scene_requires_visible_person(current, "", "", character_bible)
-                  and not _is_descriptive_environment_scene(current, character_bible)):
-                corrected_mode = _infer_scene_cast_mode(current, "", "", character_bible)
-                log.warning(
-                    "[Scene Plan] Clip %s: selected LLM chose CAST=NONE despite narrated action/dialogue; changing to CAST=%s.",
-                    clip_number, corrected_mode,
+            elif (mode == "NONE" and _scene_has_explicit_human_subject_and_visible_action(
+                    current, description, character_bible)):
+                mode = "SUPPORTING"
+                log.info(
+                    "[Scene Plan] Clip %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated human subject detected)",
+                    clip_number,
                 )
-                mode = corrected_mode
+                # Preserve the established SUPPORTING -> BOTH rule only when the
+                # protagonist is explicitly named in this same narrated beat.
+                mode = upgrade_supporting_cast_if_protagonist_present(
+                    mode, current, description, character_bible, clip_number,
+                )
+                narrated_subject_evidence = re.sub(r"\s+", " ", current).strip()[:260]
                 description = (
-                        "show the actual person or people performing the action or dialogue in this exact narration beat; "
-                        + description
+                    "SHOW THE NARRATED HUMAN SUBJECT, not an empty-room substitute. Depict this exact person and beat: "
+                    f"{narrated_subject_evidence}. The person must be visibly present and performing the stated action/emotion; "
+                    + description
                 )
             # Extract optional structured metadata from Gemini; old/missing fields use
             # deterministic multilingual fallbacks based on the exact current beat.
@@ -9938,6 +10072,11 @@ CLIPS:
             inferred_scope = infer_location_scope(current, scope_evidence)
             if inferred_scope == "FLASHBACK":
                 location_scope = "FLASHBACK"
+                if _has_explicit_past_memory_cue(current) and str(raw_scope or "").strip().upper() != "FLASHBACK":
+                    log.info(
+                        "[Scene Plan] Clip %s: upgraded location_scope -> FLASHBACK (past memory cue)",
+                        clip_number,
+                    )
             elif raw_scope and str(raw_scope).strip().upper() in LOCATION_SCOPE_VALUES:
                 location_scope = normalize_location_scope(raw_scope)
             else:
@@ -9967,6 +10106,14 @@ CLIPS:
             )
             if scene_location_lock:
                 description += f" LOCATION CONTINUITY: {scene_location_lock}"
+            elif location_scope == "FLASHBACK":
+                narrated_flashback_evidence = re.sub(r"\s+", " ", current).strip()[:360]
+                description += (
+                    f" FLASHBACK NARRATED SUBJECTS/ACTION (must depict literally): {narrated_flashback_evidence}. "
+                    "FLASHBACK WORLD CONTINUITY: preserve the story's established country, region, historical era, "
+                    "architecture/material language, palette and visual style, but depict the earlier narrated state "
+                    "rather than copying the present-day room's empty/ruined condition; do not invent an unrelated farm."
+                )
             plans[global_index] = _format_scene_plan_entry({
                 "cast": mode, "location": location_id, "scope": location_scope,
                 "framing": shot_framing, "crowd_bg": crowd_bg, "description": description,
@@ -10050,6 +10197,8 @@ SETTING ERA LOCK:
 
 SHOT PLAN:
 {plan_entry}
+{SUBJECT_GROUNDING_CONTINUITY_RULES}
+FLASHBACK WORLD LOCK: when SHOT PLAN contains LOCATION_SCOPE=FLASHBACK, preserve the established story country/region, era, architecture, materials, palette and visual style, but depict the earlier narrated state and its actual subjects. Do not force the present-day empty/ruined room condition onto the past scene or substitute an unrelated stock farm.
 
 TEXT BEFORE:
 {ctx_before[:700]}
@@ -10201,6 +10350,7 @@ SETTING:
 SETTING ERA LOCK:
 {setting_era_lock or build_setting_era_lock(general_context, segment_text)}
 {SETTING_ERA_PROMPT_RULES}
+{SUBJECT_GROUNDING_CONTINUITY_RULES}
 
 SHOT PLAN:
 {plan_entry}
@@ -10224,6 +10374,7 @@ RULES:
 - ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, “like a bird of prey”, “like a predator”, “like a shadow creature”, “как хищная птица”, “как зверь” and “словно ворон” only as lighting, natural shadows, expression, posture or atmosphere. Never create the comparison animal as a literal animal, animal silhouette, projected shadow, wall mural, drawing, painting, stencil, emblem, carving, decoration or symbol unless the narration explicitly states it exists.
 - FACE-SHADOW FAILURE PREVENTION: a hat brim or hood may create a soft natural half-shadow, but keep the eye sockets, nose, cheeks, mouth, jaw and chin readable with reflected ambient detail. No featureless black oval, opaque black patch, pitch-black face fill or black void unless the story explicitly requires the face to be wholly concealed.
 - ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
+- FLASHBACK WORLD LOCK: when SHOT PLAN contains LOCATION_SCOPE=FLASHBACK, preserve the story country/region, historical era, architectural language, material palette and visual style from SETTING / SETTING ERA / LOCATION BIBLE, but depict the earlier state and the actual past event named in CURRENT SEGMENT. Do not force the present-day empty, ruined or abandoned room condition onto the flashback; show narrated animals, yard, garden, people or activity in that same story world, not a generic unrelated stock location.
 - AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
 - Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; change it only when the CURRENT narration explicitly describes a wardrobe/equipment change. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
 - Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
@@ -10469,11 +10620,15 @@ def _normalize_flow_policy_text(text: str) -> str:
 FLOW_CELEBRITY_POLICY_MARKERS = (
     # Russian Flow wording, normalized through _normalize_flow_policy_text.
     "известных людей", "известные люди", "известного человека", "известным человеком",
+    "известную личность", "известное лицо", "публичную личность", "узнаваемого человека",
     "знаменитост", "публичных лиц", "публичное лицо", "реальных людей", "реального человека",
     "сходство с реальным", "похож на реального", "изображения известных людей",
-    # English UI wording.
-    "prominent people", "public figure", "public figures", "celebrities", "celebrity",
-    "real people", "real person", "identifiable person", "identifiable people", "likeness",
+    # English UI wording, including the new singular Flow result card.
+    "this result was blocked because it may include a prominent person",
+    "blocked because it may include a prominent person", "may include a prominent person",
+    "prominent person", "prominent people", "public figure", "public figures", "celebrities", "celebrity",
+    "real people", "real person", "identifiable person", "identifiable people",
+    "likeness of a real person", "likeness",
 )
 
 
@@ -11047,6 +11202,25 @@ def detect_new_flow_policy_refusal(current_text: str, baseline_text: str = "") -
         "this request might violate our policy",
         "this generation may violate our policies",
         "this generation may violate our policy",
+        "prominent person",
+        "may include a prominent person",
+        "public figure",
+        "real person",
+        "identifiable person",
+        "likeness of a real person",
+        "известного человека",
+        "известную личность",
+        "публичную личность",
+        "узнаваемого человека",
+        "известное лицо",
+        # New Flow gallery result cards may only show a blocked/refund notice.
+        "this result was blocked",
+        "send feedback if you think this may be an error",
+        "credits for this generation will be refunded",
+        "your credits will be refunded",
+        "generation failed",
+        "бонусы за эту генерацию будут возвращены",
+        "результат заблокирован",
         "похоже этот запрос может нарушать наши правила",
         "этот запрос может нарушать наши правила",
         "этот промпт может нарушать наши правила",
@@ -11085,6 +11259,69 @@ def detect_new_flow_policy_refusal(current_text: str, baseline_text: str = "") -
         if all(part in current for part in combo) and not all(part in baseline for part in combo):
             return "localized policy refusal: " + " + ".join(combo)
     return None
+
+
+def classify_flow_policy_card_text(text: str) -> dict[str, str] | None:
+    """Classify one newly rendered Flow error card, prioritizing prominent-person refusals."""
+    value = str(text or "").strip()
+    if not value:
+        return None
+    celebrity_marker = detect_new_flow_celebrity_policy_refusal(value, "")
+    if celebrity_marker:
+        return {"type": "celebrity_policy", "marker": celebrity_marker, "text": value}
+    content_marker = detect_new_flow_policy_refusal(value, "")
+    if content_marker:
+        return {"type": "content_policy", "marker": content_marker, "text": value}
+    return None
+
+
+def _flow_policy_snapshot_signature(value: str) -> str:
+    normalized = _normalize_flow_policy_text(value)
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest() if normalized else ""
+
+
+def detect_new_flow_policy_card_snapshot(
+        current_state: dict[str, Any] | None, baseline_state: dict[str, Any] | None,
+) -> dict[str, str] | None:
+    """Return a newly added blocked-result card using per-card signatures plus clean page-text deltas."""
+    current_state = current_state or {}
+    baseline_state = baseline_state or {}
+    cards_comparable = bool(current_state.get("cards_available", "cards" in current_state)) and bool(
+        baseline_state.get("cards_available", "cards" in baseline_state)
+    )
+    if cards_comparable:
+        baseline_counts: dict[str, int] = {}
+        for raw in baseline_state.get("cards", []) or []:
+            signature = _flow_policy_snapshot_signature(str(raw or ""))
+            if signature:
+                baseline_counts[signature] = baseline_counts.get(signature, 0) + 1
+        seen_counts: dict[str, int] = {}
+        for raw in current_state.get("cards", []) or []:
+            card_text = str(raw or "").strip()
+            signature = _flow_policy_snapshot_signature(card_text)
+            if not signature:
+                continue
+            seen_counts[signature] = seen_counts.get(signature, 0) + 1
+            if seen_counts[signature] > baseline_counts.get(signature, 0):
+                classified = classify_flow_policy_card_text(card_text)
+                if classified:
+                    return classified
+    current_body = str(current_state.get("body", "") or "")
+    baseline_body = str(baseline_state.get("body", "") or "")
+    marker = detect_new_flow_policy_refusal(current_body, baseline_body)
+    if marker:
+        celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body)
+        return {
+            "type": "celebrity_policy" if celebrity else "content_policy",
+            "marker": celebrity or marker,
+            "text": current_body,
+        }
+    return None
+
+
+def _flow_policy_log_excerpt(value: str, limit: int = 420) -> str:
+    compact = re.sub(r"\s+", " ", str(value or "")).strip()
+    return compact[:max(80, int(limit))] + ("…" if len(compact) > limit else "")
 
 
 class FlowPolicyBlockError(RuntimeError):
@@ -13414,6 +13651,7 @@ def _flow_image_matches_local_reference(image: Image.Image, reference_paths: lis
 
 FLOW_IMAGE_GRID_2X2_MARKER = "[FLOW IMAGE GRID 2X2]"
 FLOW_IMAGE_GRID_2X2_SLOTS = ("TL", "TR", "BL", "BR")
+FLOW_IMAGE_GRID_MANIFEST_LOCK = threading.RLock()
 FLOW_IMAGE_GRID_TEXT_MARKERS = re.compile(
     r"\b(?:readable\s+text|written\s+text|printed\s+text|handwritten\s+(?:note|letter)|"
     r"documents?|letters?|newspapers?|receipts?|contracts?|calendars?|"
@@ -13659,6 +13897,8 @@ def build_flow_image_grid_batches(
             "setting_era_lock": str(group[0].get("setting_era_lock", "") or ""),
             "grid_id": grid_id,
             "grid_slots": slots,
+            "grid_manifest_record": copy.deepcopy(grid_record),
+            "grid_source_jobs": [dict(item) for item in group],
             "is_grid_job": True,
         })
 
@@ -13847,22 +14087,25 @@ def _flow_update_grid_manifest(
     if not manifest_path:
         return
     path = Path(manifest_path)
-    try:
-        document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"version": 1, "grids": []}
-        grids = document.get("grids", []) if isinstance(document, dict) else []
-        for grid in grids:
-            if str(grid.get("grid_id")) != str(grid_id):
-                continue
-            if status is not None:
-                grid["status"] = status
-            for slot, values in (slot_updates or {}).items():
-                if slot in grid.get("slots", {}):
-                    grid["slots"][slot].update(values)
-            grid["updated_at"] = now_iso()
-            break
-        atomic_write_json(path, document)
-    except Exception as exc:
-        log.warning("[Image Grid 2x2] Не удалось обновить grid_manifest.json для %s: %s", grid_id, exc)
+    # Several W1..W4 workers may finish grids at nearly the same time. Serialize
+    # read-modify-atomic-write so one worker cannot overwrite another's slot status.
+    with FLOW_IMAGE_GRID_MANIFEST_LOCK:
+        try:
+            document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"version": 1, "grids": []}
+            grids = document.get("grids", []) if isinstance(document, dict) else []
+            for grid in grids:
+                if str(grid.get("grid_id")) != str(grid_id):
+                    continue
+                if status is not None:
+                    grid["status"] = status
+                for slot, values in (slot_updates or {}).items():
+                    if slot in grid.get("slots", {}):
+                        grid["slots"][slot].update(values)
+                grid["updated_at"] = now_iso()
+                break
+            atomic_write_json(path, document)
+        except Exception as exc:
+            log.warning("[Image Grid 2x2] Не удалось обновить grid_manifest.json для %s: %s", grid_id, exc)
 
 
 def split_and_validate_grid_2x2(
@@ -14515,6 +14758,82 @@ class FlowController:
         except Exception:
             return ""
 
+    async def snapshot_flow_error_ui_state(self) -> dict[str, Any]:
+        """Capture gallery policy-card signatures and short Agent Error badges, excluding prompt input/echo."""
+        if self.page is None or self.page.is_closed():
+            return {"body": "", "cards": [], "cards_available": False, "chat_badge_count": 0, "chat_badges": []}
+        try:
+            state = await self.page.evaluate(r"""() => {
+                const visible = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const excluded = (el) => !!el.closest(
+                    'input,textarea,select,[contenteditable="true"],[role="textbox"],.ProseMirror,' +
+                    '[data-message-author-role="user"],[data-testid*="user-message" i],' +
+                    '[class*="user-message" i],[class*="user-prompt" i]'
+                );
+                const marker = /(prominent\s+person|prominent\s+people|public\s+figure|real\s+person|identifiable\s+person|likeness|this\s+result\s+was\s+blocked|send\s+feedback\s+if\s+you\s+think\s+this\s+may\s+be\s+an\s+error|credits?.{0,80}refunded|generation\s+failed|бонусы\s+за\s+эту\s+генерацию\s+будут\s+возвращены|результат\s+заблокирован|известного\s+человека|известную\s+личность|публичную\s+личность|узнаваемого\s+человека|известное\s+лицо)/i;
+                const bodyClone = document.body.cloneNode(true);
+                bodyClone.querySelectorAll(
+                    'input,textarea,select,[contenteditable="true"],[role="textbox"],.ProseMirror,' +
+                    '[data-message-author-role="user"],[data-testid*="user-message" i],' +
+                    '[class*="user-message" i],[class*="user-prompt" i],script,style,noscript'
+                ).forEach(el => el.remove());
+                const body = String(bodyClone.innerText || bodyClone.textContent || '').trim();
+
+                const cardTexts = [];
+                const nodes = Array.from(document.querySelectorAll(
+                    'div,article,section,li,[role="alert"],[aria-live],[role="listitem"]'
+                ));
+                for (const el of nodes.slice(0, 6000)) {
+                    if (!visible(el) || excluded(el)) continue;
+                    const text = String(el.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (text.length < 35 || text.length > 2200 || !marker.test(text)) continue;
+                    cardTexts.push(text);
+                }
+                cardTexts.sort((a, b) => a.length - b.length);
+                const cards = [];
+                const seen = new Set();
+                for (const text of cardTexts) {
+                    const key = text.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
+                    if (seen.has(key)) continue;
+                    // A larger parent containing an already captured card is not a distinct card.
+                    if (cards.some(existing => key.includes(existing.toLocaleLowerCase()))) continue;
+                    seen.add(key);
+                    cards.push(text);
+                    if (cards.length >= 30) break;
+                }
+
+                const badges = [];
+                const badgeNodes = Array.from(document.querySelectorAll('span,div,p,[role="alert"],[aria-label]'));
+                for (const el of badgeNodes) {
+                    if (!visible(el) || excluded(el)) continue;
+                    const text = String(el.innerText || el.getAttribute('aria-label') || '')
+                        .replace(/[⚠️!]/g, '').replace(/\s+/g, ' ').trim();
+                    if (!/^(ошибка|error)$/i.test(text)) continue;
+                    const context = el.closest(
+                        '[aria-label*="agent" i],[aria-label*="chat" i],[data-testid*="chat" i],' +
+                        '[class*="agent" i],[class*="chat" i],[class*="thread" i],[class*="message" i]'
+                    );
+                    // Standalone warning badges are unique UI tokens even when Flow changes its CSS classes.
+                    if (context || text) badges.push(text);
+                }
+                return {body, cards, chat_badges: badges, chat_badge_count: badges.length};
+            }""")
+            if isinstance(state, dict):
+                return {
+                    "body": str(state.get("body", "") or ""),
+                    "cards": [str(v) for v in (state.get("cards", []) or [])],
+                    "cards_available": True,
+                    "chat_badges": [str(v) for v in (state.get("chat_badges", []) or [])],
+                    "chat_badge_count": int(state.get("chat_badge_count", 0) or 0),
+                }
+        except Exception as exc:
+            log.debug("[Flow Policy] Не удалось снять структурный baseline ошибок UI: %s", str(exc)[:160])
+        return {"body": await self.body_text(), "cards": [], "cards_available": False, "chat_badges": [], "chat_badge_count": 0}
+
     async def _dismiss_flow_cookie_consent(self, stage: str = "Flow page") -> bool:
         """Dismiss a post-cookie-reset consent dialog without accepting optional tracking.
 
@@ -15114,6 +15433,8 @@ class FlowController:
             kind: str,
             allow_audio_failure_if_media_found: bool = False,
             media_found: bool = False,
+            baseline_error_state: dict[str, Any] | None = None,
+            old_media_sources: set[str] | None = None,
     ) -> None:
         """Detect new Flow errors; optionally keep trying download for a known video result.
 
@@ -15151,9 +15472,91 @@ class FlowController:
                     f"выдержана пауза {FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS:.0f}s. Повторяю текущий prompt."
                 )
 
-        policy_marker = detect_new_flow_policy_refusal(current_raw, baseline_body)
+        # New Flow builds render a dark error card in the left gallery while the Agent
+        # chat tail can remain the old successful "generation has started" message.
+        # Compare card signatures/body deltas with the snapshot taken immediately before Enter.
+        current_error_state = await self.snapshot_flow_error_ui_state()
+        baseline_state = baseline_error_state or {"body": baseline_body, "cards": None, "cards_available": False, "chat_badge_count": 0}
+        new_policy_card = detect_new_flow_policy_card_snapshot(current_error_state, baseline_state)
+        if new_policy_card:
+            reason = str(new_policy_card.get("type") or "content_policy")
+            excerpt = _flow_policy_log_excerpt(new_policy_card.get("text", ""))
+            marker = str(new_policy_card.get("marker") or reason)
+            log.warning(
+                "[Flow Policy] Обнаружена новая карточка блокировки в галерее (%s): %s",
+                reason, excerpt,
+            )
+            raise FlowGenerationRejectedError(
+                f"Flow displayed a new blocked-result card ({reason}): {excerpt}",
+                is_celebrity_policy=(reason == "celebrity_policy"),
+                policy_marker=marker,
+            )
+
+        # A short Agent-side "⚠ Ошибка" / "Error" badge may appear before the gallery
+        # card text finishes rendering. Wait briefly, resnapshot, and only call it a
+        # generation/content-policy error if a usable media result is still absent.
+        baseline_badges = int((baseline_state or {}).get("chat_badge_count", 0) or 0)
+        current_badges = int((current_error_state or {}).get("chat_badge_count", 0) or 0)
+        if current_badges > baseline_badges and not media_found:
+            await asyncio.sleep(2.5)
+            refreshed_error_state = await self.snapshot_flow_error_ui_state()
+            refreshed_policy_card = detect_new_flow_policy_card_snapshot(refreshed_error_state, baseline_state)
+            if refreshed_policy_card:
+                reason = str(refreshed_policy_card.get("type") or "content_policy")
+                excerpt = _flow_policy_log_excerpt(refreshed_policy_card.get("text", ""))
+                marker = str(refreshed_policy_card.get("marker") or reason)
+                log.warning(
+                    "[Flow Policy] Обнаружена новая карточка блокировки в галерее после Agent Error badge (%s): %s",
+                    reason, excerpt,
+                )
+                raise FlowGenerationRejectedError(
+                    f"Flow displayed a new blocked-result card ({reason}): {excerpt}",
+                    is_celebrity_policy=(reason == "celebrity_policy"),
+                    policy_marker=marker,
+                )
+
+            # Give the media DOM a final chance to win the race with the generic badge.
+            media_appeared = False
+            if old_media_sources is not None:
+                try:
+                    if kind == "video":
+                        current_media_sources = await self.snapshot_video_tiles()
+                        media_appeared = bool(set(current_media_sources) - set(old_media_sources))
+                    elif kind == "image":
+                        current_images = await self._scan_visible_image_candidates()
+                        media_appeared = any(
+                            bool(item.get("loaded"))
+                            and str(item.get("src", "") or "").strip()
+                            and (
+                                str(item.get("src", "") or "").strip() not in old_media_sources
+                                or bool(item.get("observed"))
+                            )
+                            and not bool(item.get("inside_user_prompt"))
+                            and not bool(item.get("is_video_thumbnail"))
+                            for item in current_images
+                        )
+                except Exception as media_scan_error:
+                    log.debug("[Flow Policy] Media recheck after Agent Error badge failed: %s", str(media_scan_error)[:140])
+            if not media_appeared:
+                badge_text = ", ".join((refreshed_error_state or {}).get("chat_badges", []) or []) or "Ошибка/Error"
+                excerpt = _flow_policy_log_excerpt(
+                    "Agent chat badge: " + badge_text + "; gallery policy text did not render"
+                )
+                log.warning(
+                    "[Flow Policy] Новая плашка Agent chat Error без медиа-результата; классифицирую как content_policy/generation error: %s",
+                    excerpt,
+                )
+                raise FlowGenerationRejectedError(
+                    "Flow Agent displayed a new Error badge and no generated media appeared after the gallery settle window.",
+                    is_celebrity_policy=False,
+                    policy_marker="new_agent_error_badge",
+                )
+
+        policy_current_text = str(current_error_state.get("body", "") or current_raw)
+        policy_baseline_text = str(baseline_state.get("body", "") or baseline_body)
+        policy_marker = detect_new_flow_policy_refusal(policy_current_text, policy_baseline_text)
         if policy_marker:
-            celebrity_marker = detect_new_flow_celebrity_policy_refusal(current_raw, baseline_body)
+            celebrity_marker = detect_new_flow_celebrity_policy_refusal(policy_current_text, policy_baseline_text)
             raise FlowGenerationRejectedError(
                 f"Flow явно указал ограничение контента для {kind}: {policy_marker}",
                 is_celebrity_policy=bool(celebrity_marker),
@@ -16330,6 +16733,7 @@ class FlowController:
             baseline_body: str = "",
             old_image_srcs: set[str] | None = None,
             submission_started_at: float | None = None,
+            baseline_error_state: dict[str, Any] | None = None,
     ):
         """Find a new generated video using its actual <video src> first.
 
@@ -16559,7 +16963,10 @@ class FlowController:
 
             # No new playable video or thumbnail was found in this poll; only now treat a
             # newly displayed generic generation/audio error as a failed attempt.
-            await self.check_for_generation_rejection(baseline_body, "video")
+            await self.check_for_generation_rejection(
+                baseline_body, "video", baseline_error_state=baseline_error_state,
+                old_media_sources=old_srcs,
+            )
 
             now = int(time.time())
             if now - last_report >= 10:
@@ -16821,6 +17228,7 @@ class FlowController:
             timeout: int = FLOW_IMAGE_GENERATION_TIMEOUT,
             baseline_body: str = "",
             reference_images: list[Path] | None = None,
+            baseline_error_state: dict[str, Any] | None = None,
     ):
         started = time.time()
         last_report = 0
@@ -16831,7 +17239,6 @@ class FlowController:
         while time.time() - started < timeout:
             # Explicit errors/quota are terminal for this attempt; inspect them each poll.
             await self.check_for_block_or_quota()
-            await self.check_for_generation_rejection(baseline_body, "image")
             candidates = []
             dom_items = await self._scan_visible_image_candidates()
             for item in dom_items:
@@ -16876,6 +17283,12 @@ class FlowController:
                 log.debug(
                     "[Flow Image DOM] Кандидат исчез/переместился до разрешения точного locator; повторяю скан.")
 
+            # Check newly added policy cards only after this poll has failed to find
+            # a new generated image, so a usable image always wins over an Agent badge.
+            await self.check_for_generation_rejection(
+                baseline_body, "image", baseline_error_state=baseline_error_state,
+                old_media_sources=old_srcs,
+            )
             elapsed = int(time.time() - started)
             if elapsed - last_report >= 12:
                 last_report = elapsed
@@ -17267,6 +17680,7 @@ class FlowController:
     async def wait_output_ready(
             self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
             baseline_body: str = "", kind: str = "video",
+            baseline_error_state: dict[str, Any] | None = None,
     ):
         started = time.time()
         last_report = 0
@@ -17282,6 +17696,7 @@ class FlowController:
                 kind,
                 allow_audio_failure_if_media_found=(kind == "video"),
                 media_found=True,
+                baseline_error_state=baseline_error_state,
             )
             await self.check_for_block_or_quota()
             attempt += 1
@@ -17303,9 +17718,11 @@ class FlowController:
     async def open_download_menu(
             self, tile, timeout: int = FLOW_GENERATION_TIMEOUT,
             baseline_body: str = "", kind: str = "video",
+            baseline_error_state: dict[str, Any] | None = None,
     ):
         return await self.wait_output_ready(
             tile, timeout=timeout, baseline_body=baseline_body, kind=kind,
+            baseline_error_state=baseline_error_state,
         )
 
     async def find_submenu_item(self, label: str, caption: str | None = None):
@@ -17620,6 +18037,9 @@ class FlowController:
                 )
                 if kind in {"image", "video"}:
                     await self.arm_image_generation_observer()
+                # Snapshot Flow error cards and Agent chat Error badges immediately
+                # before Generate; old blocked cards from this browser session are inert.
+                baseline_error_state = await self.snapshot_flow_error_ui_state()
                 # Start the generation watchdog only after reference attachment and
                 # the pre-generation snapshot. Attaching two references can take a
                 # long time; it must not consume the time budget for generation or
@@ -17635,6 +18055,7 @@ class FlowController:
                         timeout=max_generate_wait,
                         baseline_body=baseline_body,
                         reference_images=reference_images,
+                        baseline_error_state=baseline_error_state,
                     )
                 else:
                     tile = await finder(
@@ -17643,6 +18064,7 @@ class FlowController:
                         baseline_body=baseline_body,
                         old_image_srcs=old_image_srcs,
                         submission_started_at=attempt_started,
+                        baseline_error_state=baseline_error_state,
                     )
                 tile = await self._capture_flow_download_target(
                     tile, old_srcs | old_image_srcs, kind,
@@ -17657,6 +18079,7 @@ class FlowController:
                     )
                 download_label = await self.open_download_menu(
                     tile, timeout=ready_timeout, baseline_body=baseline_body, kind=kind,
+                    baseline_error_state=baseline_error_state,
                 )
                 elapsed = time.monotonic() - attempt_started
                 log.info(
@@ -17898,6 +18321,7 @@ class FlowController:
                             timeout=max(30, min(60, max_ready_wait)),
                             baseline_body=baseline_body,
                             kind=kind,
+                            baseline_error_state=baseline_error_state,
                         )
                         log.info("✅ [Flow Media Recovery] Готовый %s восстановлен без повторной отправки промпта.",
                                  kind.upper())
@@ -17923,6 +18347,7 @@ class FlowController:
                             timeout=FLOW_IMAGE_PRE_RETRY_SCAN_SECONDS,
                             baseline_body=baseline_body,
                             reference_images=reference_images,
+                            baseline_error_state=baseline_error_state,
                         )
                         recovery_menu = await self.open_download_menu(
                             recovered_tile,
@@ -25841,7 +26266,10 @@ class ParallelFlowWorkerPool:
             worker_id: manager.clone_for_worker(worker_id) for worker_id in self.worker_ids
         }
 
-    async def generate(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    async def generate(
+            self, jobs: list[dict[str, Any]], *, grid_manifest_path: Path | None = None,
+            visual_style_id: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
         configured_worker_count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS)
         if not jobs:
             return {}
@@ -25882,6 +26310,26 @@ class ParallelFlowWorkerPool:
             "[Parallel Flow] workers=%s | %s raw prefetch enabled | jobs video=%s image=%s",
             worker_count, worker_span, queues["video"].qsize(), queues["image"].qsize(),
         )
+
+        def enqueue_grid_fallbacks(job: dict[str, Any], reason: str) -> list[dict[str, Any]]:
+            if not job.get("is_grid_job"):
+                return []
+            grid_record = job.get("grid_manifest_record")
+            source_jobs = job.get("grid_source_jobs", [])
+            if not isinstance(grid_record, dict) or not isinstance(source_jobs, list):
+                log.error("[Image Grid 2x2] %s lacks its in-memory manifest/source jobs; sequential fallback will recover missing slots.",
+                          job.get("grid_id", job.get("key", "unknown")))
+                return []
+            original_by_key = {str(item.get("key", "")): dict(item) for item in source_jobs if isinstance(item, dict)}
+            fallback_jobs = make_flow_grid_fallback_jobs(grid_record, original_by_key, reason=reason)
+            for fallback_job in fallback_jobs:
+                queues["image"].put_nowait(fallback_job)
+            if fallback_jobs:
+                log.warning(
+                    "[Image Grid 2x2] Fallback 1x1 for %s scene(s) from %s: reason=%s; queued inside active W1..W4 pool.",
+                    len(fallback_jobs), job.get("grid_id", "grid"), str(reason)[:180],
+                )
+            return fallback_jobs
 
         async def run_worker(worker_id: str, preferred_kind: str) -> None:
             worker_manager = self.worker_managers[worker_id]
@@ -25943,14 +26391,49 @@ class ParallelFlowWorkerPool:
                             raise FlowTechnicalError(
                                 f"Parallel Flow worker produced an invalid {selected_kind} file: {target}"
                             )
-                        results[job["key"]] = {
+                        result_record = {
                             "ok": True, "path": str(target), "worker": worker_id, "kind": selected_kind,
                         }
+                        if job.get("is_grid_job"):
+                            grid_record = job.get("grid_manifest_record")
+                            if not isinstance(grid_record, dict):
+                                raise FlowTechnicalError("Image grid worker has no matching grid_manifest record")
+                            split_result = split_and_validate_grid_2x2(
+                                target, grid_record,
+                                reference_paths=[Path(value) for value in job.get("reference_images", []) or []],
+                                manifest_path=grid_manifest_path, visual_style_id=visual_style_id,
+                            )
+                            result_record["split_result"] = split_result
+                            saved_slots = list(split_result.get("saved_slots", []) or [])
+                            if saved_slots:
+                                seam = split_result.get("seam") or {}
+                                size = split_result.get("size") or (0, 0)
+                                log.info(
+                                    "[Image Grid 2x2] Split OK %s (%sx%s) seam=(x=%s, y=%s) -> saved %s/4 tiles inside %s",
+                                    job.get("grid_id", "grid"), size[0], size[1],
+                                    seam.get("center_x", "?"), seam.get("center_y", "?"),
+                                    len(saved_slots), worker_id,
+                                )
+                            reason = str(split_result.get("reason") or "partial_grid_validation")
+                            enqueue_grid_fallbacks(job, reason)
+                        results[job["key"]] = result_record
                     except Exception as exc:
+                        error_text = str(exc)[:1200]
                         results[job["key"]] = {
                             "ok": False, "path": str(job["target_file"]), "worker": worker_id,
-                            "kind": selected_kind, "error": str(exc)[:1200],
+                            "kind": selected_kind, "error": error_text,
                         }
+                        if job.get("is_grid_job"):
+                            grid_record = job.get("grid_manifest_record")
+                            if isinstance(grid_record, dict):
+                                grid_reason = error_text[:240] or "flow_generation_failed"
+                                _flow_update_grid_manifest(
+                                    grid_manifest_path, str(job.get("grid_id", "")),
+                                    status="fallback_1x1",
+                                    slot_updates={slot: {"status": "fallback_1x1", "reason": grid_reason}
+                                                  for slot in FLOW_IMAGE_GRID_2X2_SLOTS},
+                                )
+                                enqueue_grid_fallbacks(job, grid_reason)
                         log.warning(
                             "[Parallel Flow] %s job=%s (%s) failed; sequential pipeline may retry: %s",
                             worker_id, job["key"], selected_kind, str(exc)[:260],
@@ -29035,6 +29518,7 @@ async def process_project(
                     character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                     scene_narration=video_scene_text,
+                    scene_description=str(scene_record.get("scene_description", "") or scene_plan_video),
                 ) if video_cast_mode else []
                 video_prompt = apply_scene_shot_framing_prompt(
                     video_prompt, scene_plan_video, reference_attached=bool(video_references),
@@ -29109,6 +29593,7 @@ async def process_project(
                     scene_record.get("prompt", ""),
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                     scene_narration=str(scene_record.get("text", "")),
+                    scene_description=str(scene_record.get("scene_description", "") or scene_prompt_plan),
                 )
                 if cast_mode == "NONE":
                     # CAST=NONE may still carry an animal-companion or location-only etalon.
@@ -29157,61 +29642,59 @@ async def process_project(
                     "QA, мастеринг, MiDaS и итоговая склейка остаются последовательными.",
                     len(parallel_jobs), len(grid_jobs), len(standalone_image_jobs) if parallel_image_jobs else 0,
                 )
-                parallel_results = await parallel_pool.generate(parallel_jobs)
+                parallel_results = await parallel_pool.generate(
+                    parallel_jobs, grid_manifest_path=grid_manifest_path,
+                    visual_style_id=project_style,
+                )
 
-                grid_fallback_jobs: list[dict[str, Any]] = []
-                for grid_job in grid_jobs:
-                    grid_id = str(grid_job.get("grid_id", ""))
-                    grid_record = next((
-                        item for item in image_grid_manifest.get("grids", [])
-                        if str(item.get("grid_id")) == grid_id
-                    ), None)
-                    if not grid_record:
-                        continue
-                    grid_result = parallel_results.get(str(grid_job["key"]), {})
-                    split_result = {"ok": False, "reason": "flow_generation_failed", "saved_slots": []}
-                    if grid_result.get("ok") and is_valid_image(Path(str(grid_job["target_file"]))):
-                        split_result = split_and_validate_grid_2x2(
-                            Path(str(grid_job["target_file"])), grid_record,
-                            manifest_path=grid_manifest_path, visual_style_id=project_style,
+                # Grid splitting and all grid-to-1x1 recovery now happen inside the
+                # worker immediately after the raw JPEG download. This is only a final
+                # manifest/file reconciliation; it must never launch another pool.
+                try:
+                    disk_manifest = json.loads(grid_manifest_path.read_text(encoding="utf-8")) if grid_manifest_path.is_file() else image_grid_manifest
+                except Exception as manifest_exc:
+                    log.warning("[Image Grid 2x2] Финальная сверка манифеста не удалась: %s", manifest_exc)
+                    disk_manifest = image_grid_manifest
+                for grid_record in disk_manifest.get("grids", []) if isinstance(disk_manifest, dict) else []:
+                    grid_id = str(grid_record.get("grid_id", ""))
+                    grid_result = parallel_results.get(f"image-grid:{grid_id}", {})
+                    split_result = grid_result.get("split_result", {}) if isinstance(grid_result, dict) else {}
+                    if split_result.get("saved_slots"):
+                        seam = split_result.get("seam") or {}
+                        size = split_result.get("size") or (0, 0)
+                        log.debug(
+                            "[Image Grid 2x2] Reconciled %s: saved=%s/4, source=%sx%s, seam=(%s,%s)",
+                            grid_id, len(split_result.get("saved_slots", [])), size[0], size[1],
+                            seam.get("center_x", "?"), seam.get("center_y", "?"),
                         )
-                        if split_result.get("saved_slots"):
-                            seam = split_result.get("seam") or {}
-                            size = split_result.get("size") or (0, 0)
-                            log.info(
-                                "[Image Grid 2x2] Split OK %s (%sx%s) seam=(x=%s, y=%s) -> saved %s/4 tiles",
-                                grid_id, size[0], size[1], seam.get("center_x", "?"), seam.get("center_y", "?"),
-                                len(split_result.get("saved_slots", [])),
-                            )
-                        grid_reason = str(split_result.get("reason") or "partial_grid_validation")
-                    else:
-                        grid_reason = str(grid_result.get("error") or "flow_generation_failed")[:240]
-                        _flow_update_grid_manifest(
-                            grid_manifest_path, grid_id, status="fallback_1x1",
-                            slot_updates={slot: {"status": "fallback_1x1", "reason": grid_reason}
-                                          for slot in FLOW_IMAGE_GRID_2X2_SLOTS},
-                        )
+                    updates: dict[str, dict[str, Any]] = {}
                     for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
                         slot_record = grid_record.get("slots", {}).get(slot, {})
                         scene_index = int(slot_record.get("scene_index", -1))
                         target_path = Path(str(slot_record.get("target_path", "")))
-                        if scene_index >= 0 and is_valid_image(target_path):
+                        if scene_index < 0:
+                            continue
+                        if is_valid_image(target_path):
                             parallel_prefetched_images.add(scene_index)
-                    missing_jobs = make_flow_grid_fallback_jobs(
-                        grid_record, original_image_jobs_by_key, reason=grid_reason,
-                    )
-                    if missing_jobs:
-                        grid_fallback_jobs.extend(missing_jobs)
-                        log.warning(
-                            "[Image Grid 2x2] Fallback 1x1 for %s scene(s) from %s: reason=%s",
-                            len(missing_jobs), grid_id, grid_reason,
+                            if str(slot_record.get("status", "")) != "saved":
+                                updates[slot] = {
+                                    "status": "saved", "saved_path": str(target_path),
+                                    "reconciled": True,
+                                }
+                        elif str(slot_record.get("status", "")) == "saved":
+                            updates[slot] = {
+                                "status": "fallback_1x1", "reason": "reconciliation_missing_tile",
+                            }
+                            log.warning(
+                                "[Image Grid 2x2] %s/%s marked saved but file is missing; sequential 1x1 stage will recover scene %s.",
+                                grid_id, slot, scene_index + 1,
+                            )
+                    if updates:
+                        _flow_update_grid_manifest(
+                            grid_manifest_path, grid_id,
+                            status="partial" if any(v.get("status") == "saved" for v in grid_record.get("slots", {}).values()) else "fallback_1x1",
+                            slot_updates=updates,
                         )
-
-                # Fallback jobs are explicitly marked from_grid_fallback and are sent
-                # directly to the image queue; they are never fed into the packer again.
-                if grid_fallback_jobs:
-                    fallback_results = await parallel_pool.generate(grid_fallback_jobs)
-                    parallel_results.update(fallback_results)
 
                 for scene_index in image_batch_indices:
                     image_record = state.data["main_clips"][scene_index]
@@ -29222,7 +29705,7 @@ async def process_project(
                         parallel_prefetched_images.add(scene_index)
                 log.info(
                     "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
-                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + len(grid_fallback_jobs),
+                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + sum(1 for key in parallel_results if str(key).endswith(":grid-fallback")),
                 )
 
         while generation_position < len(generation_order):
@@ -29402,6 +29885,7 @@ async def process_project(
                         character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                         location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                         scene_narration=str(record.get("text", "")),
+                        scene_description=str(record.get("scene_description", "") or scene_plan_video),
                     ) if video_cast_mode else []
                     video_prompt = apply_scene_shot_framing_prompt(
                         video_prompt, scene_plan_video, reference_attached=bool(video_references),
@@ -29723,6 +30207,7 @@ async def process_project(
                         record.get("prompt", ""),
                         location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                         scene_narration=str(record.get("text", "")),
+                        scene_description=str(record.get("scene_description", "") or scene_plan_for_effect),
                     )
                     if cast_mode == "NONE":
                         # Apply only the relevant companion/location reference instruction, then
