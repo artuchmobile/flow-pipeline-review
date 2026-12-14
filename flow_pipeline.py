@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import copy
 import contextvars
@@ -29,12 +30,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from io import BytesIO
 from queue import Queue, Empty
 from typing import Any
 
 import psutil
 import requests
-from PIL import Image, ImageOps, ImageDraw, ImageFont
+from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageChops
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from adguard_rotator import rotate_adguard_windows_vpn
 
@@ -43,12 +45,73 @@ from adguard_rotator import rotate_adguard_windows_vpn
 # logger filters are registered or import-time secret loaders emit log records.
 # Keep these above logging setup: load_groq_keys()/load_gemini_proxies() log
 # during module import when local key/proxy files are present.
-FLOW_PARALLEL_WORKERS = 2
+FLOW_MAX_PARALLEL_WORKERS = 4
+FLOW_PARALLEL_WORKERS = 4
 FLOW_PARALLEL_SUBMIT_STAGGER_SEC = 4.0
+FLOW_WORKER_START_STAGGER_SEC = 3.0
 FLOW_WORKER_CONTEXT = contextvars.ContextVar("flow_worker_id", default=None)
 FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
 FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
 FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
+# The lease maps are shared by all worker-local FlowAccountManager clones.
+# This process-wide lock makes profile and CDP-port acquisition/release atomic.
+_FLOW_PROFILE_LEASE_LOCK = threading.RLock()
+
+
+def normalize_parallel_workers(value: Any = None, default: int = 4) -> int:
+    """Normalize the raw-prefetch worker count to the supported inclusive range 1..4."""
+    try:
+        parsed = int(value) if value not in (None, "") else int(default)
+    except (TypeError, ValueError, OverflowError):
+        parsed = int(default)
+    return max(1, min(int(FLOW_MAX_PARALLEL_WORKERS), parsed))
+
+
+def flow_worker_index(worker_id: int | str) -> int:
+    """Return a zero-based worker index for W1..W4 (numeric legacy values are zero-based)."""
+    label = str(worker_id).upper().strip()
+    if label.startswith("W"):
+        index = int(label[1:]) - 1
+    else:
+        index = int(label)
+    if index < 0 or index >= FLOW_MAX_PARALLEL_WORKERS:
+        raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+    return index
+
+
+def flow_parallel_worker_ids(count: int | None = None) -> list[str]:
+    """Return the configured worker labels in stable W1..W4 order."""
+    total = normalize_parallel_workers(FLOW_PARALLEL_WORKERS if count is None else count)
+    return [f"W{index}" for index in range(1, total + 1)]
+
+
+def flow_worker_start_delay(worker_id: int | str, stagger_seconds: float | None = None) -> float:
+    """Return deterministic Chrome startup stagger; W1 starts immediately."""
+    stagger = FLOW_WORKER_START_STAGGER_SEC if stagger_seconds is None else max(0.0, float(stagger_seconds))
+    return flow_worker_index(worker_id) * stagger
+
+
+def assign_parallel_worker_preferences(
+        video_jobs: int, image_jobs: int, workers: int | None = None,
+) -> list[str]:
+    """Choose preferred queues while preserving the documented 2+2 / adaptive 2+1 layouts."""
+    count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS if workers is None else workers)
+    videos = max(0, int(video_jobs))
+    images = max(0, int(image_jobs))
+    if count == 1:
+        return ["video" if videos >= images else "image"]
+    if count == 2:
+        return ["video", "image"]
+    if count == 3:
+        return ["video", "video", "image"] if videos >= images else ["video", "image", "image"]
+    return ["video", "video", "image", "image"]
+
+
+def should_wait_for_parallel_profile(
+        pending_kinds: set[str], available_kinds: set[str], temporarily_busy: bool,
+) -> bool:
+    """Wait only while another worker holds an otherwise eligible profile; otherwise degrade gracefully."""
+    return bool(pending_kinds) and not bool(available_kinds) and bool(temporarily_busy)
 
 
 
@@ -105,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-13-V88.4.4-POLICY-EN-NAME-STRIP-TRAITS-GROUNDED-CUTAWAY"
+PIPELINE_VERSION = "2026-12-14-V88.5.1-WORKER-STATUS-RESET-IMAGE-FALLBACK"
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -11707,6 +11770,9 @@ class FlowAccountManager:
         }
         self.index = 0
         self.lock = asyncio.Lock()
+        # Clones made for W1..W4 share this re-entrant lock through __dict__.copy().
+        # It protects quota/counter snapshots and status updates across worker tasks.
+        self.parallel_state_lock = threading.RLock()
         self.parallel_worker_id: str | None = None
         self.busy_profiles: set[str] = set()
         self.busy_cdp_ports: set[int] = set()
@@ -11751,8 +11817,7 @@ class FlowAccountManager:
     def clone_for_worker(self, worker_id: str) -> "FlowAccountManager":
         """Share quotas/leases/order while keeping each browser controller worker-local."""
         worker_id = str(worker_id).upper()
-        if worker_id not in {"W1", "W2"}:
-            raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+        flow_worker_index(worker_id)
         clone = object.__new__(type(self))
         clone.__dict__ = self.__dict__.copy()
         clone.parallel_worker_id = worker_id
@@ -11768,10 +11833,11 @@ class FlowAccountManager:
         name = str(profile["name"])
         port = int(profile["port"])
         worker_id = self.parallel_worker_id
-        return (
-            self.profile_lease_owners.get(name) in {None, worker_id}
-            and self.cdp_port_lease_owners.get(port) in {None, worker_id}
-        )
+        with _FLOW_PROFILE_LEASE_LOCK:
+            return (
+                self.profile_lease_owners.get(name) in {None, worker_id}
+                and self.cdp_port_lease_owners.get(port) in {None, worker_id}
+            )
 
     def _acquire_profile_lease(self, profile: dict[str, Any]) -> bool:
         if self.parallel_worker_id is None:
@@ -11792,24 +11858,41 @@ class FlowAccountManager:
         )
         if profile is None or self.parallel_worker_id is None:
             return False
-        return _release_profile_lease(
-            str(profile["name"]), int(profile["port"]), self.parallel_worker_id,
-            self.busy_profiles, self.busy_cdp_ports,
-            self.profile_lease_owners, self.cdp_port_lease_owners,
-        )
+        name = str(profile["name"])
+        with self.parallel_state_lock:
+            released = _release_profile_lease(
+                name, int(profile["port"]), self.parallel_worker_id,
+                self.busy_profiles, self.busy_cdp_ports,
+                self.profile_lease_owners, self.cdp_port_lease_owners,
+            )
+            if released:
+                state = self.states.get(name)
+                # Only an ordinary in-flight status is eligible for reconciliation.
+                # Never overwrite quota/auth/disabled states or an active cooldown.
+                if (state is not None and state.status == "WORKING"
+                        and state.paused_until <= time.time()):
+                    state.status = "READY"
+                    state.last_error = ""
+                    log.info(
+                        "[Flow Account] Reconciled released WORKING -> READY for %s (%s)",
+                        name, self.parallel_worker_id,
+                    )
+                    self._save_persistent_session_usage()
+            return released
 
     def worker_has_selectable_profile(self, kind: str, include_other_worker_leases: bool = False) -> bool:
         now = time.time()
-        for profile in self.profiles:
-            state = self.states[profile["name"]]
-            if not self.can_do(profile, kind) or state.status not in {"READY", "WORKING"}:
-                continue
-            if state.paused_until > now:
-                continue
-            if self.media_quota_reached(profile["name"], kind):
-                continue
-            if include_other_worker_leases or self._profile_lease_available(profile):
-                return True
+        with self.parallel_state_lock:
+            for profile in self.profiles:
+                state = self.states[profile["name"]]
+                if not self.can_do(profile, kind) or state.status not in {"READY", "WORKING"}:
+                    continue
+                if state.paused_until > now:
+                    continue
+                if self.media_quota_reached(profile["name"], kind):
+                    continue
+                if include_other_worker_leases or self._profile_lease_available(profile):
+                    return True
         return False
 
     def _invalidate_chrome_snapshot_cache(self) -> None:
@@ -11906,17 +11989,28 @@ class FlowAccountManager:
             current_id = process_snapshot.get(name)
             record = records.get(name, {}) if isinstance(records.get(name, {}), dict) else {}
             saved_id = record.get("browser_instance_id")
+            saved_status = str(record.get("status", "READY") or "READY").strip().upper()
             # Flow Agent quotas survive Python restarts. Recheck them immediately
             # when the profile is next needed; never clear the flag on a timer alone.
             try:
                 saved_quota_time = float(record.get("quota_detected_at", 0.0) or 0.0)
             except (TypeError, ValueError):
                 saved_quota_time = 0.0
-            if str(record.get("status", "")).upper() == "QUOTA_LIMIT" or saved_quota_time > 0:
+            if saved_status == "QUOTA_LIMIT" or saved_quota_time > 0:
                 state.status = "QUOTA_LIMIT"
                 state.quota_detected_at = saved_quota_time or time.time()
                 state.quota_next_probe_at = 0.0  # immediately eligible for a read-only probe this run
                 state.last_error = str(record.get("last_error", "Flow Agent quota detected"))
+            elif saved_status == "WORKING":
+                # A previous process cannot still own a profile lease after this
+                # process starts. Reconcile only this orphan state; quota and other
+                # explicit exclusions above remain authoritative.
+                state.status = "READY"
+                changed = True
+                log.warning(
+                    "[Flow Account] Reconciled stale WORKING -> READY for %s",
+                    name,
+                )
             saved_round_images = max(0, int(record.get("round_images", 0) or 0))
             saved_round_videos = max(0, int(record.get("round_videos", 0) or 0))
             # Older builds set round_exhausted as soon as EITHER quota was hit.
@@ -11982,15 +12076,20 @@ class FlowAccountManager:
         current_id = snapshot.get(name)
         prior_id = self.browser_instance_ids.get(name)
         if current_id != prior_id:
-            state = self.states[name]
-            state.session_images = 0
-            state.session_videos = 0
-            self.browser_instance_ids[name] = current_id
-            log.info(
-                "[Flow Account] Browser process changed for %s; live-session counters reset to 0/0; persistent media quotas are preserved.",
-                name,
-            )
-            self._save_persistent_session_usage()
+            with self.parallel_state_lock:
+                # Recheck after acquiring the shared lock in case another worker refreshed
+                # this same process identity while our snapshot was being read.
+                prior_id = self.browser_instance_ids.get(name)
+                if current_id != prior_id:
+                    state = self.states[name]
+                    state.session_images = 0
+                    state.session_videos = 0
+                    self.browser_instance_ids[name] = current_id
+                    log.info(
+                        "[Flow Account] Browser process changed for %s; live-session counters reset to 0/0; persistent media quotas are preserved.",
+                        name,
+                    )
+                    self._save_persistent_session_usage()
 
     @staticmethod
     def is_pro(profile: dict[str, Any]) -> bool:
@@ -12018,13 +12117,14 @@ class FlowAccountManager:
 
     def media_quota_used(self, profile_name: str, kind: str) -> int:
         """Persistent per-round usage, reconciled with the live browser counters."""
-        usage = self.round_usage.get(profile_name, {})
-        state = self.states[profile_name]
-        if kind == "image":
-            return max(int(usage.get("images", 0)), int(state.session_images))
-        if kind == "video":
-            return max(int(usage.get("videos", 0)), int(state.session_videos))
-        raise ValueError(f"Unsupported Flow media kind: {kind}")
+        with self.parallel_state_lock:
+            usage = self.round_usage.get(profile_name, {})
+            state = self.states[profile_name]
+            if kind == "image":
+                return max(int(usage.get("images", 0)), int(state.session_images))
+            if kind == "video":
+                return max(int(usage.get("videos", 0)), int(state.session_videos))
+            raise ValueError(f"Unsupported Flow media kind: {kind}")
 
     def media_quota_reached(self, profile_name: str, kind: str) -> bool:
         return self.media_quota_used(profile_name, kind) >= self.media_quota_limit(kind)
@@ -12039,23 +12139,24 @@ class FlowAccountManager:
     def available_profiles(self, kind: str | None = None) -> list[dict[str, Any]]:
         result = []
         now = time.time()
-        for profile in self.profiles:
-            state = self.states[profile["name"]]
-            if state.paused_until > now:
-                continue
-            if state.status not in {"READY", "WORKING"}:
-                continue
-            if not self._profile_lease_available(profile):
-                continue
-            if kind and not self.can_do(profile, kind):
-                continue
-            # Each media type consumes its own allowance. A profile that has
-            # used 10 videos can still contribute up to 20 images, and vice versa.
-            if kind and self.media_quota_reached(profile["name"], kind):
-                continue
-            if not kind and self.session_limit_reached(profile["name"]):
-                continue
-            result.append(profile)
+        with self.parallel_state_lock:
+            for profile in self.profiles:
+                state = self.states[profile["name"]]
+                if state.paused_until > now:
+                    continue
+                if state.status not in {"READY", "WORKING"}:
+                    continue
+                if not self._profile_lease_available(profile):
+                    continue
+                if kind and not self.can_do(profile, kind):
+                    continue
+                # Each media type consumes its own allowance. A profile that has
+                # used 10 videos can still contribute up to 20 images, and vice versa.
+                if kind and self.media_quota_reached(profile["name"], kind):
+                    continue
+                if not kind and self.session_limit_reached(profile["name"]):
+                    continue
+                result.append(profile)
         return result
 
     async def choose_profile(self, kind: str, preferred: str | None = None) -> dict[str, Any]:
@@ -12258,58 +12359,61 @@ class FlowAccountManager:
             return chosen
 
     def mark_done(self, profile_name: str, kind: str) -> bool:
-        state = self.states[profile_name]
-        state.status = "READY"
-        state.failures = 0
-        state.last_error = ""
-        state.jobs_done += 1
-        usage = self.round_usage.setdefault(profile_name, {"images": 0, "videos": 0, "exhausted": False})
-        if kind == "image":
-            state.images_done += 1
-            state.session_images += 1
-            usage["images"] = int(usage.get("images", 0)) + 1
-        else:
-            state.videos_done += 1
-            state.session_videos += 1
-            usage["videos"] = int(usage.get("videos", 0)) + 1
-        usage["exhausted"] = (
-                int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
-                and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
-        )
-        used_for_kind = self.media_quota_used(profile_name, kind)
-        limit_for_kind = self.media_quota_limit(kind)
-        quota_reached = used_for_kind >= limit_for_kind
-        if quota_reached:
-            log.info(
-                "[Flow Quota] Профиль %s исчерпал квоту '%s': %s/%s; "
-                "квота другого типа медиа остаётся доступной.",
-                profile_name, kind, used_for_kind, limit_for_kind,
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            state.status = "READY"
+            state.failures = 0
+            state.last_error = ""
+            state.jobs_done += 1
+            usage = self.round_usage.setdefault(profile_name, {"images": 0, "videos": 0, "exhausted": False})
+            if kind == "image":
+                state.images_done += 1
+                state.session_images += 1
+                usage["images"] = int(usage.get("images", 0)) + 1
+            else:
+                state.videos_done += 1
+                state.session_videos += 1
+                usage["videos"] = int(usage.get("videos", 0)) + 1
+            usage["exhausted"] = (
+                    int(usage.get("images", 0)) >= FLOW_SESSION_IMAGE_LIMIT
+                    and int(usage.get("videos", 0)) >= FLOW_SESSION_VIDEO_LIMIT
             )
-        self._save_persistent_session_usage()
-        return quota_reached
+            used_for_kind = self.media_quota_used(profile_name, kind)
+            limit_for_kind = self.media_quota_limit(kind)
+            quota_reached = used_for_kind >= limit_for_kind
+            if quota_reached:
+                log.info(
+                    "[Flow Quota] Профиль %s исчерпал квоту '%s': %s/%s; "
+                    "квота другого типа медиа остаётся доступной.",
+                    profile_name, kind, used_for_kind, limit_for_kind,
+                )
+            self._save_persistent_session_usage()
+            return quota_reached
 
     def mark_technical_error(self, profile_name: str, error: str) -> None:
-        state = self.states[profile_name]
-        state.status = "READY"
-        state.failures += 1
-        state.last_error = error
-        log.warning(
-            "[Flow Account] %s technical failure #%s: %s",
-            profile_name, state.failures, error[:180],
-        )
-        if state.failures >= 3:
-            state.paused_until = time.time() + 180
-            state.status = "PAUSED"
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            state.status = "READY"
+            state.failures += 1
+            state.last_error = error
+            log.warning(
+                "[Flow Account] %s technical failure #%s: %s",
+                profile_name, state.failures, error[:180],
+            )
+            if state.failures >= 3:
+                state.paused_until = time.time() + 180
+                state.status = "PAUSED"
 
     def mark_policy_block(self, profile_name: str, reason: str) -> None:
-        state = self.states[profile_name]
-        state.status = "CHALLENGE"
-        state.last_error = reason
-        state.paused_until = time.time() + 3600
-        state.quota_detected_at = 0.0
-        state.quota_next_probe_at = 0.0
-        self._save_persistent_session_usage()
-        log.warning("[Flow Account] %s на паузе из-за проверки: %s", profile_name, reason)
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            state.status = "CHALLENGE"
+            state.last_error = reason
+            state.paused_until = time.time() + 3600
+            state.quota_detected_at = 0.0
+            state.quota_next_probe_at = 0.0
+            self._save_persistent_session_usage()
+            log.warning("[Flow Account] %s на паузе из-за проверки: %s", profile_name, reason)
 
     def mark_suspicious_activity(self, profile_name: str, reason: str) -> None:
         """Exclude a suspicious-activity profile for this Python run only.
@@ -12317,13 +12421,14 @@ class FlowAccountManager:
         _save_persistent_session_usage intentionally serializes this status as READY;
         this quarantine is in-memory only and resets on the next script launch.
         """
-        state = self.states[profile_name]
-        state.status = "SUSPICIOUS_ACTIVITY"
-        state.last_error = str(reason)[:500]
-        state.paused_until = 0.0
-        state.quota_detected_at = 0.0
-        state.quota_next_probe_at = 0.0
-        self._save_persistent_session_usage()
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            state.status = "SUSPICIOUS_ACTIVITY"
+            state.last_error = str(reason)[:500]
+            state.paused_until = 0.0
+            state.quota_detected_at = 0.0
+            state.quota_next_probe_at = 0.0
+            self._save_persistent_session_usage()
         log.warning(
             "[Flow Account] %s отключён до следующего запуска скрипта из-за сообщения о подозрительной активности. "
             "Профиль не будет повторно выбран в этом запуске; продолжаю текущий проект на других профилях. Причина: %s",
@@ -12331,14 +12436,15 @@ class FlowAccountManager:
         )
 
     def mark_quota(self, profile_name: str, reason: str) -> None:
-        state = self.states[profile_name]
-        if state.status != "QUOTA_LIMIT" or not state.quota_detected_at:
-            state.quota_detected_at = time.time()
-        state.status = "QUOTA_LIMIT"
-        state.last_error = reason
-        state.paused_until = 0.0  # quota expiry is detected by checking Flow's own banner, not a guessed cooldown
-        state.quota_next_probe_at = time.time() + FLOW_QUOTA_RECHECK_INTERVAL_SECONDS
-        self._save_persistent_session_usage()
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            if state.status != "QUOTA_LIMIT" or not state.quota_detected_at:
+                state.quota_detected_at = time.time()
+            state.status = "QUOTA_LIMIT"
+            state.last_error = reason
+            state.paused_until = 0.0  # quota expiry is detected by checking Flow's own banner, not a guessed cooldown
+            state.quota_next_probe_at = time.time() + FLOW_QUOTA_RECHECK_INTERVAL_SECONDS
+            self._save_persistent_session_usage()
         log.warning(
             "[Flow Account] %s исключён из генерации из-за лимита Flow Agent; следующая проверка сброса лимита примерно через %s мин.",
             profile_name, FLOW_QUOTA_RECHECK_INTERVAL_SECONDS // 60,
@@ -12769,31 +12875,61 @@ def _calculate_flow_window_position(work_area: tuple[int, int, int, int]) -> tup
 
 def get_parallel_flow_window_geometry(
         worker_id: int | str, work_area: tuple[int, int, int, int],
-        window_width: int | None = None, gap: int = 8,
+        window_width: int | None = None, gap: int = 8, worker_count: int | None = None,
 ) -> tuple[int, int, int, int, str]:
-    """Return a visible, non-overlapping right-side half-screen Chrome rectangle."""
-    worker_label = str(worker_id).upper().strip()
-    worker_index = int(worker_label[1:]) - 1 if worker_label.startswith("W") else int(worker_label)
-    if worker_index not in {0, 1}:
-        raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+    """Return a bounded non-overlapping Chrome rectangle for W1..W4.
+
+    For one or two workers retain the established right-column geometry. For 3/4
+    workers on wide displays use the prescribed 2x2 right-side layout; narrower
+    displays use an adaptive 2x2 grid that remains inside the work area.
+    """
+    worker_index = flow_worker_index(worker_id)
+    count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS if worker_count is None else worker_count)
+    if worker_index >= count:
+        raise ValueError(f"Worker {worker_id!r} is outside configured worker count {count}")
     left, top, right, bottom = (int(value) for value in work_area)
     area_width = max(1, right - left)
     area_height = max(1, bottom - top)
+    requested_width = max(1, int(window_width or FLOW_WINDOW_WIDTH))
     effective_gap = max(0, min(int(gap), max(0, area_height - 2)))
-    height = max(1, (area_height - effective_gap) // 2)
-    width = max(1, min(int(window_width or FLOW_WINDOW_WIDTH), area_width))
-    x = right - width
-    y = top if worker_index == 0 else top + height + effective_gap
-    height = max(1, min(height, bottom - y))
-    return x, y, width, height, "top_right" if worker_index == 0 else "bottom_right"
+
+    if count <= 2:
+        # Byte-for-byte compatible geometry policy with V88.4.4 for W1/W2.
+        height = max(1, (area_height - effective_gap) // 2)
+        width = max(1, min(requested_width, area_width))
+        x = right - width
+        y = top if worker_index == 0 else top + height + effective_gap
+        height = max(1, min(height, bottom - y))
+        return x, y, width, height, "top_right" if worker_index == 0 else "bottom_right"
+
+    if area_width >= 2060:
+        width = min(1020, requested_width, area_width)
+        height = 696 if area_height >= 1400 else max(1, min(696, (area_height - 8) // 2))
+        column = 1 if worker_index in {0, 1} else 0
+        row = 1 if worker_index in {1, 3} else 0
+        x = right - width if column else max(left, right - 2048)
+        y = top + (704 if row and area_height >= 1400 else (height + 8 if row else 0))
+        # Clamp only when a non-standard work area is shorter than the requested 2x2 layout.
+        x = max(left, min(x, right - width))
+        y = max(top, min(y, bottom - height))
+        label = ("top_right", "bottom_right", "top_mid", "bottom_mid")[worker_index]
+        return x, y, width, height, label
+
+    compact_gap_x = 8
+    compact_gap_y = 48
+    width = max(1, min(1020, (area_width - compact_gap_x) // 2))
+    height = max(1, min(696, (area_height - compact_gap_y) // 2))
+    column = worker_index % 2
+    row = worker_index // 2
+    x = left + column * (width + compact_gap_x)
+    y = top + row * (height + compact_gap_y)
+    label = ("top_left", "top_right", "bottom_left", "bottom_right")[worker_index]
+    return x, y, width, height, label
 
 
 def get_flow_worker_download_dir(worker_id: int | str, root: str | Path | None = None) -> Path:
     """Resolve an isolated per-worker staging directory for temporary download parts."""
-    worker_label = str(worker_id).upper().strip()
-    worker_index = int(worker_label[1:]) - 1 if worker_label.startswith("W") else int(worker_label)
-    if worker_index not in {0, 1}:
-        raise ValueError(f"Unsupported Flow worker id: {worker_id!r}")
+    worker_index = flow_worker_index(worker_id)
     base = Path(root) if root is not None else Path(__file__).resolve().parent / "_flow_work"
     path = base / f"_dl_w{worker_index}"
     path.mkdir(parents=True, exist_ok=True)
@@ -12937,15 +13073,17 @@ def _try_acquire_profile_lease(
 ) -> bool:
     name = str(profile_name)
     cdp_port = int(port)
-    owner = profile_owners.get(name)
-    port_owner = port_owners.get(cdp_port)
-    if (owner is not None and owner != worker_id) or (port_owner is not None and port_owner != worker_id):
-        return False
-    profile_owners[name] = worker_id
-    port_owners[cdp_port] = worker_id
-    busy_profiles.add(name)
-    busy_ports.add(cdp_port)
-    return True
+    worker = str(worker_id).upper()
+    with _FLOW_PROFILE_LEASE_LOCK:
+        owner = profile_owners.get(name)
+        port_owner = port_owners.get(cdp_port)
+        if (owner is not None and owner != worker) or (port_owner is not None and port_owner != worker):
+            return False
+        profile_owners[name] = worker
+        port_owners[cdp_port] = worker
+        busy_profiles.add(name)
+        busy_ports.add(cdp_port)
+        return True
 
 
 def _release_profile_lease(
@@ -12955,13 +13093,15 @@ def _release_profile_lease(
 ) -> bool:
     name = str(profile_name)
     cdp_port = int(port)
-    if profile_owners.get(name) != worker_id or port_owners.get(cdp_port) != worker_id:
-        return False
-    profile_owners.pop(name, None)
-    port_owners.pop(cdp_port, None)
-    busy_profiles.discard(name)
-    busy_ports.discard(cdp_port)
-    return True
+    worker = str(worker_id).upper()
+    with _FLOW_PROFILE_LEASE_LOCK:
+        if profile_owners.get(name) != worker or port_owners.get(cdp_port) != worker:
+            return False
+        profile_owners.pop(name, None)
+        port_owners.pop(cdp_port, None)
+        busy_profiles.discard(name)
+        busy_ports.discard(cdp_port)
+        return True
 
 def _get_flow_work_area() -> tuple[int, int, int, int]:
     """Return the desktop work area excluding the Windows taskbar when possible."""
@@ -13069,9 +13209,9 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
     port = int(profile["port"])
     proxy_port = get_flow_proxy_port(profile)
     worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper()
-    if FLOW_PARALLEL_WORKERS == 2 and worker_id in {"W1", "W2"}:
+    if worker_id.startswith("W") and FLOW_PARALLEL_WORKERS >= 1:
         window_x, window_y, window_width, window_height, window_mode = get_parallel_flow_window_geometry(
-            0 if worker_id == "W1" else 1, _get_flow_work_area(),
+            worker_id, _get_flow_work_area(), worker_count=FLOW_PARALLEL_WORKERS,
         )
     else:
         window_x, window_y = get_flow_window_position()
@@ -13134,7 +13274,7 @@ def wait_for_cdp(port: int, timeout: int = 30) -> bool:
 
 def move_profile_window_to_target(port: int, worker_id: str | None = None) -> None:
     parallel_worker_id = str(worker_id or FLOW_WORKER_CONTEXT.get() or "").upper()
-    parallel_mode = FLOW_PARALLEL_WORKERS == 2 and parallel_worker_id in {"W1", "W2"}
+    parallel_mode = parallel_worker_id.startswith("W") and FLOW_PARALLEL_WORKERS >= 1
     if os.name != "nt" or (not MOVE_WINDOW_WHEN_SWITCHING and not parallel_mode):
         return
 
@@ -13160,7 +13300,7 @@ def move_profile_window_to_target(port: int, worker_id: str | None = None) -> No
 
         if parallel_mode:
             target_x, target_y, target_width, target_height, _mode = get_parallel_flow_window_geometry(
-                0 if parallel_worker_id == "W1" else 1, _get_flow_work_area(),
+                parallel_worker_id, _get_flow_work_area(), worker_count=FLOW_PARALLEL_WORKERS,
             )
         else:
             target_x, target_y = get_flow_window_position()
@@ -13364,6 +13504,196 @@ async def _flow_collect_video_sources_after_open(page: Any, target: Any, wait_se
         await asyncio.sleep(0.3)
     log.warning("[Flow Download] Fallback 720p/Original: плеер открылся, но video/source не смонтировался за %.1fs.", wait_seconds)
     return [], True
+
+
+def _flow_is_native_image_download_label(label: Any) -> bool:
+    """Accept native image qualities while excluding any upscale menu entry."""
+    value = re.sub(r"\s+", " ", str(label or "")).strip().casefold()
+    if not value:
+        return False
+    if re.search(r"(?:\b2k\b|\b4k\b|апскейл|upscale)", value):
+        return False
+    native_terms = ("1k", "original", "оригинал", "исходный", "standard", "720p")
+    return any(term in value for term in native_terms)
+
+
+def _flow_image_matches_local_reference(image: Image.Image, reference_paths: list[Path] | None) -> bool:
+    """Reject a downloaded image that is effectively an attached local character etalon."""
+    if not reference_paths:
+        return False
+    try:
+        sample = ImageOps.fit(image.convert("RGB"), (64, 64), method=Image.Resampling.LANCZOS)
+    except Exception:
+        return False
+    for raw_path in reference_paths:
+        try:
+            path = Path(raw_path)
+            if not path.is_file():
+                continue
+            with Image.open(path) as reference:
+                normalized = ImageOps.fit(
+                    ImageOps.exif_transpose(reference).convert("RGB"),
+                    (64, 64), method=Image.Resampling.LANCZOS,
+                )
+                difference = ImageChops.difference(sample, normalized).convert("RGB")
+                mean_difference = sum(difference.tobytes()) / (64 * 64 * 3)
+                # This deliberately catches byte-identical/resized/re-encoded copies,
+                # not merely images with a similar character or composition.
+                if mean_difference <= 2.0:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+async def _flow_direct_image_fallback_from_card(
+        page: Any, target: Any, request_context: Any, final_path: Path, *,
+        reference_paths: list[Path] | None = None, wait_seconds: float = 2.5,
+) -> tuple[Path | None, tuple[int, int] | None]:
+    """Download the pinned fresh Flow image through the authenticated browser context."""
+    viewer_opened = False
+    card_src = ""
+    try:
+        try:
+            card_images = await target.evaluate("""el => {
+                const root = el.matches?.('img') ? (el.closest('article,[data-testid*="card" i],[class*="card" i]') || el) : el;
+                const nodes = [...(root.matches?.('img') ? [root] : []), ...(root.querySelectorAll?.('img') || [])];
+                return nodes.map(img => ({
+                    src: String(img.currentSrc || img.src || img.getAttribute('data-src') || '').trim(),
+                    naturalWidth: Number(img.naturalWidth || 0), naturalHeight: Number(img.naturalHeight || 0)
+                })).filter(item => item.src);
+            }""")
+            card_images = card_images or []
+            card_images.sort(
+                key=lambda item: int(item.get("naturalWidth", 0)) * int(item.get("naturalHeight", 0)),
+                reverse=True,
+            )
+            card_src = str(card_images[0].get("src", "") or "").strip() if card_images else ""
+        except Exception as exc:
+            log.debug("[Flow Download] Не удалось прочитать <img> из привязанной карточки: %s", str(exc)[:160])
+
+        # Open only the already-anchored result. Never search/click arbitrary feed cards.
+        try:
+            preview = target.locator('img[src], img[data-src]').first
+            if await preview.count() and await preview.is_visible():
+                await preview.click(timeout=4_000)
+                viewer_opened = True
+            else:
+                await target.click(timeout=4_000)
+                viewer_opened = True
+        except Exception as exc:
+            log.debug("[Flow Download] Viewer не открылся; использую src привязанной карточки: %s", str(exc)[:140])
+
+        selected_src = ""
+        if viewer_opened:
+            deadline = time.monotonic() + max(0.25, float(wait_seconds))
+            while time.monotonic() < deadline:
+                try:
+                    candidates = await page.evaluate("""() => {
+                        const visible = el => {
+                            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                            return r.width >= 200 && r.height >= 100 && s.display !== 'none' &&
+                                s.visibility !== 'hidden' && Number(s.opacity || 1) > 0;
+                        };
+                        const scopes = [...document.querySelectorAll(
+                            '[role="dialog"],[aria-modal="true"],[class*="lightbox" i],'
+                            '[class*="viewer" i],[data-testid*="viewer" i],[data-testid*="lightbox" i]'
+                        )].filter(visible);
+                        const inScope = new Set(scopes.flatMap(scope => [...scope.querySelectorAll('img')]));
+                        const nodes = [...document.querySelectorAll('img')].filter(visible);
+                        return nodes.map(img => {
+                            const r = img.getBoundingClientRect();
+                            return {
+                                src: String(img.currentSrc || img.src || img.getAttribute('data-src') || '').trim(),
+                                naturalWidth: Number(img.naturalWidth || 0),
+                                naturalHeight: Number(img.naturalHeight || 0),
+                                renderedWidth: Number(r.width || 0), renderedHeight: Number(r.height || 0),
+                                inViewer: inScope.has(img),
+                                viewportAreaRatio: (r.width * r.height) / Math.max(1, innerWidth * innerHeight)
+                            };
+                        }).filter(item => item.src && item.naturalWidth >= 640 && item.naturalHeight >= 360);
+                    }""") or []
+                    viewer_candidates = [
+                        item for item in candidates
+                        if bool(item.get("inViewer")) or float(item.get("viewportAreaRatio", 0) or 0) >= 0.25
+                    ]
+                    viewer_candidates.sort(
+                        key=lambda item: (
+                            bool(item.get("inViewer")),
+                            int(item.get("naturalWidth", 0)) * int(item.get("naturalHeight", 0)),
+                        ), reverse=True,
+                    )
+                    if viewer_candidates:
+                        selected_src = str(viewer_candidates[0].get("src", "") or "").strip()
+                        break
+                except Exception as exc:
+                    log.debug("[Flow Download] Ожидание <img> в просмотре: %s", str(exc)[:120])
+                await asyncio.sleep(0.25)
+
+        # When the viewer is not available, use only the src collected from this
+        # verified fresh card (the target was anchored against the pre-submit baseline).
+        if not selected_src:
+            selected_src = card_src
+        parsed = urllib.parse.urlparse(selected_src)
+        host = (parsed.hostname or "").casefold()
+        trusted_source = (
+            parsed.scheme == "https"
+            and (host == "flow.google.com" and parsed.path.startswith("/asb/"))
+            or (parsed.scheme == "https" and host.endswith(".googleusercontent.com"))
+        )
+        if not trusted_source:
+            log.warning("[Flow Download] Прямой <img> fallback пропущен: не доверенный/пустой src свежей карточки.")
+            return None, None
+
+        try:
+            response = await request_context.get(selected_src, timeout=30_000)
+            status = int(getattr(response, "status", 0) or 0)
+            if status < 200 or status >= 300:
+                raise FlowTechnicalError(f"HTTP {status} при прямом скачивании изображения из Flow")
+            payload = await response.body()
+            if not payload:
+                raise FlowTechnicalError("Flow <img> fallback вернул пустой файл")
+            with Image.open(BytesIO(payload)) as opened:
+                opened.verify()
+            with Image.open(BytesIO(payload)) as opened:
+                source_image = ImageOps.exif_transpose(opened).convert("RGB")
+                width, height = source_image.size
+                if width < 640 or height < 360:
+                    raise FlowTechnicalError(
+                        f"Flow <img> fallback имеет слишком низкое разрешение: {width}x{height} (минимум 640x360)"
+                    )
+                if _flow_image_matches_local_reference(source_image, reference_paths):
+                    raise FlowTechnicalError(
+                        "Flow <img> fallback совпал с локальным эталоном персонажа; файл не сохраняю"
+                    )
+                final_path = Path(final_path)
+                final_path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = final_path.with_name(final_path.stem + f".{uuid.uuid4().hex}.tmp.jpg")
+                try:
+                    source_image.save(temp_path, format="JPEG", quality=95, optimize=True)
+                    if not temp_path.is_file() or temp_path.stat().st_size <= 0:
+                        raise FlowTechnicalError("Flow <img> fallback сохранил пустой JPEG")
+                    with Image.open(temp_path) as saved:
+                        saved.verify()
+                    os.replace(temp_path, final_path)
+                finally:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return final_path, (width, height)
+        except FlowTechnicalError:
+            raise
+        except Exception as exc:
+            log.warning("[Flow Download] Прямой <img> fallback не сработал: %s", str(exc)[:220])
+            return None, None
+    finally:
+        if viewer_opened:
+            try:
+                await page.keyboard.press("Escape")
+                log.info("[Flow Download] Открытый просмотр изображения закрыт; возвращаюсь к редактору Flow.")
+            except Exception as exc:
+                log.warning("[Flow Download] Не удалось закрыть просмотр изображения через Escape: %s", str(exc)[:160])
 
 
 async def _flow_direct_mp4_fallback_from_card(
@@ -15421,7 +15751,7 @@ class FlowController:
             box = await self.prompt_box()
             await box.click(force=True)
             await asyncio.sleep(0.2)
-            if FLOW_PARALLEL_WORKERS == 2 and self.worker_id in {"W1", "W2"}:
+            if FLOW_PARALLEL_WORKERS >= 1 and self.worker_id and str(self.worker_id).startswith("W"):
                 global FLOW_PARALLEL_LAST_SUBMIT_AT
                 async with FLOW_PARALLEL_SUBMIT_LOCK:
                     submit_delay = flow_submit_stagger_remaining(
@@ -17388,23 +17718,64 @@ class FlowController:
                     upscale_label, FLOW_UPSCALE_DOWNLOAD_TIMEOUT,
                 )
 
-        # Priority 2: the same image at native/original resolution.
-        download = await reopen_menu()
-        await self._resolve_verified_flow_download_target(fallback=True)
+        # Priority 2: the same image at native/original resolution. Flow has
+        # several localized layouts; try every explicit native label, never an upscale.
         native_options = (
-            ("720p", None),
-            ("Оригинальный размер", None),
-            ("Original size", None),
+            ("1K", None),
             ("Original", None),
+            ("Original size", None),
             ("Оригинал", None),
+            ("Исходный", None),
+            ("Оригинальный размер", None),
+            ("Standard", None),
+            ("720p", None),
         )
+
+        async def find_native_image_option():
+            for option_label, option_caption in native_options:
+                if not _flow_is_native_image_download_label(option_label):
+                    continue
+                option = await self.find_submenu_item(option_label, option_caption)
+                if option is not None:
+                    return option, option_label
+            return None, ""
+
+        async def try_direct_img_fallback():
+            fresh_target = await self._resolve_verified_flow_download_target(fallback=True)
+            reference_paths = list(getattr(self, "_last_effective_reference_images", []) or [])
+            for raw_path in list(reference_images or []):
+                if raw_path not in reference_paths:
+                    reference_paths.append(raw_path)
+            path, dimensions = await _flow_direct_image_fallback_from_card(
+                self.page, fresh_target, self.page.context.request, final_path,
+                reference_paths=reference_paths,
+            )
+            if path is not None and dimensions is not None:
+                width, height = dimensions
+                log.info(
+                    "[Flow Download] ✅ Fallback Original/IMG: готовое изображение загружено напрямую из свежей Flow-карточки | %sx%s | %s",
+                    width, height, path,
+                )
+                return path
+            return None
+
+        try:
+            download = await reopen_menu()
+        except Exception as menu_exc:
+            direct_path = await try_direct_img_fallback()
+            if direct_path is not None:
+                return direct_path
+            raise FlowTechnicalError(
+                "Не удалось повторно открыть меню изображения Flow; прямой <img> fallback также не сработал. "
+                "Готовая карточка сохранена в Flow."
+            ) from menu_exc
+        await self._resolve_verified_flow_download_target(fallback=True)
         native = None
         native_label = ""
-        for label, caption in native_options:
-            native = await self.find_submenu_item(label, caption)
-            if native is not None:
-                native_label = label
-                break
+        try:
+            native, native_label = await find_native_image_option()
+        except Exception as exc:
+            log.debug("[Flow Download] Не удалось раскрыть native-подменю при первом повторе: %s", str(exc)[:160])
 
         # In some Flow versions the main Download row itself downloads the
         # original image; in others it opens a resolution submenu. Preserve both
@@ -17418,16 +17789,28 @@ class FlowController:
                     lambda: self._click_verified_download_item(download), timeout=12,
                 )
                 return await save_image_download(dl, "Original (прямая загрузка)")
-            except PlaywrightTimeoutError:
+            except Exception as direct_menu_error:
                 await asyncio.sleep(0.6)
-                native = None
-                for label, caption in native_options:
-                    native = await self.find_submenu_item(label, caption)
-                    if native is not None:
-                        native_label = label
-                        break
+                log.debug(
+                    "[Flow Download] Прямая строка Download не начала загрузку: %s",
+                    str(direct_menu_error)[:150],
+                )
+                # Reopen the pinned card menu once more: in some Flow builds the
+                # first hover/click exposes the quality submenu only after a redraw.
+                try:
+                    download = await reopen_menu()
+                    await self._resolve_verified_flow_download_target(fallback=True)
+                    native, native_label = await find_native_image_option()
+                except Exception as retry_menu_exc:
+                    log.debug(
+                        "[Flow Download] Повторное открытие native-подменю не удалось: %s",
+                        str(retry_menu_exc)[:160],
+                    )
 
         if native is None:
+            direct_path = await try_direct_img_fallback()
+            if direct_path is not None:
+                return direct_path
             visible_items = self.page.locator("span.item-text")
             labels = []
             for i in range(min(await visible_items.count(), 30)):
@@ -17454,7 +17837,27 @@ class FlowController:
             dl = await self.wait_download_from_click(
                 lambda: self._click_verified_download_item(native), timeout=FLOW_DOWNLOAD_TIMEOUT,
             )
-        except PlaywrightTimeoutError as exc:
+        except Exception as exc:
+            # A native menu click can also fail to emit a download event. Reopen
+            # the pinned card and retry one explicit native submenu choice before
+            # falling back to the current-turn <img> source.
+            try:
+                download = await reopen_menu()
+                await self._resolve_verified_flow_download_target(fallback=True)
+                retry_native, retry_label = await find_native_image_option()
+                if retry_native is not None:
+                    dl = await self.wait_download_from_click(
+                        lambda: self._click_verified_download_item(retry_native),
+                        timeout=min(FLOW_DOWNLOAD_TIMEOUT, 25),
+                    )
+                    return await save_image_download(dl, f"{retry_label} (повтор native-подменю)")
+            except PlaywrightTimeoutError:
+                pass
+            except Exception as retry_exc:
+                log.debug("[Flow Download] Повтор native-загрузки не сработал: %s", str(retry_exc)[:160])
+            direct_path = await try_direct_img_fallback()
+            if direct_path is not None:
+                return direct_path
             body = re.sub(r"\s+", " ", await self.body_text()).strip()[-700:]
             detail = (
                 f"; апскейл ранее не начал загрузку за {FLOW_UPSCALE_DOWNLOAD_TIMEOUT}s"
@@ -17462,8 +17865,8 @@ class FlowController:
             )
             raise FlowTechnicalError(
                 f"Flow создал изображение, но загрузка '{native_label}' не началась за "
-                f"{FLOW_DOWNLOAD_TIMEOUT}s{detail}. Изображение в Flow не удалялось; "
-                f"текст страницы: {body}"
+                f"{FLOW_DOWNLOAD_TIMEOUT}s{detail}; прямой <img> fallback также не сработал. "
+                f"Изображение в Flow не удалялось; текст страницы: {body}"
             ) from exc
 
         return await save_image_download(dl, f"{native_label} (запасная загрузка)")
@@ -24920,26 +25323,30 @@ def normalize_intro_clip_duration(
 
 
 class ParallelFlowWorkerPool:
-    """Two independent browser workers that prefetch raw media only.
+    """1..4 independent browser workers that prefetch raw media only.
 
-    Image QA, mastering, timeline ordering, final stitching, and the single-threaded
-    MiDaS render remain in their established sequential pipeline stages.
+    Image QA, mastering, timeline ordering, final stitching, audio mix, covers,
+    and the single-threaded MiDaS render remain sequential in the main pipeline.
     """
 
     def __init__(self, manager: FlowAccountManager, playwright):
         self.root_manager = manager
         self.playwright = playwright
+        self.worker_ids = flow_parallel_worker_ids()
         self.worker_managers = {
-            "W1": manager.clone_for_worker("W1"),
-            "W2": manager.clone_for_worker("W2"),
+            worker_id: manager.clone_for_worker(worker_id) for worker_id in self.worker_ids
         }
 
     async def generate(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        if FLOW_PARALLEL_WORKERS != 2 or not jobs:
+        configured_worker_count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS)
+        if not jobs:
             return {}
-        # The sequential V87.6 path may have left one manager-owned browser open
-        # during prompt/reference preparation. Close only that controller before
-        # assigning leases to W1/W2 so it cannot collide with either worker's CDP port.
+        # Do not launch idle staggered Chrome workers when a small queue has fewer
+        # pending items (especially intro: start min(workers, missing_intro)).
+        worker_count = min(configured_worker_count, len(jobs))
+        worker_ids = flow_parallel_worker_ids(worker_count)
+        # The sequential manager may have left one browser open during prompt/reference
+        # preparation. Close only that controller before workers acquire exclusive leases.
         root_controller = self.root_manager.active_controller
         if root_controller is not None:
             try:
@@ -24947,6 +25354,7 @@ class ParallelFlowWorkerPool:
             finally:
                 self.root_manager.active_controller = None
                 self.root_manager.active_profile_name = None
+
         queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
         results: dict[str, dict[str, Any]] = {}
         for position, job in enumerate(jobs):
@@ -24958,12 +25366,30 @@ class ParallelFlowWorkerPool:
             item["key"] = job_key
             queues[kind].put_nowait(item)
 
+        # Be defensive if a caller changes the setting after pool construction.
+        for worker_id in worker_ids:
+            if worker_id not in self.worker_managers:
+                self.worker_managers[worker_id] = self.root_manager.clone_for_worker(worker_id)
+        preferences = assign_parallel_worker_preferences(
+            queues["video"].qsize(), queues["image"].qsize(), worker_count,
+        )
+        worker_span = "..".join((worker_ids[0], worker_ids[-1]))
+        log.info(
+            "[Parallel Flow] workers=%s | %s raw prefetch enabled | jobs video=%s image=%s",
+            worker_count, worker_span, queues["video"].qsize(), queues["image"].qsize(),
+        )
+
         async def run_worker(worker_id: str, preferred_kind: str) -> None:
             worker_manager = self.worker_managers[worker_id]
             worker_manager.current_project_state = self.root_manager.current_project_state
             worker_manager.current_character_bible = getattr(self.root_manager, "current_character_bible", {})
             context_token = FLOW_WORKER_CONTEXT.set(worker_id)
             try:
+                start_delay = flow_worker_start_delay(worker_id)
+                if start_delay > 0:
+                    log.info("[Parallel Flow] %s Chrome startup stagger %.1fs", worker_id, start_delay)
+                    await asyncio.sleep(start_delay)
+                log.info("[Parallel Flow] %s started; preferred queue=%s", worker_id, preferred_kind)
                 while True:
                     pending_kinds = {kind for kind, queue in queues.items() if not queue.empty()}
                     if not pending_kinds:
@@ -24976,18 +25402,18 @@ class ParallelFlowWorkerPool:
                         preferred_kind, pending_kinds, available_kinds,
                     )
                     if selected_kind not in available_kinds:
-                        # A sibling may currently hold the only profile for this media kind.
-                        # Wait for its lease to be released, but never spin when all eligible
-                        # profiles are actually paused or quota-blocked.
                         temporarily_busy = any(
-                            worker_manager.worker_has_selectable_profile(kind, include_other_worker_leases=True)
+                            worker_manager.worker_has_selectable_profile(
+                                kind, include_other_worker_leases=True,
+                            )
                             for kind in pending_kinds
                         )
-                        if temporarily_busy:
+                        if should_wait_for_parallel_profile(pending_kinds, available_kinds, temporarily_busy):
                             await asyncio.sleep(0.20)
                             continue
                         log.warning(
-                            "[Parallel Flow] %s оставляет недоступные очереди основному последовательному пути: %s",
+                            "[Parallel Flow] %s graceful stop: no selectable profile for pending queues=%s; "
+                            "remaining jobs return to sequential fallback.",
                             worker_id, ",".join(sorted(pending_kinds)),
                         )
                         break
@@ -24997,7 +25423,7 @@ class ParallelFlowWorkerPool:
                         continue
                     try:
                         log.info(
-                            "[Parallel Flow] %s забрал %s job=%s target=%s",
+                            "[Parallel Flow] %s grabbed %s job=%s target=%s",
                             worker_id, selected_kind, job["key"], Path(job["target_file"]).name,
                         )
                         target = Path(job["target_file"])
@@ -25033,19 +25459,21 @@ class ParallelFlowWorkerPool:
                     try:
                         await controller.disconnect(close_chrome=True)
                     except Exception as close_exc:
-                        log.warning("[Parallel Flow] %s: не удалось закрыть собственный Chrome: %s",
-                                    worker_id, str(close_exc)[:200])
+                        log.warning(
+                            "[Parallel Flow] %s: could not close its own Chrome: %s",
+                            worker_id, str(close_exc)[:200],
+                        )
                     worker_manager.active_controller = None
                     worker_manager.active_profile_name = None
-                # A cancelled connection attempt can still leave a reserved lease.
+                # Release any lease left by cancellation or a partially failed connect.
                 for profile in worker_manager.profiles:
                     worker_manager.release_profile_lease(profile)
                 FLOW_WORKER_CONTEXT.reset(context_token)
 
-        await asyncio.gather(
-            run_worker("W1", "video"),
-            run_worker("W2", "image"),
-        )
+        await asyncio.gather(*(
+            run_worker(worker_id, preference)
+            for worker_id, preference in zip(worker_ids, preferences)
+        ))
         return results
 
 
@@ -25267,7 +25695,7 @@ async def build_intro(
             intro_hero_path.name)
 
     parallel_pool = getattr(manager, "parallel_worker_pool", None)
-    if parallel_pool is not None and FLOW_PARALLEL_WORKERS == 2:
+    if parallel_pool is not None:
         intro_jobs: list[dict[str, Any]] = []
         for shot_index, shot in enumerate(intro["prompts"], start=1):
             raw_target = state.media_dir / f"intro_raw_{shot_index:02d}.mp4"
@@ -28028,7 +28456,7 @@ async def process_project(
         )
         parallel_prefetched_images: set[int] = set()
         parallel_pool = getattr(manager, "parallel_worker_pool", None)
-        if parallel_pool is not None and FLOW_PARALLEL_WORKERS == 2:
+        if parallel_pool is not None:
             parallel_jobs: list[dict[str, Any]] = []
             # Prepare only missing raw video files. Mastering remains in the existing
             # sequential video branch, after these source files have been downloaded.
@@ -28113,7 +28541,7 @@ async def process_project(
                     "reference_images": video_references, "setting_era_lock": setting_era_lock,
                 })
 
-            # Prepare prompts and references serially, then let W1/W2 generate only
+            # Prepare prompts and references serially, then let W1..W4 generate only
             # missing JPG source media. Image QA/content-safety checks remain below.
             for scene_index in image_batch_indices:
                 scene_record = state.data["main_clips"][scene_index]
@@ -30138,7 +30566,7 @@ def infer_initial_language_for_channel(channel_dir: Path) -> str | None:
 # ============================================================================
 
 
-def run_gui() -> None:
+def run_gui(default_parallel_workers: int | None = None) -> None:
     log.info("[Pipeline] Version: %s", PIPELINE_VERSION)
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -30239,14 +30667,17 @@ def run_gui() -> None:
 
     ttk.Label(root, text="Параллельные окна Flow:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
     combo_parallel_workers = ttk.Combobox(
-        root, values=["1", "2"], width=50, state="readonly"
+        root, values=["1", "2", "3", "4"], width=50, state="readonly"
     )
-    saved_workers = str(saved_settings.get("parallel_workers", 2))
-    combo_parallel_workers.current(0 if saved_workers == "1" else 1)
+    saved_worker_value = default_parallel_workers if default_parallel_workers is not None else saved_settings.get(
+        "parallel_workers", FLOW_PARALLEL_WORKERS,
+    )
+    saved_workers = str(normalize_parallel_workers(saved_worker_value))
+    combo_parallel_workers.current(["1", "2", "3", "4"].index(saved_workers))
     combo_parallel_workers.pack()
     ttk.Label(
         root,
-        text="1 — строго последовательный режим V87.6; 2 — два отдельных окна Flow с параллельной загрузкой raw-медиа",
+        text="1–4 отдельных окна Flow для параллельной загрузки raw-медиа; QA, мастеринг, MiDaS и монтаж остаются последовательными",
         justify="center", wraplength=560,
     ).pack(pady=(2, 4))
 
@@ -30323,7 +30754,7 @@ def run_gui() -> None:
         intro_enabled = intro_var.get()
         callouts_enabled = bool(callouts_var.get())
         burn_subtitles_enabled = bool(burn_subtitles_var.get())
-        parallel_workers = int(combo_parallel_workers.get() or "2")
+        parallel_workers = normalize_parallel_workers(combo_parallel_workers.get(), default=FLOW_PARALLEL_WORKERS)
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = text_provider_map.get(combo_text_provider.get(), "gemini")
         if text_provider == "groq" and not GROQ_API_KEYS:
@@ -30587,16 +31018,19 @@ async def run_pipeline(
 ) -> None:
     global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED
     CALLOUTS_GUI_ENABLED = bool(callouts_enabled)
-    if parallel_workers is not None:
-        FLOW_PARALLEL_WORKERS = int(parallel_workers)
-    if FLOW_PARALLEL_WORKERS not in {1, 2}:
-        raise ValueError("FLOW_PARALLEL_WORKERS must be 1 or 2")
+    FLOW_PARALLEL_WORKERS = normalize_parallel_workers(
+        parallel_workers if parallel_workers is not None else FLOW_PARALLEL_WORKERS,
+        default=4,
+    )
     FLOW_FILE_DIALOG_LOCK = asyncio.Lock()
     FLOW_PARALLEL_SUBMIT_LOCK = asyncio.Lock()
     FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
     ACTIVE_TTS_CHANNEL_NAME = str(channel_name or "").strip()
-    log.info("[Parallel Flow] workers=%s | %s", FLOW_PARALLEL_WORKERS,
-             "W1/W2 raw prefetch enabled" if FLOW_PARALLEL_WORKERS == 2 else "strict V87.6 sequential path")
+    worker_labels = flow_parallel_worker_ids(FLOW_PARALLEL_WORKERS)
+    log.info(
+        "[Parallel Flow] workers=%s | %s raw prefetch enabled",
+        FLOW_PARALLEL_WORKERS, "..".join((worker_labels[0], worker_labels[-1])),
+    )
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
@@ -30693,9 +31127,7 @@ async def run_pipeline(
 
     try:
         async with async_playwright() as playwright:
-            manager.parallel_worker_pool = (
-                ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None
-            )
+            manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)
             for folder in project_folders:
                 # Persist before any work. If Ctrl+C/terminal close happens, next launch
                 # puts this same project first instead of restarting at a fresh folder.
@@ -30756,8 +31188,14 @@ if __name__ == "__main__":
     # later attaches to an already-running profile process. PromotionsEnabled is
     # dynamically refreshed by Chrome; newly launched profiles also reapply it.
     configure_chrome_suppress_prompts_policy()
+    parser = argparse.ArgumentParser(description="Flow pipeline")
+    parser.add_argument(
+        "--parallel-workers", type=normalize_parallel_workers, default=None,
+        help="число параллельных raw-prefetch окон Flow (1..4; значения вне диапазона автоматически ограничиваются)",
+    )
+    cli_args, _unknown_args = parser.parse_known_args()
     try:
-        run_gui()
+        run_gui(default_parallel_workers=cli_args.parallel_workers)
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")
     except Exception as exc:
