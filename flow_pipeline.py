@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-14-V88.6.3-FLOW-GALLERY-PROMINENT-PERSON-FIX"
+PIPELINE_VERSION = "2026-12-15-V88.6.5-UNIVERSAL-CAST-AUDIO-RETRY-FIX"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -224,7 +224,7 @@ CHARACTER_REFERENCE_DIR_NAME = "character_references"
 CHANNEL_HERO_REFERENCE_DIR_NAME = "etalon"
 SUPPORTED_REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_PRIMARY_CHARACTER_REFERENCES = 10
-SCENE_PLAN_VERSION = "contextual-action-priority-v13-location-scope-shot-framing-crowd-bg-clip-sync-v8841"
+SCENE_PLAN_VERSION = "contextual-action-priority-v14-crowd-official-grounding-v8864"
 SCENE_PLAN_BATCH_SIZE = 10
 SCENE_PLAN_CLIP_FIDELITY_RULES = (
     "STRICT CLIP-TO-NARRATION BINDING: each [CLIP n] description must illustrate ONLY the CURRENT NARRATION "
@@ -651,8 +651,8 @@ INTRO_TARGET_SECONDS = FLOW_CLIP_SECONDS * INTRO_SHOT_COUNT  # legacy display es
 INTRO_CLIP_TARGET_SECONDS = 7.0
 INTRO_CLIP_MIN_SECONDS = 6.5
 INTRO_CLIP_MAX_SECONDS = 7.3
-INTRO_PLAN_VERSION = "floating-intro-6p5-7p3-target7-no-freeze-v87.4"
-INTRO_STORYBOARD_VERSION = "floating-intro-7s-unified-frame-v7-location-id-minor-clothing-v88.2.1"
+INTRO_PLAN_VERSION = "floating-intro-channel-variety-4to6-v8864"
+INTRO_STORYBOARD_VERSION = "floating-intro-populated-cast-animal-ref-v8864"
 ENABLE_FLOW_INTRO_DEFAULT = True
 
 # ------------------------------------------------------------
@@ -765,6 +765,29 @@ _CHANNEL_HISTORY_LOCKS: dict[str, Any] = {}
 _CHANNEL_HISTORY_LOCKS_GUARD = threading.Lock()
 ACTIVE_CHANNEL_HISTORY_ID = ""
 ACTIVE_VARIETY_PROFILE: dict[str, Any] = {}
+CHANNEL_THUMBNAIL_STYLE_PROFILES = {
+    "warm_golden_close": (
+        "warm natural late-afternoon documentary key light, restrained golden highlights, close readable subject, "
+        "authentic skin and material colour, realistic contrast"
+    ),
+    "cool_moody_contrast": (
+        "cool blue-grey ambient light with restrained warm practical highlights, documentary realism, "
+        "clear facial detail and controlled shadow separation"
+    ),
+    "dramatic_silhouette_depth": (
+        "natural backlight and layered foreground/background depth, readable realistic silhouettes, "
+        "subtle atmospheric perspective, no theatrical fantasy lighting"
+    ),
+    "natural_overcast_wide": (
+        "soft natural overcast daylight, wider environmental composition, balanced documentary colours, "
+        "clear subject-to-location relationship"
+    ),
+    "high_contrast_side_light": (
+        "natural directional side light, strong but realistic subject/background separation, "
+        "visible texture and shadow detail, documentary photographic treatment"
+    ),
+}
+
 CHANNEL_THUMBNAIL_CUES = (
     "warm amber rim light with a restrained deep-teal palette; place the main hero on the left third",
     "cool blue-hour dusk with muted copper highlights; place the main hero on the right third",
@@ -1654,10 +1677,40 @@ def resolve_channel_history_id(channel_name: str, state_data: dict[str, Any] | N
     return stored or configured or str(channel_name or "").strip() or "unknown-channel"
 
 
-def build_channel_variety_profile(channel_id: str, project_name: str, script_hash: str) -> dict[str, Any]:
+def _history_variety_value(row: dict[str, Any], key: str) -> Any:
+    if not isinstance(row, dict):
+        return None
+    direct = row.get(key)
+    if direct not in (None, ""):
+        return direct
+    profile = row.get("variety_profile", {})
+    return profile.get(key) if isinstance(profile, dict) else None
+
+
+def choose_channel_thumbnail_style_profile(
+        channel_id: str, project_name: str, script_hash: str,
+        history_entries: list[dict[str, Any]] | None = None,
+) -> str:
+    options = list(CHANNEL_THUMBNAIL_STYLE_PROFILES)
+    previous = next((str(_history_variety_value(row, "thumbnail_style_profile") or "").strip()
+                     for row in (history_entries or []) if _history_variety_value(row, "thumbnail_style_profile")), "")
+    available = [value for value in options if value != previous] or options
+    digest = hashlib.sha256(f"{channel_id}|{project_name}|{script_hash}|thumbnail-style".encode("utf-8")).digest()
+    return available[int.from_bytes(digest[:4], "big") % len(available)]
+
+
+def build_channel_variety_profile(
+        channel_id: str, project_name: str, script_hash: str,
+        history_entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     identity = f"{channel_id}\0{project_name}\0{script_hash}"
     digest = hashlib.sha256(identity.encode("utf-8", errors="ignore")).digest()
     fraction = lambda index: digest[index] / 255.0
+    history = [row for row in (history_entries or []) if isinstance(row, dict)]
+    previous_count = next((int(_history_variety_value(row, "intro_clip_count"))
+                           for row in history if str(_history_variety_value(row, "intro_clip_count") or "").isdigit()), None)
+    count_options = [value for value in (4, 5, 6) if value != previous_count] or [4, 5, 6]
+    intro_clip_count = count_options[digest[6] % len(count_options)]
     return {
         "veo_share": round(0.28 + fraction(0) * 0.10, 3),
         "tts_chunk_pause_s": round(0.25 + fraction(1) * 0.11, 3),
@@ -1667,23 +1720,44 @@ def build_channel_variety_profile(channel_id: str, project_name: str, script_has
             "saturation": round(0.96 + fraction(4) * 0.04, 3),
             "noise_alls": 2 + digest[5] % 3,
         },
+        "intro_clip_count": intro_clip_count,
+        "thumbnail_style_profile": choose_channel_thumbnail_style_profile(
+            channel_id, project_name, script_hash, history,
+        ),
     }
 
 
-def initialize_channel_variety_profile(state, channel_id: str, project_name: str, script_hash: str) -> dict[str, Any]:
+def initialize_channel_variety_profile(
+        state, channel_id: str, project_name: str, script_hash: str,
+        history_entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     signature = f"{channel_id}\0{project_name}\0{script_hash}"
     existing = state.data.get("variety_profile")
-    if state.data.get("variety_profile_signature") == signature and isinstance(existing, dict):
+    try:
+        existing_intro_count = int(existing.get("intro_clip_count", 0) or 0) if isinstance(existing, dict) else 0
+    except (TypeError, ValueError, OverflowError):
+        existing_intro_count = 0
+    reusable = (
+        state.data.get("variety_profile_signature") == signature and isinstance(existing, dict)
+        and existing_intro_count in {4, 5, 6}
+        and str(existing.get("thumbnail_style_profile", "")) in CHANNEL_THUMBNAIL_STYLE_PROFILES
+    )
+    if reusable:
         profile = dict(existing)
     else:
-        profile = build_channel_variety_profile(channel_id, project_name, script_hash)
+        profile = build_channel_variety_profile(
+            channel_id, project_name, script_hash,
+            history_entries if history_entries is not None else load_channel_history(channel_id).get("entries", []),
+        )
         state.data["variety_profile"] = profile
         state.data["variety_profile_signature"] = signature
         state.save()
+    state.data["thumbnail_style_profile"] = str(profile.get("thumbnail_style_profile", ""))
     log.info(
-        "[Channel Variety] project=%s | veo_share=%.3f | tts_pause=%.3fs | ambient_gain=%.2fdB | look=%s",
+        "[Channel Variety] project=%s | veo_share=%.3f | tts_pause=%.3fs | ambient_gain=%.2fdB | look=%s | intro_clip_count=%s | thumbnail_style_profile=%s",
         project_name, float(profile["veo_share"]), float(profile["tts_chunk_pause_s"]),
         float(profile["ambient_gain_db"]), profile.get("look_pass", {}),
+        int(profile.get("intro_clip_count", 5)), profile.get("thumbnail_style_profile", ""),
     )
     return profile
 
@@ -1736,6 +1810,19 @@ def build_channel_history_record_from_state(state_data: dict[str, Any], project_
          "role": str(row.get("narrative_role", row.get("role", "")) or "").strip()}
         for row in characters if isinstance(row, dict) and str(row.get("name", "")).strip()
     ][:12]
+    intro_data = data.get("intro", {}) if isinstance(data.get("intro"), dict) else {}
+    intro_plan_data = intro_data.get("plan", {}) if isinstance(intro_data.get("plan"), dict) else {}
+    raw_intro_count = (
+        intro_plan_data.get("clip_count")
+        or len(intro_data.get("clip_durations", []))
+        or (data.get("variety_profile", {}).get("intro_clip_count", 0)
+            if isinstance(data.get("variety_profile"), dict) else 0)
+        or 0
+    )
+    try:
+        history_intro_clip_count = max(0, int(raw_intro_count))
+    except (TypeError, ValueError, OverflowError):
+        history_intro_clip_count = 0
     return {
         "completed_at": now_iso(), "project_name": str(data.get("project") or project_name),
         "script_hash": str(data.get("source_script_sha256", "") or ""),
@@ -1746,6 +1833,9 @@ def build_channel_history_record_from_state(state_data: dict[str, Any], project_
         "story_fingerprint": build_story_fingerprint(story, bible),
         "story_keywords": _channel_story_keywords(story, bible, 60),
         "story_entities": entities, "thumbnail_cue": str(data.get("thumbnail_cue", "") or ""),
+        "intro_clip_count": history_intro_clip_count,
+        "thumbnail_style_profile": str(data.get("thumbnail_style_profile", "") or
+                                          (data.get("variety_profile", {}).get("thumbnail_style_profile", "") if isinstance(data.get("variety_profile"), dict) else "")),
         "used_ambients": list(dict.fromkeys(ambients)), "used_sfx": list(dict.fromkeys(sfx)),
         "variety_profile": dict(data.get("variety_profile", {}) or {}),
     }
@@ -6691,6 +6781,28 @@ def select_primary_reference_characters(
     return selected
 
 
+def _animal_breed_identity_lock(entry: dict[str, Any]) -> str:
+    """Return a stable breed-specific morphology/coat lock for animal reference portraits."""
+    evidence = " ".join(str(entry.get(key, "") or "") for key in (
+        "name", "species", "type", "breed", "description", "visual_description", "distinctive_features",
+    )).casefold()
+    if re.search(r"(?:german\s+shepherd|немецк\w*\s+овчарк\w*)", evidence):
+        return (
+            "BREED IDENTITY LOCK — this animal is a German Shepherd / немецкая овчарка. Preserve the recognizable "
+            "German Shepherd head and muzzle proportions, strong tapered muzzle, erect pointed triangular ears, "
+            "shepherd body proportions and the canonical black-and-tan / sable coat pattern specified in the bible. "
+            "Dirt, wetness, tangled or matted fur, and thin condition may affect grooming/coat neatness only; they must "
+            "not change the breed, muzzle, ear shape, head structure or breed-specific coat pattern into a generic mixed-breed dog."
+        )
+    if re.search(r"(?:golden\s+retriever|золотист\w*\s+ретривер)", evidence):
+        return "BREED IDENTITY LOCK — preserve the recognizable Golden Retriever head, muzzle, ear shape, proportions and golden coat; dirt or matted fur must not change the breed."
+    if re.search(r"(?:labrador\s+retriever|лабрадор)", evidence):
+        return "BREED IDENTITY LOCK — preserve the recognizable Labrador head, broad muzzle, ear shape, body proportions and canonical coat colour; dirt or matted fur must not change the breed."
+    if re.search(r"(?:husky|хаски|сибирск\w*\s+хаски)", evidence):
+        return "BREED IDENTITY LOCK — preserve the recognizable Husky head, muzzle, erect ears, proportions and canonical coat/mask pattern; dirt or matted fur must not change the breed."
+    return ""
+
+
 def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str, Any] | None = None) -> str:
     """Create a single-subject, neutral reference portrait prompt from the locked bible."""
     name = str(entry.get("name", "the main character")).strip()
@@ -6698,7 +6810,8 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
     identity = "; ".join(
         f"{label}: {entry.get(key, 'not specified')}"
         for key, label in (
-            ("age_or_stage", "age/stage"), ("face_or_head", "face/head geometry"),
+            ("age_or_stage", "age/stage"), ("species", "species"), ("type", "animal type"),
+            ("breed", "specific breed"), ("face_or_head", "face/head geometry"),
             ("skin_tone_or_coat", "skin tone/coat"), ("hair_or_mane", "hair/mane"),
             ("eyes", "eyes"), ("build_or_body", "build/body"),
             ("distinctive_features", "permanent distinctive features"),
@@ -6707,6 +6820,7 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
         if str(entry.get(key, "")).strip() and str(entry.get(key, "")).strip().casefold() not in {"not specified",
                                                                                                   "not applicable"}
     )
+    breed_lock = _animal_breed_identity_lock(entry) if kind == "animal" else ""
     era = str((setting_context or {}).get("time_period", "the story's authentic time period"))
     setting = str((setting_context or {}).get("setting", "a simple neutral studio background"))
     if kind == "animal":
@@ -6720,7 +6834,9 @@ def character_reference_prompt(entry: dict[str, Any], setting_context: dict[str,
         "eyes visible, natural anatomy and skin/fur texture, clear even illumination, plain uncluttered neutral background, "
         "no other people or animals, no collage, no split panels, no props covering the face. "
         f"CANONICAL IDENTITY — preserve exactly: {identity or str(entry.get('continuity_lock', 'Use one stable, plausible identity'))}. "
-        f"Story period: {era}. Setting/visual context: {setting}. "
+        f"{breed_lock} "
+        + ("ANIMAL BREED PRESERVATION — retain the exact breed described in the character bible, including recognizable muzzle/head geometry, ear set and breed-specific coat pattern/colour. Dirt, wetness, matted fur, scars or thin condition may alter grooming/health appearance only; never turn a named pure breed into a generic or different breed. " if kind == "animal" else "")
+        + f"Story period: {era}. Setting/visual context: {setting}. "
         "Reproduce the exact canonical wardrobe/equipment, garment types, colours, layers and accessories from the character_bible; do not substitute generic clothing or omit distinctive items. No text, labels, captions, watermark, logo, decorative frame, or letterboxing. "
         "One image with one subject only; prioritize a clearly readable, repeatable face/head identity over dramatic styling. "
         f"\n\n{visual_style_rules('image')}"
@@ -6884,7 +7000,7 @@ def upgrade_supporting_cast_if_protagonist_present(
     protagonist = _story_protagonist_entry(character_bible)
     if protagonist is None:
         return mode
-    current_scene_text = " ".join((str(narration or ""), str(visual_prompt or "")))
+    current_scene_text = str(narration or "")
     if not _text_mentions_character(current_scene_text, protagonist):
         return mode
     if clip_number is None:
@@ -6895,6 +7011,27 @@ def upgrade_supporting_cast_if_protagonist_present(
             clip_number,
         )
     return "BOTH"
+
+
+def protagonist_exclusion_instruction_for_scene(
+        narration_text: str, cast_mode: str,
+        character_bible: dict[str, Any] | None = None,
+) -> str:
+    """Keep the lead out of NONE/SUPPORTING scenes unless named in this exact narration beat."""
+    mode = str(cast_mode or "").strip().upper()
+    if mode not in {"NONE", "SUPPORTING"}:
+        return ""
+    protagonist = _story_protagonist_entry(character_bible)
+    if protagonist is None or _text_mentions_character(str(narration_text or ""), protagonist):
+        return ""
+    return (
+        "CURRENT-BEAT PROTAGONIST EXCLUSION — The story protagonist / lead narrator is NOT part of this frame "
+        "unless their actual name or surname is spoken in the CURRENT narration segment. Do not insert the lead "
+        "character, do not copy the lead etalon's face, body, hair, age, clothing or silhouette, and do not infer "
+        "their presence from the Character Bible, surrounding scenes, setting context or visual prompt template. "
+        "For CAST=SUPPORTING, show only the secondary people explicitly required by this beat; for CAST=NONE, "
+        "show no protagonist or other humans unless the scene's own CAST rules expressly allow them."
+    )
 
 
 def find_channel_hero_reference(
@@ -7501,7 +7638,22 @@ def _should_attach_animal_reference(
     family = _animal_reference_species_family(animal_entry)
     if not family:
         return False
-    # A species word cannot identify one particular companion if the bible has multiple animals of that species.
+    identity = " ".join(str(animal_entry.get(key, "") or "") for key in (
+        "name", "species", "type", "breed", "description", "visual_description", "distinctive_features",
+    )).casefold()
+    breed_markers = {
+        "dog": (
+            (r"(?:german\s+shepherd|немецк\w*\s+овчарк\w*)", r"(?:german\s+shepherd|немецк\w*\s+овчарк\w*|\bshepherd\b|овчарк\w*)"),
+            (r"(?:golden\s+retriever|золотист\w*\s+ретривер)", r"(?:golden\s+retriever|золотист\w*\s+ретривер)"),
+            (r"(?:labrador(?:\s+retriever)?|лабрадор)", r"(?:labrador(?:\s+retriever)?|лабрадор)"),
+            (r"(?:siberian\s+husky|husky|сибирск\w*\s+хаски|хаски)", r"(?:siberian\s+husky|husky|сибирск\w*\s+хаски|хаски)"),
+        ),
+        "cat": ((r"(?:persian\s+cat|персидск\w*\s+кошк\w*)", r"(?:persian\s+cat|персидск\w*\s+кошк\w*)"),),
+    }
+    for identity_pattern, scene_pattern in breed_markers.get(family, ()):
+        if re.search(identity_pattern, identity, re.I) and re.search(scene_pattern, evidence, re.I):
+            return True
+    # A generic species word cannot identify one particular companion if the bible has multiple animals of that species.
     same_species_entries = [entry for entry in pool if _animal_reference_species_family(entry) == family]
     if len(same_species_entries) != 1:
         return False
@@ -7572,7 +7724,16 @@ def references_for_scene(
     }
     pool = [entry for entry in entries if isinstance(entry, dict)]
 
+    animal_entries = [
+        entry for entry in pool
+        if str(entry.get("kind", "")).casefold() == "animal"
+        or _animal_reference_species_family(entry) in {"donkey", "mule", "horse", "dog", "cat", "goat"}
+    ]
+    animal_evidence = " ".join((str(scene_narration or ""), str(scene_description or "")))
+
     def visible(entry: dict[str, Any]) -> bool:
+        if str(entry.get("kind", "")).casefold() == "animal" or _animal_reference_species_family(entry):
+            return _should_attach_animal_reference(entry, animal_evidence, animal_entries)
         return _scene_character_is_explicitly_visible(entry, combined, pool)
 
     # Protagonist identity is story-level state: never rank it by mentions in the
@@ -7648,7 +7809,7 @@ def references_for_scene(
     # Explicit CAST=PROTAGONIST/BOTH binds to the story-level protagonist reference, even when the name is absent from the current prompt.
     protagonist_for_scene = protagonist_entry
     if cast_mode == "SUPPORTING" and protagonist_for_scene is not None:
-        if _text_mentions_character(" ".join((combined, scene_narration)), protagonist_for_scene):
+        if _text_mentions_character(str(scene_narration or ""), protagonist_for_scene):
             cast_mode = "BOTH"
             log.info(
                 "[Flow Reference] CAST=SUPPORTING upgraded to CAST=BOTH: protagonist is explicitly named in this scene."
@@ -7952,7 +8113,7 @@ MAIN_VIDEO_INSERT_TARGET_DUR = 8.0
 MAIN_VIDEO_INSERT_ALLOW_CLIMAX_PAIR = True
 
 
-def plan_floating_intro(segments, audio_duration):
+def plan_floating_intro(segments, audio_duration, preferred_clip_count: int | None = None):
     """Plan versioned ~7s intro windows around Whisper pauses without 8s freeze tails."""
     duration = max(0.0, float(audio_duration or 0.0))
     if duration <= 0.0:
@@ -7978,6 +8139,10 @@ def plan_floating_intro(segments, audio_duration):
     # Every shot gets a real-motion window; never assume that the 8s main-scene
     # duration also applies to the floating intro.
     physically_possible = max(1, int(max(0.0, duration - minimum) // minimum) + 1)
+    if preferred_clip_count is not None:
+        preferred = max(4, min(6, int(preferred_clip_count)))
+        selected_count = min(preferred, physically_possible)
+        lower = upper = selected_count
     upper = min(upper, physically_possible)
     lower = min(lower, upper)
 
@@ -8716,6 +8881,7 @@ The `cast` metadata controls which reference image Python attaches to Flow befor
 RULES:
 {visual_style_rules("video")}
 {universal_visual_guardrails(target_lang, "ANY")}
+- POPULATED-ROOM GROUNDING: when the exact shot narration names a judge, auctioneer, official, witnesses, jurors, workers, farmers, buyers, crowd or any people group, set CAST=SUPPORTING (or BOTH only if the protagonist is also explicitly in this exact beat) and show those people physically present in the correct positions. Never turn a narrated courtroom, auction or gathering into an empty hall or a few isolated props. Explicit narration that a place is empty/unoccupied overrides this rule.
 - Match the exact period, location, environment, wardrobe and atmosphere established by the setting_era_lock and opening narration; do not assume a historical setting.
 - {SETTING_ERA_PROMPT_RULES}
 - LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
@@ -8804,10 +8970,14 @@ Example shape:
                     if _is_audience_meta_narration(narration_excerpt):
                         cast_mode = "NONE"
                         raw_prompt = _audience_meta_visual_description(narration_excerpt)
+                    if cast_mode == "NONE" and _scene_requires_populated_humans(narration_excerpt, raw_prompt):
+                        cast_mode = "SUPPORTING"
+                        log.info("[Intro] Shot %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated crowd/official subject)", index)
                     locked_prompt = (append_relevant_character_locks(raw_prompt, characters or {}, raw_prompt,
                                                                         max_characters=MAX_PRIMARY_CHARACTER_REFERENCES)
                                      if cast_mode != "NONE" else raw_prompt)
                     locked_prompt += "\n\n" + contextual_visual_integrity_rules(context or {}, cast_mode, target_lang, reference_attached=cast_mode in {"PROTAGONIST", "BOTH"})
+                    locked_prompt = _apply_populated_humans_prompt(locked_prompt, narration_excerpt, raw_prompt, characters)
                     raw_location_id = str(item.get("LOCATION", item.get("location", "NONE")) or "NONE").strip().upper()
                     valid_location_ids = {str(loc.get("id", "") or "").upper() for loc in ((location_bible or {}).get("locations", []) if isinstance(location_bible, dict) else []) if isinstance(loc, dict)}
                     if raw_location_id not in valid_location_ids:
@@ -8815,6 +8985,7 @@ Example shape:
                     location_entry = resolve_location_for_scene(location_bible, f"LOCATION={raw_location_id}", narration_excerpt, raw_prompt)
                     location_id = str((location_entry or {}).get("id", "") or "NONE").upper()
                     locked_prompt = apply_location_prompt_lock(locked_prompt, location_bible, f"LOCATION={location_id}", narration_excerpt)
+                    locked_prompt = apply_story_world_continuity_anchor(locked_prompt, context, location_bible, f"LOCATION={location_id}", narration_excerpt)
                     locked_prompt = sanitize_animal_simile_artifacts(locked_prompt, narration_excerpt)
                     locked_prompt = apply_minor_full_clothing_guard(locked_prompt, characters or {})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
@@ -8867,6 +9038,7 @@ Example shape:
         prompt_core = f"{style_prefix}; {shot_core}"
         location_id = str((resolve_location_for_scene(location_bible, excerpt) or {}).get("id", "") or "NONE").upper()
         prompt_core = apply_location_prompt_lock(prompt_core, location_bible, f"LOCATION={location_id}", excerpt)
+        prompt_core = apply_story_world_continuity_anchor(prompt_core, context, location_bible, f"LOCATION={location_id}", excerpt)
         prompt_core = sanitize_animal_simile_artifacts(prompt_core, excerpt)
         prompt_core = apply_minor_full_clothing_guard(prompt_core, characters or {})
         cast_mode = "NONE"
@@ -8875,6 +9047,9 @@ Example shape:
             if first_character and re.search(rf"(?<!\w){re.escape(str(first_character))}(?!\w)", excerpt,
                                              re.IGNORECASE):
                 cast_mode = "PROTAGONIST"
+        if cast_mode == "NONE" and _scene_requires_populated_humans(excerpt, prompt_core):
+            cast_mode = "SUPPORTING"
+            log.info("[Intro] Shot %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated crowd/official subject)", index + 1)
         shot = {
             "shot": index + 1,
             "cast": cast_mode,
@@ -8883,7 +9058,7 @@ Example shape:
             "narration_start": float(window.get("start", index * FLOW_CLIP_SECONDS)),
             "narration_end": float(window.get("end", (index + 1) * FLOW_CLIP_SECONDS)),
             "narration_excerpt": excerpt,
-            "prompt": prompt_core,
+            "prompt": _apply_populated_humans_prompt(prompt_core, excerpt, prompt_core),
         }
         if cast_mode != "NONE":
             shot["prompt"] = append_relevant_character_locks(
@@ -8902,12 +9077,36 @@ Example shape:
     return fallback
 
 
+def _scene_populated_humans_evidence_text(
+        narration_text: str, scene_description: str = "",
+) -> str:
+    """Use only this scene's spoken words; use a short clean direction only if speech is absent."""
+    narration = re.sub(r"\s+", " ", str(narration_text or "")).strip()
+    if narration:
+        return _scene_subject_text(narration)[:1200]
+
+    fallback = _scene_subject_text(str(scene_description or ""))
+    if not fallback:
+        return ""
+    # A fallback direction may be a serialized plan/prompt. Keep only the first
+    # compact scene-specific clause and discard setting/continuity/bible boilerplate.
+    fallback = re.split(
+        r"(?i)\b(?:SETTING(?: CONTEXT| ERA LOCK)?|LOCATION BIBLE|GLOBAL CHARACTER CONTINUITY|"
+        r"WORLD CONTINUITY|LOCATION CONTINUITY|CHARACTER BIBLE|CURRENT SEGMENT|TEXT BEFORE|TEXT AFTER|RULES)\s*:",
+        fallback,
+        maxsplit=1,
+    )[0]
+    fallback = re.sub(r"(?i)\b(?:CAST|CROWD_BG|LOCATION_SCOPE|LOCATION)\s*=\s*[^|;]+", " ", fallback)
+    fallback = re.sub(r"\s+", " ", fallback).strip(" |;,-")
+    return fallback[:420]
+
+
 def _scene_has_explicit_human_subject_and_visible_action(
         narration: str, scene_description: str = "",
         character_bible: dict[str, Any] | None = None,
 ) -> bool:
     """Detect a human role/name tied to a concrete visible action, state, or presence cue."""
-    raw_current = " ".join((str(narration or ""), str(scene_description or "")))
+    raw_current = _scene_populated_humans_evidence_text(narration, scene_description)
     current = _normalize_character_match_text(raw_current).casefold()
     if not current.strip():
         return False
@@ -9537,6 +9736,135 @@ def scene_shot_framing(*texts: str, default: str = "medium_three_quarter") -> st
     return normalize_shot_framing(default)
 
 
+POPULATED_HUMANS_PROMPT_RULE = (
+    "POPULATED HUMAN SUBJECT LOCK — The people/officials/groups explicitly named by the current narration "
+    "MUST be physically visible in this frame, in their proper real-world positions. If a judge is named, "
+    "show the judge at the judge's bench; if a courtroom audience, jurors or witnesses are named, show them "
+    "seated in the courtroom; if farmers, butchers, buyers or auctioneers are named, show those people around "
+    "the auction ring or relevant working area. Show actual people with believable faces/bodies and appropriate "
+    "period clothing, not an empty hall, vacant benches, an isolated prop, or clothing/boots standing without people."
+)
+
+
+def _scene_requires_populated_humans(
+        scene_text: str, scene_description: str = "",
+        character_bible: dict[str, Any] | None = None,
+) -> bool:
+    """Require narrated officials/groups only when the current beat actually names them."""
+    evidence = _scene_populated_humans_evidence_text(scene_text, scene_description)
+    current = _normalize_character_match_text(evidence).casefold()
+    if not current:
+        return False
+
+    # Explicitly empty/unoccupied places are authoritative even if another word
+    # in the same narration mentions a courtroom, hall, or gathering.
+    empty_place = re.compile(
+        r"(?i)(?<![A-Za-zА-Яа-яЁё])(?:пуст\w*\s+(?:зал\w*|комнат\w*|ангар\w*|помещен\w*|суд\w*)|"
+        r"опустевш\w*|безлюдн\w*|ни\s+души|никого\s+не\s+было|никого\s+нет|"
+        r"empty\s+(?:hall|room|hangar|courtroom|building)|deserted|unoccupied|no\s+one\s+there)(?![A-Za-zА-Яа-яЁё])"
+    )
+    if empty_place.search(current):
+        return False
+
+    left = r"(?<![A-Za-zА-Яа-яЁё])"
+    right = r"(?![A-Za-zА-Яа-яЁё])"
+    patterns = (
+        left + r"(?:судья|судьи|судье|судью|судьёй|судьей|судей|судьям|судьями|судьях)" + right,
+        left + r"(?:аукционист\w*|прокурор\w*|адвокат\w*|присяжн\w*|свидетел\w*|"
+        r"судебн\w*\s+пристав\w*|полицейск\w*|шериф\w*|офицер\w*|детектив\w*|"
+        r"следовател\w*|охранник\w*|врач\w*|доктор\w*|медсестр\w*|фермер\w*|мясник\w*|"
+        r"перекупщик\w*|покупател\w*|торгов(?:ец|ц)\w*|продав(?:ец|ц)\w*|рабоч\w*|"
+        r"солдат\w*|ветеран\w*|священник\w*|пастор\w*|учител\w*|чиновник\w*|"
+        r"judge|auctioneer|prosecutor|lawyer|attorney|jury|juror|witness|bailiff|sheriff|officer|"
+        r"detective|doctor|farmer|butcher|buyer|dealer|merchant)" + right,
+        left + r"(?:толп\w*|люд(?:и|ей|ям|ьми|ях)|народ\w*|зрител\w*|публик\w*|"
+        r"присутствующ\w*|собравш\w*|очеред\w*|сосед\w*|гост\w*|прохож\w*|дет(?:и|ей|ям|ьми|ях)|"
+        r"мужчин\w*|женщин\w*|старик\w*|старух\w*|crowd|spectators|audience|onlookers|"
+        r"bystanders|passers?by|passer-by|passers-by|villagers|townspeople|people|farmers|buyers|children)" + right,
+        r"(?i)(?<![A-Za-zА-Яа-яЁё])(?:полный\s+зал|переполненн\w*\s+зал|зал\s+суда|"
+        r"зал\s+замер|в\s+зале\s+повис|задних\s+рядов|packed\s+courtroom|crowded\s+hall)"
+        r"(?![A-Za-zА-Яа-яЁё])",
+    )
+    if any(re.search(pattern, current, flags=re.IGNORECASE) for pattern in patterns):
+        return True
+    # Named Bible characters count only when their name is actually spoken in
+    # the current narration; Character Bible descriptions are never evidence.
+    return _scene_has_explicit_human_subject_and_visible_action(evidence, "", character_bible)
+
+
+def _apply_populated_humans_prompt(
+        prompt: str, scene_text: str, scene_description: str = "",
+        character_bible: dict[str, Any] | None = None,
+) -> str:
+    base = str(prompt or "").strip()
+    if not _scene_requires_populated_humans(scene_text, scene_description, character_bible):
+        return base
+    # Remove stale/general CAST=NONE prohibitions without weakening unrelated safety/style rules.
+    contradictory = re.compile(
+        r"(?i)(?:strictly\s+zero\s+people|no\s+(?:visible\s+)?(?:people|person|humans?)(?:\s+anywhere)?|"
+        r"no\s+human\s+figures|no\s+background\s+bystanders|no\s+characters|"
+        r"no\s+human\s+silhouettes|zero\s+people\s+in\s+the\s+frame|"
+        r"show\s+absolutely\s+no\s+people|empty\s+(?:room|hall|courtroom|hangar|arena|auction\s+ring)|"
+        r"unoccupied(?:\s+(?:room|hall|courtroom|hangar|arena))?)"
+    )
+    kept = [line for line in base.splitlines() if not contradictory.search(line)]
+    cleaned = "\n".join(kept).strip()
+    if POPULATED_HUMANS_PROMPT_RULE.casefold() not in cleaned.casefold():
+        cleaned = (cleaned + "\n\n" + POPULATED_HUMANS_PROMPT_RULE).strip()
+    return cleaned
+
+
+def _upgrade_scene_plan_for_populated_humans(
+        plan_entry: str, scene_text: str, scene_description: str = "",
+        character_bible: dict[str, Any] | None = None, clip_label: Any = "",
+) -> str:
+    value = str(plan_entry or "").strip()
+    if _scene_cast_mode(value) != "NONE" or not _scene_requires_populated_humans(
+            scene_text, scene_description or value, character_bible):
+        return value
+    value = re.sub(r"(?i)\bCAST\s*=\s*NONE\b", "CAST=SUPPORTING", value, count=1)
+    if re.search(r"(?i)\bCROWD_BG\s*=\s*(?:false|no|0|off)\b", value):
+        value = re.sub(r"(?i)\bCROWD_BG\s*=\s*(?:false|no|0|off)\b", "CROWD_BG=true", value, count=1)
+    log.info(
+        "[Scene Plan] Clip %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated crowd/official subject)",
+        clip_label or "?",
+    )
+    return value
+
+
+def _prepare_intro_shot_populated_humans(
+        shot: dict[str, Any], character_bible: dict[str, Any] | None = None,
+        shot_index: int | None = None,
+) -> str:
+    if not isinstance(shot, dict):
+        return "NONE"
+    narration = str(shot.get("narration_excerpt", "") or "")
+    description = "\n".join((str(shot.get("plan", "") or ""), str(shot.get("prompt", "") or "")))
+    cast = str(shot.get("cast", "NONE") or "NONE").strip().upper()
+    if cast == "NONE" and _scene_requires_populated_humans(narration, description, character_bible):
+        cast = "SUPPORTING"
+        shot["cast"] = cast
+        log.info(
+            "[Intro] Shot %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated crowd/official subject)",
+            shot_index or shot.get("shot", "?"),
+        )
+    if cast == "SUPPORTING":
+        upgraded = upgrade_supporting_cast_if_protagonist_present(
+            cast, narration, description, character_bible,
+            int(shot_index) if str(shot_index or "").isdigit() else None,
+        )
+        if upgraded != cast:
+            cast = upgraded
+            shot["cast"] = cast
+    shot["prompt"] = _apply_populated_humans_prompt(
+        str(shot.get("prompt", "") or ""), narration, description, character_bible,
+    )
+    exclusion = protagonist_exclusion_instruction_for_scene(narration, cast, character_bible)
+    if exclusion and exclusion.casefold() not in str(shot.get("prompt", "")).casefold():
+        shot["prompt"] = (str(shot.get("prompt", "")).rstrip() + "\n\n" + exclusion).strip()
+    return cast if cast in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"} else "NONE"
+
+
 def _scene_has_crowd_markers(*texts: str) -> bool:
     # Strip Scene Plan metadata first: the literal marker CROWD_BG itself contains
     # the word "crowd" and must never be mistaken for a positive crowd indication.
@@ -10047,23 +10375,20 @@ CLIPS:
                     "[Scene Plan] Clip %s: audience-meta narration -> CAST=NONE environmental cutaway.",
                     clip_number,
                 )
-            elif (mode == "NONE" and _scene_has_explicit_human_subject_and_visible_action(
-                    current, description, character_bible)):
+            elif mode == "NONE" and _scene_requires_populated_humans(current, description, character_bible):
                 mode = "SUPPORTING"
                 log.info(
-                    "[Scene Plan] Clip %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated human subject detected)",
+                    "[Scene Plan] Clip %s: upgraded CAST=NONE -> CAST=SUPPORTING (narrated crowd/official subject)",
                     clip_number,
                 )
-                # Preserve the established SUPPORTING -> BOTH rule only when the
-                # protagonist is explicitly named in this same narrated beat.
                 mode = upgrade_supporting_cast_if_protagonist_present(
                     mode, current, description, character_bible, clip_number,
                 )
-                narrated_subject_evidence = re.sub(r"\s+", " ", current).strip()[:260]
+                narrated_subject_evidence = re.sub(r"\s+", " ", current).strip()[:360]
                 description = (
-                    "SHOW THE NARRATED HUMAN SUBJECT, not an empty-room substitute. Depict this exact person and beat: "
-                    f"{narrated_subject_evidence}. The person must be visibly present and performing the stated action/emotion; "
-                    + description
+                    "POPULATED HUMAN SUBJECT LOCK: visibly depict the narrated judge/officials/crowd/group "
+                    "physically in their correct positions; never show an empty hall, empty benches or props without people. "
+                    f"Exact current narrated evidence: {narrated_subject_evidence}. " + description
                 )
             # Extract optional structured metadata from Gemini; old/missing fields use
             # deterministic multilingual fallbacks based on the exact current beat.
@@ -10248,6 +10573,7 @@ Return ONLY the final video prompt, 70-120 words.
                 max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
             )
         generated = apply_location_prompt_lock(generated, location_bible, segment_text, plan_entry)
+        generated = apply_story_world_continuity_anchor(generated, general_context, location_bible, segment_text, plan_entry)
         generated = enforce_story_literal_visual_rules(generated, segment_text)
         generated += "\n\n" + contextual_visual_integrity_rules(
         general_context, _scene_cast_mode(plan_entry), target_lang,
@@ -10267,6 +10593,8 @@ Return ONLY the final video prompt, 70-120 words.
             )
         )
         final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+        final_prompt = _apply_populated_humans_prompt(final_prompt, segment_text, plan_entry, main_characters)
+        final_prompt = apply_story_world_continuity_anchor(final_prompt, general_context, location_bible, segment_text, plan_entry)
         final_prompt = apply_scene_shot_framing_prompt(
             final_prompt, plan_entry,
             reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
@@ -10307,6 +10635,7 @@ Return ONLY the final video prompt, 70-120 words.
         )
     )
     final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+    final_prompt = _apply_populated_humans_prompt(final_prompt, segment_text, plan_entry, main_characters)
     final_prompt = apply_scene_shot_framing_prompt(
         final_prompt, plan_entry,
         reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
@@ -10326,6 +10655,7 @@ def generate_image_prompt(
         defer_character_locks: bool = False,
         setting_era_lock: str = "",
         location_bible: dict[str, Any] | None = None,
+        character_bible: dict[str, Any] | None = None,
 ) -> str:
     visual_language = narration_language_name(target_lang)
     chars = "\n".join(
@@ -10426,6 +10756,7 @@ Return ONLY the final image prompt, 40-75 words.
         base_prompt, setting_era_lock or build_setting_era_lock(general_context, segment_text)
     )
     base_prompt = apply_location_prompt_lock(base_prompt, location_bible, segment_text, plan_entry)
+    base_prompt = apply_story_world_continuity_anchor(base_prompt, general_context, location_bible, segment_text, plan_entry)
     base_prompt = enforce_story_literal_visual_rules(base_prompt, segment_text)
     formatted = make_full_color_edge_to_edge_prompt(base_prompt)
     final_prompt = apply_setting_text_language_rule(
@@ -10434,6 +10765,10 @@ Return ONLY the final image prompt, 40-75 words.
         ), general_context, segment_text,
     )
     final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
+    final_prompt = _apply_populated_humans_prompt(final_prompt, segment_text, plan_entry, character_bible or main_characters)
+    exclusion = protagonist_exclusion_instruction_for_scene(segment_text, _scene_cast_mode(plan_entry), character_bible)
+    if exclusion:
+        final_prompt = (final_prompt.rstrip() + "\n\n" + exclusion).strip()
     final_prompt = apply_scene_shot_framing_prompt(
         final_prompt, plan_entry,
         reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
@@ -10926,19 +11261,106 @@ def make_flow_policy_anonymous_prompt(
     return f"{core}{trait_block}\n\nFICTIONAL PERSON SAFEGUARD: {identity_rule}".strip()
 
 
+STORY_WORLD_ANCHOR_MARKER = "STORY WORLD CONTINUITY ANCHOR —"
+
+
+def build_story_world_continuity_anchor(
+        setting_context: dict[str, Any] | None = None,
+        location_bible: dict[str, Any] | None = None,
+) -> str:
+    """Build a compact dynamic country/era/climate/architecture anchor from this story only."""
+    context = setting_context if isinstance(setting_context, dict) else {}
+    fields = (
+        ("country", "country_name", "nation", "region", "country_region", "historical_region"),
+        ("time_period", "era", "historical_era", "year", "date_range"),
+        ("climate", "weather", "season", "environment"),
+        ("architecture", "architectural_style", "materials", "construction_materials"),
+        ("wardrobe_environment", "cultural_environment", "ethno_cultural_environment", "clothing", "costume"),
+        ("color_palette", "palette"),
+    )
+    parts: list[str] = []
+    seen: set[str] = set()
+    for group in fields:
+        for key in group:
+            raw = context.get(key)
+            if isinstance(raw, (str, int, float)) and str(raw).strip():
+                value = re.sub(r"\s+", " ", str(raw)).strip(" ;,. ")
+                signature = value.casefold()
+                if value and signature not in seen:
+                    parts.append(value)
+                    seen.add(signature)
+                break
+    locations = location_bible.get("locations", []) if isinstance(location_bible, dict) else []
+    for entry in locations[:2] if isinstance(locations, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("country", "architecture", "materials", "palette", "environment_details"):
+            raw = entry.get(key)
+            if not isinstance(raw, (str, int, float)) or not str(raw).strip():
+                continue
+            value = re.sub(r"\s+", " ", str(raw)).strip(" ;,. ")
+            signature = value.casefold()
+            if value and signature not in seen:
+                parts.append(value)
+                seen.add(signature)
+    return "; ".join(parts)[:1050]
+
+
+def apply_story_world_continuity_anchor(
+        prompt: str, setting_context: dict[str, Any] | None,
+        location_bible: dict[str, Any] | None, *scene_texts: str,
+) -> str:
+    """Keep EXTERIOR/OTHER/FLASHBACK free to move while retaining this story's region and era."""
+    base = str(prompt or "").strip()
+    # Replace an older generated anchor if the prompt is resumed/reprocessed.
+    base = re.sub(
+        rf"(?is)\s*{re.escape(STORY_WORLD_ANCHOR_MARKER)}.*?(?=\n\s*\n|$)",
+        "", base,
+    ).strip()
+    scope = scene_location_scope(*(str(item or "") for item in scene_texts))
+    if scope not in {"EXTERIOR", "OTHER", "FLASHBACK"}:
+        return base
+    anchor = build_story_world_continuity_anchor(setting_context, location_bible)
+    if not anchor:
+        # build_setting_era_lock already explicitly says not to invent missing facts.
+        context = setting_context if isinstance(setting_context, dict) else {}
+        anchor = build_setting_era_lock(context, "")
+    if not anchor:
+        return base
+    instruction = (
+        f"{STORY_WORLD_ANCHOR_MARKER} {anchor}. The exact physical place may change as required by the current narration "
+        "(exterior, another room/location, or an earlier flashback state), but the country/region, historical era, "
+        "climate, architectural language, construction materials, clothing and cultural visual environment must remain "
+        "consistent with this established story world. Do not drift to another continent, country, era or unrelated stock setting. "
+        "Do not force a primary-location interior lock onto this shot; preserve the world, not the exact room."
+    )
+    return (base + "\n\n" + instruction).strip() if base else instruction
+
+
 def extract_flow_policy_cutaway_grounding(
         prompt: str, reference_images: list[Path] | None = None,
         character_bible: dict[str, Any] | None = None,
+        setting_context: dict[str, Any] | None = None,
+        location_bible: dict[str, Any] | None = None,
 ) -> str:
-    """Extract source-grounded weather, season, room/location and prop facts without inventing motifs."""
+    """Extract source-grounded scene facts and dynamic story-world context; never add office props by default."""
+    raw_prompt = str(prompt or "")
+    # Prefer the exact current narration/scene direction when the prompt contains
+    # an explicit section label; otherwise retain the already scene-specific prompt.
+    source_match = re.search(
+        r"(?is)(?:CURRENT SEGMENT|NARRATION BEAT|CURRENT NARRATION|SCENE DESCRIPTION)\s*:\s*(.*?)(?=\n\s*(?:TEXT AFTER|TEXT BEFORE|SCENE DIRECTION|SHOT PLAN|RULES|SETTING|LOCATION BIBLE)\s*:|\Z)",
+        raw_prompt,
+    )
+    if source_match and source_match.group(1).strip():
+        raw_prompt = source_match.group(1).strip()
     core = strip_flow_character_names_and_reference_instructions(
-        prompt, reference_images, strip_reference_instructions=True, character_bible=character_bible,
+        raw_prompt, reference_images, strip_reference_instructions=True, character_bible=character_bible,
     )
     core = re.sub(r"(?im)^\s*CAST\s*=\s*[^\r\n]*", " ", core)
     # Prefer sentences that explicitly anchor season/weather/light, place, or a physical prop.
     markers = re.compile(
-        r"(?i)(?:\b(?:january|february|march|april|may|june|july|august|september|october|november|december|winter|spring|summer|autumn|fall|rain|rainy|snow|snowfall|blizzard|storm|fog|foggy|overcast|cloudy|cold|freezing|dusk|dawn|twilight|dim light|lamplight|kitchen|room|interior|porch|veranda|pickup|truck cab|vehicle interior|cave|barn|garage|yard|gravel drive|oak table|tabletop|paperwork|papers|documents|blue folder|folder|pen|contract|steps|stair|hood|mirror|chisel|lamp|workbench|tool|window|fireplace)\b|"
-        r"(?:январ\w*|феврал\w*|март\w*|апрел\w*|ма[йя]\w*|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|зим\w*|весн\w*|лет\w*|осен\w*|дожд\w*|снег\w*|метел\w*|бур\w*|туман\w*|пасмур\w*|холод\w*|сумерк\w*|рассвет\w*|кухн\w*|комнат\w*|крыльц\w*|салон\w*|кабин\w*|пещер\w*|сарай\w*|гараж\w*|двор\w*|стол\w*|бумаг\w*|документ\w*|папк\w*|син\w* папк\w*|ручк\w*|договор\w*|ступен\w*|капот\w*|зеркал\w*|стамеск\w*|ламп\w*|верстак\w*))"
+        r"(?i)(?:\b(?:january|february|march|april|may|june|july|august|september|october|november|december|winter|spring|summer|autumn|fall|rain|rainy|snow|snowfall|blizzard|storm|fog|foggy|overcast|cloudy|cold|freezing|dusk|dawn|twilight|dim light|lamplight|kitchen|room|interior|porch|veranda|pickup|truck cab|vehicle interior|cave|barn|garage|yard|gravel drive|oak table|tabletop|paperwork|steps|stair|hood|mirror|chisel|window|fireplace)\b|"
+        r"(?:январ\w*|феврал\w*|март\w*|апрел\w*|ма[йя]\w*|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|зим\w*|весн\w*|лет\w*|осен\w*|дожд\w*|снег\w*|метел\w*|бур\w*|туман\w*|пасмур\w*|холод\w*|сумерк\w*|рассвет\w*|кухн\w*|комнат\w*|крыльц\w*|салон\w*|кабин\w*|пещер\w*|сарай\w*|гараж\w*|двор\w*|стол\w*|ступен\w*|капот\w*|зеркал\w*|стамеск\w*))"
     )
     sentences = [re.sub(r"\s+", " ", part).strip(" -•") for part in re.split(r"(?<=[.!?])\s+|\n+", core)]
     selected: list[str] = []
@@ -10986,17 +11408,25 @@ def extract_flow_policy_cutaway_grounding(
             for sentence in sentences if len(sentence) >= 18
         ][:4]
     grounded = " | ".join(selected)
-    # Keep source evidence bounded; never add inferred season/location/object details.
-    return grounded[:2000].strip() or core[:1000].strip() or "No specific setting facts were recoverable from the source scene."
+    # Keep source evidence bounded; append only explicitly stored world facts, never inferred props.
+    world_anchor = build_story_world_continuity_anchor(setting_context, location_bible)
+    source_facts = grounded[:1400].strip() or core[:700].strip()
+    if world_anchor:
+        return (source_facts + " | ESTABLISHED STORY WORLD: " + world_anchor)[:2200].strip(" |")
+    return source_facts or "No specific setting facts were recoverable from the source scene."
 
 
 def make_flow_policy_cutaway_prompt(
         prompt: str, media_kind: str, rewrite_index: int = 3,
         reference_images: list[Path] | None = None,
         *, character_bible: dict[str, Any] | None = None,
+        setting_context: dict[str, Any] | None = None,
+        location_bible: dict[str, Any] | None = None,
 ) -> str:
     """Build a strictly scene-, season-, location- and prop-grounded non-person cutaway."""
-    grounding = extract_flow_policy_cutaway_grounding(prompt, reference_images, character_bible)
+    grounding = extract_flow_policy_cutaway_grounding(
+        prompt, reference_images, character_bible, setting_context, location_bible,
+    )
     style = visual_style_description(media_kind="video" if media_kind == "video" else "image")
     grounding_rule = (
         "SOURCE-SCENE LOCK: the source facts below are the exclusive authority for season, weather, lighting, "
@@ -11011,9 +11441,9 @@ def make_flow_policy_cutaway_prompt(
         media = (
             f"SAFE GROUNDED DOCUMENTARY CUTAWAY #{max(3, int(rewrite_index))}: {style}. "
             "One coherent 8-second motion shot, preferably a close or medium detail of a source-mentioned prop "
-            "or a quiet establishing view of the same source-mentioned room/place. Gentle physically plausible motion "
-            "only (subtle lamplight, rain against the same window, faint dust in the same room, slight movement of a "
-            "paper edge); one restrained camera move. " + grounding_rule
+            "or a restrained establishing view of the same story-world environment. Use only physically plausible motion "
+            "supported by the current scene and setting context; do not invent a desk, pen, lamp, paper, window, or any other prop. "
+            "Use one restrained camera move. " + grounding_rule
         )
     else:
         media = (
@@ -11021,7 +11451,10 @@ def make_flow_policy_cutaway_prompt(
             "One full-bleed 16:9 still image, preferably a source-mentioned prop/detail or the same room/place. "
             + grounding_rule
         )
-    result = f"{media}\n\nAUTHORITATIVE FACTS EXTRACTED FROM THE CURRENT SCENE (DO NOT ADD OTHER SETTINGS):\n{grounding}"
+    result = f"{media}\n\nAUTHORITATIVE FACTS EXTRACTED FROM THE CURRENT SCENE AND STORY WORLD (DO NOT ADD OTHER SETTINGS):\n{grounding}"
+    result = apply_story_world_continuity_anchor(
+        result, setting_context, location_bible, prompt,
+    )
     return enforce_flow_ambience_only_audio(result) if media_kind == "video" else result
 
 
@@ -11261,11 +11694,53 @@ def detect_new_flow_policy_refusal(current_text: str, baseline_text: str = "") -
     return None
 
 
+FLOW_AUDIO_GENERATION_ERROR_MARKERS = (
+    "не удалось сгенерировать аудио",
+    "вернуть видео без звука",
+    "ошибка генерации аудио",
+    "не удалось создать аудио",
+    "failed to generate audio",
+    "could not generate audio",
+    "unable to generate audio",
+    "couldn't generate audio",
+    "return a video without audio",
+    "video without audio",
+    "video without sound",
+    "audio generation failed",
+)
+
+
+def detect_new_flow_audio_generation_error(current_text: str, baseline_text: str = "") -> str | None:
+    """Recognize Veo audio-backend errors before their generic refund wording is treated as policy."""
+    current = _normalize_flow_policy_text(current_text)
+    baseline = _normalize_flow_policy_text(baseline_text)
+    for marker in FLOW_AUDIO_GENERATION_ERROR_MARKERS:
+        normalized_marker = _normalize_flow_policy_text(marker)
+        if current.count(normalized_marker) > baseline.count(normalized_marker):
+            return marker
+    # Some localized cards paraphrase the exact phrase but mention audio failure plus a returned video.
+    audio_terms = ("audio", "аудио", "звук", "dzwiek")
+    failure_terms = ("failed", "failure", "unable", "could not", "не удалось", "ошибка", "неудач")
+    video_terms = ("video", "видео")
+    if (
+        any(term in current for term in audio_terms)
+        and any(term in current for term in failure_terms)
+        and any(term in current for term in video_terms)
+        and ("refund" in current or "бонусы" in current)
+    ):
+        if current != baseline:
+            return "localized audio generation failure"
+    return None
+
+
 def classify_flow_policy_card_text(text: str) -> dict[str, str] | None:
     """Classify one newly rendered Flow error card, prioritizing prominent-person refusals."""
     value = str(text or "").strip()
     if not value:
         return None
+    audio_marker = detect_new_flow_audio_generation_error(value, "")
+    if audio_marker:
+        return {"type": "audio_generation_error", "marker": audio_marker, "text": value}
     celebrity_marker = detect_new_flow_celebrity_policy_refusal(value, "")
     if celebrity_marker:
         return {"type": "celebrity_policy", "marker": celebrity_marker, "text": value}
@@ -11308,6 +11783,9 @@ def detect_new_flow_policy_card_snapshot(
                     return classified
     current_body = str(current_state.get("body", "") or "")
     baseline_body = str(baseline_state.get("body", "") or "")
+    audio_marker = detect_new_flow_audio_generation_error(current_body, baseline_body)
+    if audio_marker:
+        return {"type": "audio_generation_error", "marker": audio_marker, "text": current_body}
     marker = detect_new_flow_policy_refusal(current_body, baseline_body)
     if marker:
         celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body)
@@ -14774,7 +15252,7 @@ class FlowController:
                     '[data-message-author-role="user"],[data-testid*="user-message" i],' +
                     '[class*="user-message" i],[class*="user-prompt" i]'
                 );
-                const marker = /(prominent\s+person|prominent\s+people|public\s+figure|real\s+person|identifiable\s+person|likeness|this\s+result\s+was\s+blocked|send\s+feedback\s+if\s+you\s+think\s+this\s+may\s+be\s+an\s+error|credits?.{0,80}refunded|generation\s+failed|бонусы\s+за\s+эту\s+генерацию\s+будут\s+возвращены|результат\s+заблокирован|известного\s+человека|известную\s+личность|публичную\s+личность|узнаваемого\s+человека|известное\s+лицо)/i;
+                const marker = /(prominent\s+person|prominent\s+people|public\s+figure|real\s+person|identifiable\s+person|likeness|failed\s+to\s+generate\s+audio|could\s+not\s+generate\s+audio|unable\s+to\s+generate\s+audio|audio\s+generation\s+failed|не\s+удалось\s+сгенерировать\s+аудио|ошибка\s+генерации\s+аудио|вернуть\s+видео\s+без\s+звука|this\s+result\s+was\s+blocked|send\s+feedback\s+if\s+you\s+think\s+this\s+may\s+be\s+an\s+error|credits?.{0,80}refunded|generation\s+failed|бонусы\s+за\s+эту\s+генерацию\s+будут\s+возвращены|результат\s+заблокирован|известного\s+человека|известную\s+личность|публичную\s+личность|узнаваемого\s+человека|известное\s+лицо)/i;
                 const bodyClone = document.body.cloneNode(true);
                 bodyClone.querySelectorAll(
                     'input,textarea,select,[contenteditable="true"],[role="textbox"],.ProseMirror,' +
@@ -15482,6 +15960,12 @@ class FlowController:
             reason = str(new_policy_card.get("type") or "content_policy")
             excerpt = _flow_policy_log_excerpt(new_policy_card.get("text", ""))
             marker = str(new_policy_card.get("marker") or reason)
+            if reason == "audio_generation_error":
+                log.warning(
+                    "[Flow Audio Error] Обнаружен технический сбой генерации аудио Veo (audio_generation_error); "
+                    "не является нарушением политики, выполняю чистый повтор без cutaway: %s", excerpt,
+                )
+                raise FlowAudioGenerationError(f"Flow audio_generation_error: {excerpt}")
             log.warning(
                 "[Flow Policy] Обнаружена новая карточка блокировки в галерее (%s): %s",
                 reason, excerpt,
@@ -15505,6 +15989,12 @@ class FlowController:
                 reason = str(refreshed_policy_card.get("type") or "content_policy")
                 excerpt = _flow_policy_log_excerpt(refreshed_policy_card.get("text", ""))
                 marker = str(refreshed_policy_card.get("marker") or reason)
+                if reason == "audio_generation_error":
+                    log.warning(
+                        "[Flow Audio Error] Agent Error badge resolved to a technical Veo audio failure; "
+                        "retrying same scene without policy escalation: %s", excerpt,
+                    )
+                    raise FlowAudioGenerationError(f"Flow audio_generation_error: {excerpt}")
                 log.warning(
                     "[Flow Policy] Обнаружена новая карточка блокировки в галерее после Agent Error badge (%s): %s",
                     reason, excerpt,
@@ -15668,6 +16158,8 @@ class FlowController:
                 "could not generate audio",
                 "couldn't generate audio",
                 "не удалось сгенерировать аудио",
+                "ошибка генерации аудио",
+                "вернуть видео без звука",
                 "не удалось создать аудио",
                 "не удалось сгенерировать звук",
                 "не удалось создать звук",
@@ -15678,6 +16170,9 @@ class FlowController:
             "could not generate audio",
             "couldn't generate audio",
             "audio generation failed",
+            "return a video without audio",
+            "video without audio",
+            "video without sound",
             "sorry, audio generation failed",
             "failed to generate audio",
             "audio could not be generated",
@@ -18133,6 +18628,8 @@ class FlowController:
                     fallback_prompt = make_flow_policy_cutaway_prompt(
                         prompt, kind, FLOW_MAX_POLICY_REWRITES, reference_images,
                         character_bible=getattr(self, "_policy_character_bible", {}),
+                        setting_context=getattr(self, "_policy_setting_context", {}),
+                        location_bible=getattr(self, "_policy_location_bible", {}),
                     )
                     exhausted = FlowPolicyExhaustedError(
                         f"Flow {kind}: исчерпаны {FLOW_MAX_POLICY_REWRITES} policy-переписок; "
@@ -18203,6 +18700,8 @@ class FlowController:
                     prompt = make_flow_policy_cutaway_prompt(
                         prompt, kind, rewrite_index, original_reference_images,
                         character_bible=policy_character_bible,
+                        setting_context=getattr(self, "_policy_setting_context", {}),
+                        location_bible=getattr(self, "_policy_location_bible", {}),
                     )
                 else:
                     try:
@@ -18237,6 +18736,8 @@ class FlowController:
                     prompt = make_flow_policy_cutaway_prompt(
                         previous_effective_prompt or prompt, kind, rewrite_index,
                         original_reference_images, character_bible=policy_character_bible,
+                        setting_context=getattr(self, "_policy_setting_context", {}),
+                        location_bible=getattr(self, "_policy_location_bible", {}),
                     )
 
                 if intro_silent_visual:
@@ -18985,10 +19486,12 @@ async def generate_flow_with_failover(
         _audio_rewrite_round: int = 0,
         setting_era_lock: str = "",
 ) -> tuple[Path, str]:
-    """Generate with bounded retries, one general simplification pass, and one audio-silent fallback.
+    """Generate with bounded retries and two same-profile audio-silent retries.
 
-    An explicit audio-backend failure never repeats the same prompt: it triggers one
-    Gemini rewrite to a silent visual-only clip, tried once on at most two profiles.
+    An explicit audio-backend failure is kept separate from content policy and
+    technical account failures. Two clean retries preserve the same scene and refs;
+    exhaustion raises FlowAudioGenerationError so the caller can use that scene's
+    existing Image + 2.5D fallback.
     """
     if kind not in {"video", "image"}:
         raise ValueError(kind)
@@ -19178,6 +19681,8 @@ async def generate_flow_with_failover(
                 continue
 
         controller._policy_character_bible = getattr(manager, "current_character_bible", {}) or {}
+        controller._policy_setting_context = getattr(manager, "current_setting_context", {}) or {}
+        controller._policy_location_bible = getattr(manager, "current_location_bible", {}) or {}
         attempts_used = manager.generation_attempts_by_target.get(target_key, 0)
         remaining_budget = max_target_attempts - attempts_used
         per_profile_limit = (
@@ -19348,69 +19853,49 @@ async def generate_flow_with_failover(
             continue
 
         except FlowAudioGenerationError as e:
-            # Audio errors are not retried with the same prompt. Convert the visual
-            # request once to a silent clip, then test on at most two accounts.
-            effective_prompt = getattr(controller, "_last_effective_prompt", None)
-            if isinstance(effective_prompt, str) and effective_prompt.strip():
-                prompt = effective_prompt
-            submitted = int(controller._last_prompt_attempts or 0)
-            attempts_used += submitted
-            manager.generation_attempts_by_target[target_key] = min(
-                max_target_attempts, attempts_used
-            )
+            # Flow refunds this failed generation. Do not consume quota, mark the
+            # account technically unhealthy, detach Chrome, drop references, or
+            # enter the content-policy/QUIC recovery paths. Repeat the same scene
+            # twice on this still-connected profile with an audio-minimized suffix.
             last_error = e
-            manager.mark_technical_error(profile["name"], str(e))
-            log.warning(
-                "⚠️ [Flow Audio Failure] %s: %s. Same prompt will NOT be resent. audio rewrite round=%s.",
-                profile["name"], str(e)[:200], _audio_rewrite_round,
-            )
-            try:
-                await controller.disconnect(close_chrome=True)
-            except Exception:
-                pass
-            manager.active_controller = None
-            manager.active_profile_name = None
-
-            if kind == "video" and _audio_rewrite_round == 0:
-                log.warning(
-                    "[Flow Audio Rewrite] Один раз прошу Gemini убрать звуковые требования, "
-                    "сохранить видимую сцену и сделать полностью silent visual-only video."
+            if kind == "video" and _audio_rewrite_round < 2:
+                next_round = _audio_rewrite_round + 1
+                silent_prompt = (
+                    str(prompt or "").rstrip()
+                    + "\n\nVisual-only silent documentary footage with no speech, no dialogue, and minimal ambient sound."
                 )
-                try:
-                    silent_prompt = await asyncio.to_thread(
-                        rewrite_flow_prompt_after_audio_failure,
-                        prompt,
-                        str(e),
-                        1,
-                    )
-                except Exception as rewrite_error:
-                    log.warning(
-                        "[Flow Audio Rewrite] Rewrite call failed: %s; applying local silent fallback.",
-                        str(rewrite_error)[:180],
-                    )
-                    silent_prompt = enforce_flow_silent_video_audio(prompt)
+                silent_prompt = enforce_flow_ambience_only_audio(silent_prompt)
                 if is_intro_video_target:
                     silent_prompt = enforce_flow_intro_silent_visual_policy(silent_prompt)
-                return await generate_flow_with_failover(
-                    manager,
-                    playwright,
-                    kind,
-                    silent_prompt,
-                    target_file,
-                    preferred_account=None,
-                    reference_images=reference_images,
-                    _rewrite_round=_rewrite_round,
-                    _attempt_key_suffix=f"{_attempt_key_suffix}|audio-silent-fallback",
-                    _audio_rewrite_round=1,
-                    setting_era_lock=setting_era_lock,
+                if next_round == 2:
+                    try:
+                        await controller.start_new_agent_session()
+                        log.info(
+                            "[Flow Audio Error] Перед вторым чистым повтором создана новая Agent-сессия; исходные эталоны сохранены.")
+                    except Exception as session_error:
+                        log.warning(
+                            "[Flow Audio Error] Не удалось создать новую Agent-сессию перед вторым повтором: %s; "
+                            "сохраняю текущую сессию и эталоны.", str(session_error)[:180],
+                        )
+                prompt = silent_prompt
+                _audio_rewrite_round = next_round
+                profile_name = str(profile.get("name", ""))
+                tried.discard(profile_name)
+                profile_attempts = max(0, profile_attempts - 1)
+                preferred_account = profile_name or preferred_account
+                log.warning(
+                    "[Flow Audio Error] Чистый повтор %s/2 для той же сцены на профиле %s; "
+                    "policy_rewrites=0, quota debit=0, QUIC=0, references=%s.",
+                    next_round, profile_name, len(reference_images or []),
                 )
+                continue
 
-            # The silent prompt already failed on this profile. Allow only the
-            # remaining bounded profile check; no further audio rewrite is allowed.
-            log.warning(
-                "[Flow Audio Failure] Silent fallback still failed. Will not rewrite or repeat again; "
-                "at most two profiles are checked in this fallback round."
+            log.error(
+                "[Flow Audio Error] Исчерпаны два чистых повтора на том же профиле; "
+                "передаю эту же сцену в Image + 2.5D с исходными эталонами. Причина: %s",
+                str(e)[:220],
             )
+            break
 
         except FlowTechnicalError as e:
             # Carry any bounded policy escalation forward, including reference drops after a failed History reset.
@@ -19484,6 +19969,9 @@ async def generate_flow_with_failover(
                 )
 
         await asyncio.sleep(1)
+
+    if isinstance(last_error, FlowAudioGenerationError):
+        raise last_error
 
     if isinstance(last_error, FlowQuotaError):
         raise FlowQuotaError(
@@ -19596,11 +20084,14 @@ async def ensure_character_reference_images(
         stable_id = re.sub(
             r"[^A-Z0-9]+", "_", str(entry.get("id") or entry.get("name", "CHARACTER")).upper()
         ).strip("_") or "CHARACTER"
+        # Keep the V88.6.3 identity payload unchanged: existing human and animal
+        # etalon filenames/hashes remain reusable. Breed continuity is enforced by
+        # character_reference_prompt(), rather than changing every saved identity hash.
         identity_payload = {
             key: entry.get(key, "")
             for key in (
-                "name", "kind", "age_or_stage", "face_or_head", "skin_tone_or_coat",
-                "hair_or_mane", "eyes", "build_or_body", "distinctive_features", "continuity_lock",
+                "name", "kind", "species", "type", "breed", "age_or_stage", "face_or_head", "skin_tone_or_coat",
+                "hair_or_mane", "eyes", "build_or_body", "distinctive_features", "continuity_lock", "description", "visual_description",
             )
         }
         # Preserve legacy realistic reference filenames; only painterly references need a style-specific variant.
@@ -26335,6 +26826,8 @@ class ParallelFlowWorkerPool:
             worker_manager = self.worker_managers[worker_id]
             worker_manager.current_project_state = self.root_manager.current_project_state
             worker_manager.current_character_bible = getattr(self.root_manager, "current_character_bible", {})
+            worker_manager.current_setting_context = getattr(self.root_manager, "current_setting_context", {})
+            worker_manager.current_location_bible = getattr(self.root_manager, "current_location_bible", {})
             context_token = FLOW_WORKER_CONTEXT.set(worker_id)
             try:
                 start_delay = flow_worker_start_delay(worker_id)
@@ -26487,8 +26980,10 @@ async def build_intro(
             for value in saved_plan.get("clip_durations", [])
         )
     )
+    variety_profile = state.data.get("variety_profile", {}) if isinstance(state.data.get("variety_profile"), dict) else {}
+    preferred_intro_count = variety_profile.get("intro_clip_count")
     intro_plan = saved_plan if saved_plan_is_current else plan_floating_intro(
-        narration_segments or [], narration_duration
+        narration_segments or [], narration_duration, preferred_clip_count=preferred_intro_count
     )
     intro["plan"] = intro_plan
     intro["clip_durations"] = list(intro_plan["clip_durations"])
@@ -26685,20 +27180,20 @@ async def build_intro(
     if parallel_pool is not None:
         intro_jobs: list[dict[str, Any]] = []
         for shot_index, shot in enumerate(intro["prompts"], start=1):
+            cast_mode = _prepare_intro_shot_populated_humans(shot, intro_character_bible, shot_index)
             raw_target = state.media_dir / f"intro_raw_{shot_index:02d}.mp4"
             clip_target = state.media_dir / f"intro_clip_{shot_index:02d}.mp4"
             # A valid raw file or a valid already-mastered/unmastered clip is reusable.
             # Only genuinely missing source media is sent to the concurrent raw queue.
             if is_valid_video(raw_target) or is_valid_video(clip_target):
                 continue
-            cast_mode = str(shot.get("cast", "NONE") or "NONE").strip().upper()
-            if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
-                cast_mode = "NONE"
-            shot_references: list[Path] = []
-            if cast_mode != "NONE":
-                shot_references = references_for_scene(
-                    intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", ""))
-                )
+            cast_mode = _prepare_intro_shot_populated_humans(shot, intro_character_bible, shot.get("shot", "?"))
+            shot_references: list[Path] = references_for_scene(
+                intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", "")),
+                scene_narration=str(shot.get("narration_excerpt", "") or ""),
+                scene_description="\n".join((str(shot.get("plan", "") or ""), str(shot.get("prompt", "") or ""))),
+                location_bible=None,
+            )
             if intro_hero_path and cast_mode == "PROTAGONIST":
                 hero_key = str(intro_hero_path.resolve()).casefold()
                 if not any(str(path.resolve()).casefold() == hero_key for path in shot_references):
@@ -26750,6 +27245,7 @@ async def build_intro(
                                 Path(intro_job["target_file"]).name)
 
     for idx, shot in enumerate(intro["prompts"], start=1):
+        cast_mode = _prepare_intro_shot_populated_humans(shot, intro_character_bible, idx)
         raw_path = state.media_dir / f"intro_raw_{idx:02d}.mp4"
         clip_path = state.media_dir / f"intro_clip_{idx:02d}.mp4"
         shot_target_duration = intro_durations[idx - 1]
@@ -26776,14 +27272,13 @@ async def build_intro(
         elif not is_valid_video(clip_path):
             # The storyboard explicitly decides who is visible in each intro shot.
             # A channel etalon is attached only when the protagonist is in the cast.
-            cast_mode = str(shot.get("cast", "NONE") or "NONE").strip().upper()
-            if cast_mode not in {"NONE", "PROTAGONIST", "SUPPORTING", "BOTH"}:
-                cast_mode = "NONE"
-            shot_references: list[Path] = []
-            if cast_mode != "NONE":
-                shot_references = references_for_scene(
-                    intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", ""))
-                )
+            cast_mode = _prepare_intro_shot_populated_humans(shot, intro_character_bible, shot.get("shot", "?"))
+            shot_references: list[Path] = references_for_scene(
+                intro_character_bible, f"CAST={cast_mode}", str(shot.get("prompt", "")),
+                scene_narration=str(shot.get("narration_excerpt", "") or ""),
+                scene_description="\n".join((str(shot.get("plan", "") or ""), str(shot.get("prompt", "") or ""))),
+                location_bible=None,
+            )
             if intro_hero_path and cast_mode == "PROTAGONIST":
                 hero_key = str(intro_hero_path.resolve()).casefold()
                 if not any(str(path.resolve()).casefold() == hero_key for path in shot_references):
@@ -26868,6 +27363,8 @@ async def build_intro(
                 if isinstance(exc, FlowPolicyExhaustedError):
                     shot_core = make_flow_policy_cutaway_prompt(
                         shot_core, "image", FLOW_MAX_POLICY_REWRITES, [],
+                        setting_context=state.data.get("analysis", {}).get("context", {}),
+                        location_bible=state.data.get("analysis", {}).get("location_bible", {}),
                     )
                 if policy_exhausted_intro:
                     still_prompt = (
@@ -27554,10 +28051,12 @@ def _thumbnail_character_reference_paths(character_bible: dict[str, Any] | None,
 def get_thumbnail_hero_emotion_prompt(
         story_text: str, title: str, target_lang: str = "ru",
         character_bible: dict[str, Any] | None = None, thumbnail_cue: str = "",
+        thumbnail_style_profile: str = "",
 ) -> str:
     """Create mobile-readable A concept with the protagonist's front/three-quarter face and key conflict object."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:4200]
     video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    variety_style = CHANNEL_THUMBNAIL_STYLE_PROFILES.get(str(thumbnail_style_profile or ""), "")
     characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
     protagonist_names = [
         str(entry.get("name", "")).strip() for entry in characters
@@ -27578,6 +28077,7 @@ def get_thumbnail_hero_emotion_prompt(
         "credible expression, no visual clutter. The attached protagonist reference determines identity. No text, logos or watermarks; "
         "do not invent outcomes or events absent from the story."
         + (f"\nCHANNEL VISUAL ROTATION CUE: {thumbnail_cue}. Follow the lighting/palette and hero-side cue without changing the exact identity, story facts or reference mapping." if thumbnail_cue else "")
+        + (f"\nCHANNEL THUMBNAIL STYLE PROFILE ({thumbnail_style_profile}): {variety_style}. Keep documentary realism and exact story facts." if variety_style else "")
     )
     response = _call_thumbnail_prompt_with_retries(
         request,
@@ -27592,6 +28092,7 @@ def get_thumbnail_hero_emotion_prompt(
         "\n\nA / HERO EMOTION LOCK: protagonist faces the camera or turns three-quarter toward it; face occupies a large readable portion "
         "of the frame; show a clear story-grounded emotion and one key conflict object/companion; never show the hero only from behind."
         + (f" CHANNEL THUMBNAIL VISUAL CUE LOCK: {thumbnail_cue}. Keep the hero on the specified frame side with natural colour and light." if thumbnail_cue else "")
+        + (f" CHANNEL THUMBNAIL STYLE PROFILE LOCK: {variety_style}. Maintain documentary realism; vary only composition/light, never story facts or identity." if variety_style else "")
     )
     return apply_minor_full_clothing_guard(
         apply_visible_text_language_rule(
@@ -27606,10 +28107,12 @@ def get_thumbnail_hero_emotion_prompt(
 def get_thumbnail_dramatic_scene_prompt(
         story_text: str, title: str, target_lang: str = "ru",
         character_bible: dict[str, Any] | None = None, thumbnail_cue: str = "",
+        thumbnail_style_profile: str = "",
 ) -> str:
     """Create B concept from the real climax/conflict with a clean visual question and no lettering."""
     story = re.sub(r"\s+", " ", str(story_text or ""))[:5200]
     video_title = re.sub(r"\s+", " ", str(title or ""))[:180]
+    variety_style = CHANNEL_THUMBNAIL_STYLE_PROFILES.get(str(thumbnail_style_profile or ""), "")
     characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
     canonical_names = [
         str(entry.get("name", "")).strip() for entry in characters
@@ -27627,6 +28130,7 @@ def get_thumbnail_dramatic_scene_prompt(
         "using a clean silhouette relationship, one dominant focal action and one key object/location. Separate subjects from the "
         "background, with readable shapes and strong contrast at phone size; no collage, visual clutter, montage or text of any kind."
         + (f"\nCHANNEL VISUAL ROTATION CUE: {thumbnail_cue}. Follow the lighting/palette and hero-side cue without changing exact identity, story facts or reference mapping." if thumbnail_cue else "")
+        + (f"\nCHANNEL THUMBNAIL STYLE PROFILE ({thumbnail_style_profile}): {variety_style}. Keep documentary realism and exact story facts." if variety_style else "")
     )
     response = _call_thumbnail_prompt_with_retries(
         request,
@@ -27641,6 +28145,7 @@ def get_thumbnail_dramatic_scene_prompt(
         "\n\nB / DRAMATIC SCENE LOCK: show the strongest narrated climax/conflict only; simple clean silhouette, one obvious visual question, "
         "no text, no collage, no visual clutter, no invented outcome."
         + (f" CHANNEL THUMBNAIL VISUAL CUE LOCK: {thumbnail_cue}. Keep the hero on the specified frame side with natural colour and light." if thumbnail_cue else "")
+        + (f" CHANNEL THUMBNAIL STYLE PROFILE LOCK: {variety_style}. Maintain documentary realism; vary only composition/light, never story facts or identity." if variety_style else "")
     )
     return apply_minor_full_clothing_guard(
         apply_visible_text_language_rule(
@@ -28523,7 +29028,10 @@ async def process_project(
     state.data["channel_id"] = channel_id
     state.data["channel_name"] = str(channel_name or "")
     state.data["narration_language"] = project_lang
-    variety_profile = initialize_channel_variety_profile(state, channel_id, folder.name, story_source_sha256)
+    variety_profile = initialize_channel_variety_profile(
+        state, channel_id, folder.name, story_source_sha256, channel_history_entries,
+    )
+    thumbnail_style_profile = str(variety_profile.get("thumbnail_style_profile", ""))
     saved_cue = str(state.data.get("thumbnail_cue", "") or "")
     if saved_cue and state.data.get("thumbnail_cue_script_sha256") == story_source_sha256:
         thumbnail_cue = saved_cue
@@ -28532,6 +29040,7 @@ async def process_project(
         state.data["thumbnail_cue"] = thumbnail_cue
         state.data["thumbnail_cue_script_sha256"] = story_source_sha256
         state.save()
+    state.data["thumbnail_style_profile"] = thumbnail_style_profile
     overlap_report = detect_channel_history_overlap(text_content, channel_history_entries, story_source_sha256)
     state.data["channel_history_overlap"] = overlap_report
 
@@ -28754,6 +29263,8 @@ async def process_project(
 
         active_character_bible = analysis.get("character_bible", {})
         manager.current_character_bible = active_character_bible if isinstance(active_character_bible, dict) else {}
+        manager.current_setting_context = analysis.get("context", {}) if isinstance(analysis.get("context"), dict) else {}
+        manager.current_location_bible = analysis.get("location_bible", {}) if isinstance(analysis.get("location_bible"), dict) else {}
         active_character_entries = (
             active_character_bible.get("characters", [])
             if isinstance(active_character_bible, dict) else []
@@ -29476,6 +29987,14 @@ async def process_project(
                     state.data.get("scene_plan", [""])[scene_index]
                     if scene_index < len(state.data.get("scene_plan", [])) else ""
                 ))
+                scene_plan_video = _upgrade_scene_plan_for_populated_humans(
+                    scene_plan_video, str(scene_record.get("text", "")),
+                    str(scene_record.get("scene_description", "") or scene_plan_video),
+                    analysis.get("character_bible", {}), scene_index + 1,
+                )
+                scene_record["plan"] = scene_plan_video
+                if scene_index < len(state.data.get("scene_plan", [])):
+                    state.data["scene_plan"][scene_index] = scene_plan_video
                 style_lead = visual_style_description("video")
                 video_prompt = (
                     f"SETTING ERA LOCK: {setting_era_lock}\n{SETTING_ERA_PROMPT_RULES}\n\n"
@@ -29490,6 +30009,10 @@ async def process_project(
                 )
                 video_prompt = apply_location_prompt_lock(
                     video_prompt, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_plan_video,
+                )
+                video_prompt = apply_story_world_continuity_anchor(
+                    video_prompt, ctx, analysis.get("location_bible", {}),
                     str(scene_record.get("text", "")), scene_plan_video,
                 )
                 video_prompt = enforce_selected_visual_style(
@@ -29514,11 +30037,19 @@ async def process_project(
                 video_prompt = apply_cast_none_no_people_guard(
                     video_prompt, scene_plan_video, video_scene_text,
                 )
+                video_prompt = _apply_populated_humans_prompt(
+                    video_prompt, video_scene_text, scene_plan_video, analysis.get("character_bible", {}),
+                )
+                protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
+                    video_scene_text, video_cast_mode, analysis.get("character_bible", {}),
+                )
+                if protagonist_exclusion:
+                    video_prompt = (video_prompt.rstrip() + "\n\n" + protagonist_exclusion).strip()
                 video_references = references_for_scene(
                     character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                     scene_narration=video_scene_text,
-                    scene_description=str(scene_record.get("scene_description", "") or scene_plan_video),
+                    scene_description="\n".join((str(scene_record.get("scene_description", "") or scene_plan_video), str(video_prompt or ""))),
                 ) if video_cast_mode else []
                 video_prompt = apply_scene_shot_framing_prompt(
                     video_prompt, scene_plan_video, reference_attached=bool(video_references),
@@ -29565,6 +30096,7 @@ async def process_project(
                         scene_prompt_plan, chars, ctx,
                         target_lang=project_lang, setting_era_lock=setting_era_lock,
                         location_bible=analysis.get("location_bible", {}),
+                        character_bible=analysis.get("character_bible", {}),
                     )
                     state.save()
                 base_prompt = apply_setting_text_language_rule(
@@ -29577,6 +30109,10 @@ async def process_project(
                     base_prompt, analysis.get("location_bible", {}),
                     str(scene_record.get("text", "")), scene_prompt_plan,
                 )
+                base_prompt = apply_story_world_continuity_anchor(
+                    base_prompt, ctx, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_prompt_plan,
+                )
                 generation_prompt = make_full_color_edge_to_edge_prompt(base_prompt)
                 generation_prompt = apply_setting_text_language_rule(
                     enforce_story_literal_visual_rules(generation_prompt, str(scene_record.get("text", ""))),
@@ -29586,14 +30122,23 @@ async def process_project(
                     generation_prompt, analysis.get("location_bible", {}),
                     str(scene_record.get("text", "")), scene_prompt_plan,
                 )
+                generation_prompt = apply_story_world_continuity_anchor(
+                    generation_prompt, ctx, analysis.get("location_bible", {}),
+                    str(scene_record.get("text", "")), scene_prompt_plan,
+                )
                 cast_mode = _scene_cast_mode(scene_prompt_plan)
+                protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
+                    str(scene_record.get("text", "")), cast_mode, analysis.get("character_bible", {}),
+                )
+                if protagonist_exclusion:
+                    generation_prompt = (generation_prompt.rstrip() + "\n\n" + protagonist_exclusion).strip()
                 scene_references = references_for_scene(
                     analysis.get("character_bible", {}),
                     f"CAST={cast_mode}" if cast_mode else "",
                     scene_record.get("prompt", ""),
                     location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                     scene_narration=str(scene_record.get("text", "")),
-                    scene_description=str(scene_record.get("scene_description", "") or scene_prompt_plan),
+                    scene_description="\n".join((str(scene_record.get("scene_description", "") or scene_prompt_plan), str(scene_record.get("prompt", "") or ""))),
                 )
                 if cast_mode == "NONE":
                     # CAST=NONE may still carry an animal-companion or location-only etalon.
@@ -29605,6 +30150,9 @@ async def process_project(
                         )
                     generation_prompt = apply_cast_none_no_people_guard(
                         generation_prompt, scene_prompt_plan, str(scene_record.get("text", "")),
+                    )
+                    generation_prompt = _apply_populated_humans_prompt(
+                        generation_prompt, str(scene_record.get("text", "")), scene_prompt_plan, analysis.get("character_bible", {}),
                     )
                 else:
                     generation_prompt = add_reference_usage_instruction(
@@ -29842,6 +30390,14 @@ async def process_project(
                         )
                 scene_plan_video = str(record.get("plan") or (
                     state.data.get("scene_plan", [""])[idx] if idx < len(state.data.get("scene_plan", [])) else ""))
+                scene_plan_video = _upgrade_scene_plan_for_populated_humans(
+                    scene_plan_video, str(record.get("text", "")),
+                    str(record.get("scene_description", "") or scene_plan_video),
+                    analysis.get("character_bible", {}), idx + 1,
+                )
+                record["plan"] = scene_plan_video
+                if idx < len(state.data.get("scene_plan", [])):
+                    state.data["scene_plan"][idx] = scene_plan_video
                 style_lead = visual_style_description("video")
                 video_prompt = (
                         f"SETTING ERA LOCK: {setting_era_lock}\n{SETTING_ERA_PROMPT_RULES}\n\n"
@@ -29857,6 +30413,10 @@ async def process_project(
                 )
                 video_prompt = apply_location_prompt_lock(
                     video_prompt, analysis.get("location_bible", {}),
+                    str(record.get("text", "")), scene_plan_video,
+                )
+                video_prompt = apply_story_world_continuity_anchor(
+                    video_prompt, ctx, analysis.get("location_bible", {}),
                     str(record.get("text", "")), scene_plan_video,
                 )
                 video_prompt = enforce_selected_visual_style(
@@ -29881,11 +30441,14 @@ async def process_project(
                     video_prompt = apply_cast_none_no_people_guard(
                         video_prompt, scene_plan_video, str(record.get("text", "")),
                     )
+                    video_prompt = _apply_populated_humans_prompt(
+                        video_prompt, str(record.get("text", "")), scene_plan_video, analysis.get("character_bible", {}),
+                    )
                     video_references = references_for_scene(
                         character_bible_for_refs, f"CAST={video_cast_mode}", video_prompt,
                         location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
                         scene_narration=str(record.get("text", "")),
-                        scene_description=str(record.get("scene_description", "") or scene_plan_video),
+                        scene_description="\n".join((str(record.get("scene_description", "") or scene_plan_video), str(video_prompt or ""))),
                     ) if video_cast_mode else []
                     video_prompt = apply_scene_shot_framing_prompt(
                         video_prompt, scene_plan_video, reference_attached=bool(video_references),
@@ -29912,6 +30475,11 @@ async def process_project(
                     state.save()
                     continue
                 except Exception as video_exc:
+                    if isinstance(video_exc, FlowAudioGenerationError):
+                        log.warning(
+                            "[Flow Audio Error] Scene %s exhausted two clean silent retries; fallback is the SAME scene as Image + 2.5D, preserving its original subject and references.",
+                            idx + 1,
+                        )
                     if isinstance(video_exc, FlowPolicyExhaustedError):
                         record["flow_policy_exhausted"] = True
                         record["flow_policy_celebrity"] = bool(video_exc.is_celebrity_policy)
@@ -29941,6 +30509,14 @@ async def process_project(
                 state.data.get("scene_plan", [])[idx]
                 if idx < len(state.data.get("scene_plan", [])) else ""
             )
+            scene_plan_for_effect = _upgrade_scene_plan_for_populated_humans(
+                scene_plan_for_effect, str(record.get("text", "")),
+                str(record.get("scene_description", "") or scene_plan_for_effect),
+                analysis.get("character_bible", {}), idx + 1,
+            )
+            if idx < len(state.data.get("scene_plan", [])):
+                state.data["scene_plan"][idx] = scene_plan_for_effect
+            record["plan"] = scene_plan_for_effect
             raw_scene_description = str(scene_plan_for_effect or "")
             if "|" in raw_scene_description:
                 raw_scene_description = raw_scene_description.split("|", 1)[1].strip()
@@ -30156,6 +30732,8 @@ async def process_project(
                     base_prompt = make_flow_policy_cutaway_prompt(
                         str(record.get("flow_policy_fallback_prompt") or record.get("prompt", "")),
                         "image", FLOW_MAX_POLICY_REWRITES, [],
+                        setting_context=ctx,
+                        location_bible=analysis.get("location_bible", {}),
                     )
                     record["prompt"] = base_prompt
                     log.warning(
@@ -31151,9 +31729,11 @@ async def process_project(
                 )
             hero_prompt = get_thumbnail_hero_emotion_prompt(
                 full_transcription, title, project_lang, analysis.get("character_bible", {}), thumbnail_cue=thumbnail_cue,
+                thumbnail_style_profile=thumbnail_style_profile,
             )
             dramatic_prompt = get_thumbnail_dramatic_scene_prompt(
                 full_transcription, title, project_lang, analysis.get("character_bible", {}), thumbnail_cue=thumbnail_cue,
+                thumbnail_style_profile=thumbnail_style_profile,
             )
             hero_etalon_path, hero_etalon_entry = get_project_protagonist_reference(analysis)
             character_bible_for_thumbnails = analysis.get("character_bible", {})
