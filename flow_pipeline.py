@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-15-V88.6.5-UNIVERSAL-CAST-AUDIO-RETRY-FIX"
+PIPELINE_VERSION = "2026-12-15-V88.7-THUMBNAIL-VISION-QA-MONTAGE-VARIETY-PRIMARY-ANCHOR"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -598,6 +598,9 @@ IMAGE_QUALITY_RETRIES = 1  # regenerate once if the result contains obvious fram
 # image QA, and the separate text-based YouTube preflight remain enabled.
 # Set both flags to True only after the vision-review API is confirmed operational.
 ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW = False
+ENABLE_THUMBNAIL_VISION_QA = True  # Lightweight advisory QA for the three final thumbnail assets only.
+THUMBNAIL_VISION_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+THUMBNAIL_VISION_TIMEOUT = (4.0, 16.0)  # connect + read; bounded to approximately 20 seconds.
 YOUTUBE_CONTENT_REVIEW_MODEL = "gemini-3.8-flash"
 YOUTUBE_CONTENT_REVIEW_VIDEO_FRAME_FRACTIONS = (0.10, 0.30, 0.50, 0.70, 0.90)
 YOUTUBE_CONTENT_SAFETY_RETRIES = 1
@@ -695,7 +698,7 @@ TRANSITION_DURATION_RANGE = (0.25, 0.35)
 # A 0.30s dissolve is subtle enough for documentary pacing without a black flash.
 SLIDE_CROSSFADE_SECONDS = 0.30
 SLIDE_CROSSFADE_BATCH_SIZE = 12  # bound decoder count during per-slide-group rendering
-TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-dynamic-fadeblack-xfade-comp-sfx-v4"
+TRANSITION_RENDER_VERSION = "semantic-mixed-cut-dissolve-dynamic-fadeblack-xfade-comp-sfx-v5-montage-profiles"
 MONTAGE_TRANSITION_VERSION = TRANSITION_RENDER_VERSION
 SEMANTIC_TIMELINE_VERSION = "whisper-llm-pause-aligned-v83-max9p5"
 USE_DYNAMIC_SLIDE_INTERVALS = True
@@ -787,6 +790,83 @@ CHANNEL_THUMBNAIL_STYLE_PROFILES = {
         "visible texture and shadow detail, documentary photographic treatment"
     ),
 }
+
+# Episode-level montage profiles change only transition selection/rhythm and the
+# external cut-in selection probability. They never alter the 2.5D renderer.
+MONTAGE_STYLE_PROFILES = {
+    "documentary_strict": {
+        "cut_share": 74, "dissolve_share": 26, "whip_share": 0,
+        "fadeblack_scene_break_probability": 0.28,
+        "fadeblack_min_scene_gap": 5, "fadeblack_min_time_gap": 65.0,
+        "fadeblack_duration": (0.45, 0.49), "dissolve_duration": (0.25, 0.31),
+        "whip_duration": (0.20, 0.25), "cut_in_probability": 0.36,
+    },
+    "measured_cinematic": {
+        "cut_share": 55, "dissolve_share": 45, "whip_share": 0,
+        "fadeblack_scene_break_probability": 0.62,
+        "fadeblack_min_scene_gap": 4, "fadeblack_min_time_gap": 50.0,
+        "fadeblack_duration": (0.48, 0.56), "dissolve_duration": (0.27, 0.35),
+        "whip_duration": (0.20, 0.25), "cut_in_probability": 0.46,
+    },
+    "dynamic_editorial": {
+        "cut_share": 36, "dissolve_share": 39, "whip_share": 25,
+        "fadeblack_scene_break_probability": 0.48,
+        "fadeblack_min_scene_gap": 4, "fadeblack_min_time_gap": 45.0,
+        "fadeblack_duration": (0.42, 0.49), "dissolve_duration": (0.24, 0.32),
+        "whip_duration": (0.20, 0.27), "cut_in_probability": 0.68,
+    },
+    "balanced_narrative": {
+        "cut_share": 53, "dissolve_share": 35, "whip_share": 12,
+        "fadeblack_scene_break_probability": 0.42,
+        "fadeblack_min_scene_gap": 4, "fadeblack_min_time_gap": 50.0,
+        "fadeblack_duration": (0.45, 0.52), "dissolve_duration": (0.25, 0.34),
+        "whip_duration": (0.20, 0.26), "cut_in_probability": 0.50,
+    },
+}
+
+THUMBNAIL_NO_BACKGROUND_TEXT_RULE_MARKER = "THUMBNAIL NO-STRAY-TEXT LOCK"
+THUMBNAIL_NO_BACKGROUND_TEXT_RULE = (
+    THUMBNAIL_NO_BACKGROUND_TEXT_RULE_MARKER + " — strictly no signs, no boards, no plaques, no readable text, "
+    "no letters, no watermarks anywhere in the background or foreground; no banners, logos, labels, captions, "
+    "decorative typography, pseudo-letters or random signage. Keep all physical surfaces clean and textless."
+)
+
+
+def enforce_thumbnail_no_background_text_rule(prompt: str) -> str:
+    base = str(prompt or "").strip()
+    if THUMBNAIL_NO_BACKGROUND_TEXT_RULE_MARKER.casefold() in base.casefold():
+        return base
+    return (base + "\n\n" + THUMBNAIL_NO_BACKGROUND_TEXT_RULE).strip() if base else THUMBNAIL_NO_BACKGROUND_TEXT_RULE
+
+
+def choose_montage_transition(
+        profile_name: str, bucket: int, *, scene_break: bool = False,
+        fadeblack_allowed: bool = True, fadeblack_roll: int = 0,
+        duration_seed: int = 0,
+) -> tuple[str, float]:
+    """Choose one safe transition from the persisted channel montage profile."""
+    profile = MONTAGE_STYLE_PROFILES.get(str(profile_name or ""), MONTAGE_STYLE_PROFILES["balanced_narrative"])
+    fadeblack_probability = int(round(float(profile["fadeblack_scene_break_probability"]) * 100))
+    if scene_break and fadeblack_allowed and int(fadeblack_roll) % 100 < fadeblack_probability:
+        lo, hi = profile["fadeblack_duration"]
+        fraction = (int(duration_seed) % 1000) / 999.0
+        return "fadeblack", round(float(lo) + (float(hi) - float(lo)) * fraction, 3)
+
+    value = max(0, min(99, int(bucket) % 100))
+    cut_share = int(profile["cut_share"])
+    dissolve_share = int(profile["dissolve_share"])
+    if value < cut_share:
+        return "cut", 0.0
+    if value < cut_share + dissolve_share:
+        lo, hi = profile["dissolve_duration"]
+        fraction = ((int(duration_seed) // 7) % 1000) / 999.0
+        return "dissolve", round(float(lo) + (float(hi) - float(lo)) * fraction, 3)
+    if int(profile["whip_share"]) <= 0:
+        return "dissolve", round(sum(profile["dissolve_duration"]) / 2.0, 3)
+    lo, hi = profile["whip_duration"]
+    fraction = ((int(duration_seed) // 13) % 1000) / 999.0
+    transition = "whip_left" if int(duration_seed) % 2 == 0 else "whip_right"
+    return transition, round(float(lo) + (float(hi) - float(lo)) * fraction, 3)
 
 CHANNEL_THUMBNAIL_CUES = (
     "warm amber rim light with a restrained deep-teal palette; place the main hero on the left third",
@@ -1699,6 +1779,24 @@ def choose_channel_thumbnail_style_profile(
     return available[int.from_bytes(digest[:4], "big") % len(available)]
 
 
+def choose_channel_montage_style_profile(
+        channel_id: str, project_name: str, script_hash: str,
+        history_entries: list[dict[str, Any]] | None = None,
+) -> str:
+    """Choose one of four episode montage rhythms, avoiding the channel's latest profile."""
+    options = list(MONTAGE_STYLE_PROFILES)
+    previous = next((
+        str(_history_variety_value(row, "montage_style_profile") or "").strip()
+        for row in (history_entries or [])
+        if _history_variety_value(row, "montage_style_profile")
+    ), "")
+    available = [value for value in options if value != previous] or options
+    digest = hashlib.sha256(
+        f"{channel_id}|{project_name}|{script_hash}|montage-style".encode("utf-8")
+    ).digest()
+    return available[int.from_bytes(digest[:4], "big") % len(available)]
+
+
 def build_channel_variety_profile(
         channel_id: str, project_name: str, script_hash: str,
         history_entries: list[dict[str, Any]] | None = None,
@@ -1724,6 +1822,9 @@ def build_channel_variety_profile(
         "thumbnail_style_profile": choose_channel_thumbnail_style_profile(
             channel_id, project_name, script_hash, history,
         ),
+        "montage_style_profile": choose_channel_montage_style_profile(
+            channel_id, project_name, script_hash, history,
+        ),
     }
 
 
@@ -1744,6 +1845,13 @@ def initialize_channel_variety_profile(
     )
     if reusable:
         profile = dict(existing)
+        if str(profile.get("montage_style_profile", "")) not in MONTAGE_STYLE_PROFILES:
+            profile["montage_style_profile"] = choose_channel_montage_style_profile(
+                channel_id, project_name, script_hash,
+                history_entries if history_entries is not None else load_channel_history(channel_id).get("entries", []),
+            )
+            state.data["variety_profile"] = profile
+            state.save()
     else:
         profile = build_channel_variety_profile(
             channel_id, project_name, script_hash,
@@ -1753,11 +1861,13 @@ def initialize_channel_variety_profile(
         state.data["variety_profile_signature"] = signature
         state.save()
     state.data["thumbnail_style_profile"] = str(profile.get("thumbnail_style_profile", ""))
+    state.data["montage_style_profile"] = str(profile.get("montage_style_profile", "balanced_narrative"))
     log.info(
-        "[Channel Variety] project=%s | veo_share=%.3f | tts_pause=%.3fs | ambient_gain=%.2fdB | look=%s | intro_clip_count=%s | thumbnail_style_profile=%s",
+        "[Channel Variety] project=%s | veo_share=%.3f | tts_pause=%.3fs | ambient_gain=%.2fdB | look=%s | intro_clip_count=%s | thumbnail_style_profile=%s | montage_style_profile=%s",
         project_name, float(profile["veo_share"]), float(profile["tts_chunk_pause_s"]),
         float(profile["ambient_gain_db"]), profile.get("look_pass", {}),
         int(profile.get("intro_clip_count", 5)), profile.get("thumbnail_style_profile", ""),
+        profile.get("montage_style_profile", "balanced_narrative"),
     )
     return profile
 
@@ -1836,6 +1946,8 @@ def build_channel_history_record_from_state(state_data: dict[str, Any], project_
         "intro_clip_count": history_intro_clip_count,
         "thumbnail_style_profile": str(data.get("thumbnail_style_profile", "") or
                                           (data.get("variety_profile", {}).get("thumbnail_style_profile", "") if isinstance(data.get("variety_profile"), dict) else "")),
+        "montage_style_profile": str(data.get("montage_style_profile", "") or
+                                         (data.get("variety_profile", {}).get("montage_style_profile", "") if isinstance(data.get("variety_profile"), dict) else "")),
         "used_ambients": list(dict.fromkeys(ambients)), "used_sfx": list(dict.fromkeys(sfx)),
         "variety_profile": dict(data.get("variety_profile", {}) or {}),
     }
@@ -8985,7 +9097,10 @@ Example shape:
                     location_entry = resolve_location_for_scene(location_bible, f"LOCATION={raw_location_id}", narration_excerpt, raw_prompt)
                     location_id = str((location_entry or {}).get("id", "") or "NONE").upper()
                     locked_prompt = apply_location_prompt_lock(locked_prompt, location_bible, f"LOCATION={location_id}", narration_excerpt)
-                    locked_prompt = apply_story_world_continuity_anchor(locked_prompt, context, location_bible, f"LOCATION={location_id}", narration_excerpt)
+                    locked_prompt = apply_story_world_continuity_anchor(
+                        locked_prompt, context, location_bible,
+                        f"LOCATION={location_id}", narration_excerpt, include_primary=True,
+                    )
                     locked_prompt = sanitize_animal_simile_artifacts(locked_prompt, narration_excerpt)
                     locked_prompt = apply_minor_full_clothing_guard(locked_prompt, characters or {})
                     locked_prompt = append_selected_visual_style(locked_prompt, "video")
@@ -9038,7 +9153,9 @@ Example shape:
         prompt_core = f"{style_prefix}; {shot_core}"
         location_id = str((resolve_location_for_scene(location_bible, excerpt) or {}).get("id", "") or "NONE").upper()
         prompt_core = apply_location_prompt_lock(prompt_core, location_bible, f"LOCATION={location_id}", excerpt)
-        prompt_core = apply_story_world_continuity_anchor(prompt_core, context, location_bible, f"LOCATION={location_id}", excerpt)
+        prompt_core = apply_story_world_continuity_anchor(
+            prompt_core, context, location_bible, f"LOCATION={location_id}", excerpt, include_primary=True,
+        )
         prompt_core = sanitize_animal_simile_artifacts(prompt_core, excerpt)
         prompt_core = apply_minor_full_clothing_guard(prompt_core, characters or {})
         cast_mode = "NONE"
@@ -10573,7 +10690,9 @@ Return ONLY the final video prompt, 70-120 words.
                 max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
             )
         generated = apply_location_prompt_lock(generated, location_bible, segment_text, plan_entry)
-        generated = apply_story_world_continuity_anchor(generated, general_context, location_bible, segment_text, plan_entry)
+        generated = apply_story_world_continuity_anchor(
+            generated, general_context, location_bible, segment_text, plan_entry, include_primary=True,
+        )
         generated = enforce_story_literal_visual_rules(generated, segment_text)
         generated += "\n\n" + contextual_visual_integrity_rules(
         general_context, _scene_cast_mode(plan_entry), target_lang,
@@ -10594,7 +10713,9 @@ Return ONLY the final video prompt, 70-120 words.
         )
         final_prompt = apply_cast_none_no_people_guard(final_prompt, plan_entry, segment_text)
         final_prompt = _apply_populated_humans_prompt(final_prompt, segment_text, plan_entry, main_characters)
-        final_prompt = apply_story_world_continuity_anchor(final_prompt, general_context, location_bible, segment_text, plan_entry)
+        final_prompt = apply_story_world_continuity_anchor(
+            final_prompt, general_context, location_bible, segment_text, plan_entry, include_primary=True,
+        )
         final_prompt = apply_scene_shot_framing_prompt(
             final_prompt, plan_entry,
             reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
@@ -10616,6 +10737,9 @@ Return ONLY the final video prompt, 70-120 words.
             max_characters=MAX_PRIMARY_CHARACTER_REFERENCES
         )
     fallback = apply_location_prompt_lock(fallback, location_bible, segment_text, plan_entry)
+    fallback = apply_story_world_continuity_anchor(
+        fallback, general_context, location_bible, segment_text, plan_entry, include_primary=True,
+    )
     fallback = enforce_story_literal_visual_rules(fallback, segment_text)
     fallback += "\n\n" + contextual_visual_integrity_rules(
         general_context, _scene_cast_mode(plan_entry), target_lang,
@@ -10837,7 +10961,7 @@ def get_thumbnail_prompt_2(
                                            "thumbnail"),
         target_lang,
     )
-    return result
+    return enforce_thumbnail_no_background_text_rule(result)
 
 
 def get_clickable_thumbnail_prompt(story_text: str, title: str, target_lang: str = "ru") -> str:
@@ -11309,8 +11433,9 @@ def build_story_world_continuity_anchor(
 def apply_story_world_continuity_anchor(
         prompt: str, setting_context: dict[str, Any] | None,
         location_bible: dict[str, Any] | None, *scene_texts: str,
+        include_primary: bool = False,
 ) -> str:
-    """Keep EXTERIOR/OTHER/FLASHBACK free to move while retaining this story's region and era."""
+    """Keep scene-specific freedom while retaining this story's region, culture and era."""
     base = str(prompt or "").strip()
     # Replace an older generated anchor if the prompt is resumed/reprocessed.
     base = re.sub(
@@ -11318,7 +11443,7 @@ def apply_story_world_continuity_anchor(
         "", base,
     ).strip()
     scope = scene_location_scope(*(str(item or "") for item in scene_texts))
-    if scope not in {"EXTERIOR", "OTHER", "FLASHBACK"}:
+    if scope not in {"EXTERIOR", "OTHER", "FLASHBACK"} and not (include_primary and scope == "PRIMARY"):
         return base
     anchor = build_story_world_continuity_anchor(setting_context, location_bible)
     if not anchor:
@@ -11327,13 +11452,22 @@ def apply_story_world_continuity_anchor(
         anchor = build_setting_era_lock(context, "")
     if not anchor:
         return base
-    instruction = (
-        f"{STORY_WORLD_ANCHOR_MARKER} {anchor}. The exact physical place may change as required by the current narration "
-        "(exterior, another room/location, or an earlier flashback state), but the country/region, historical era, "
-        "climate, architectural language, construction materials, clothing and cultural visual environment must remain "
-        "consistent with this established story world. Do not drift to another continent, country, era or unrelated stock setting. "
-        "Do not force a primary-location interior lock onto this shot; preserve the world, not the exact room."
-    )
+    if scope == "PRIMARY":
+        anchor = re.sub(r"\\s+", " ", anchor).strip()[:520]
+        instruction = (
+            f"{STORY_WORLD_ANCHOR_MARKER} {anchor}. This is still the story's established PRIMARY location and visual world: "
+            "preserve its specified country/region, historical era, climate, architecture, materials, everyday clothing and "
+            "cultural environment. Keep the concrete room/place required by the narration, but do not replace it with a "
+            "foreign market, unrelated architecture, different era or generic stock location."
+        )
+    else:
+        instruction = (
+            f"{STORY_WORLD_ANCHOR_MARKER} {anchor}. The exact physical place may change as required by the current narration "
+            "(exterior, another room/location, or an earlier flashback state), but the country/region, historical era, "
+            "climate, architectural language, construction materials, clothing and cultural visual environment must remain "
+            "consistent with this established story world. Do not drift to another continent, country, era or unrelated stock setting. "
+            "Do not force a primary-location interior lock onto this shot; preserve the world, not the exact room."
+        )
     return (base + "\n\n" + instruction).strip() if base else instruction
 
 
@@ -12006,6 +12140,159 @@ def review_image_with_cache(record: dict[str, Any], path: Path, context: str,
     result["sha256"] = digest
     record[cache_field] = result
     return result
+
+
+THUMBNAIL_VISION_ALLOWED_FILENAMES = frozenset({
+    "thumbnail_a_hero_emotion.jpg",
+    "thumbnail_b_dramatic_scene.jpg",
+    "preview_similar_to_original.jpg",
+})
+
+
+def review_thumbnail_image_with_gemini(
+        image_path: Path, thumbnail_label: str, setting_context: dict[str, Any] | None = None,
+        target_lang: str = "ru",
+) -> dict[str, Any]:
+    """Fast, fail-open Gemini Vision QA for the three final thumbnail assets only."""
+    label = str(thumbnail_label or "").strip()
+    if Path(label).name.casefold() not in THUMBNAIL_VISION_ALLOWED_FILENAMES:
+        reason = "asset is outside the three-thumbnail QA allowlist"
+        log.info("[Thumbnail Vision QA] SKIP (fail-open) | %s | reason=%s", label, reason)
+        return {"status": "SKIP", "ok": None, "issues": [], "fix_hint": "", "reason": reason}
+    path = Path(image_path)
+
+    def skip(reason: str) -> dict[str, Any]:
+        detail = re.sub(r"\s+", " ", str(reason or "unknown error")).strip()[:260]
+        log.warning("[Thumbnail Vision QA] SKIP (fail-open) | %s | reason=%s", label, detail)
+        return {"status": "SKIP", "ok": None, "issues": [], "fix_hint": "", "reason": detail}
+
+    if not ENABLE_THUMBNAIL_VISION_QA:
+        return skip("disabled by ENABLE_THUMBNAIL_VISION_QA")
+    if not path.is_file() or not is_valid_image(path, min_size=100):
+        return skip("thumbnail image is missing or invalid")
+
+    try:
+        with Image.open(path) as source:
+            frame = ImageOps.exif_transpose(source).convert("RGB")
+            frame.thumbnail((1280, 1280), getattr(Image, "Resampling", Image).LANCZOS)
+            buffer = BytesIO()
+            frame.save(buffer, format="JPEG", quality=78, optimize=True)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    except Exception as exc:
+        return skip(f"image preparation failed: {type(exc).__name__}: {exc}")
+
+    model_name = next((
+        name for name in THUMBNAIL_VISION_GEMINI_MODELS
+        if name in GEMINI_TEXT_MODELS
+        and not _GEMINI_MODEL_HEALTH.get(name, {}).get("unsupported", False)
+    ), "")
+    if not model_name:
+        return skip("no supported flash-lite model is configured")
+
+    try:
+        api_key = _get_next_gemini_key(max_wait_seconds=0.0)
+    except Exception as exc:
+        return skip(f"Gemini key router failed: {type(exc).__name__}: {exc}")
+    if not api_key:
+        return skip("no immediately available Gemini API key")
+
+    proxy = None
+    try:
+        proxy = _acquire_next_proxy(max_wait_seconds=0.0, log_unavailable=False) if USE_GEMINI_PROXY else None
+    except Exception as exc:
+        return skip(f"Gemini proxy router failed: {type(exc).__name__}: {exc}")
+    if USE_GEMINI_PROXY and not proxy:
+        return skip("no immediately available Gemini proxy")
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    context = setting_context if isinstance(setting_context, dict) else {}
+    context_excerpt = json.dumps(context, ensure_ascii=False, default=str)[:1000]
+    review_prompt = (
+        "You are a fast visual-quality reviewer for one finished documentary YouTube thumbnail. "
+        "Inspect the IMAGE itself. Check ONLY these defects: (1) stray readable signage, lettering, "
+        "pseudo-text, plaques, banners, labels or watermarks anywhere in foreground/background; "
+        "(2) severe physical clipping/interpenetration, such as a hand/animal/object passing through "
+        "a grille, mesh, wall or door, or fused/extra limbs and clearly distorted faces; "
+        "(3) broken composition: borders/frames, collage/split-screen, or the main subject visibly "
+        "cut in half by the image edge. Do not invent defects and do not reject merely for ordinary "
+        "documentary lighting, normal anatomy, a busy but coherent scene, or story-accurate objects. "
+        "Return STRICT JSON only with exactly: {\"ok\": true|false, \"issues\": [short strings], "
+        "\"fix_hint\": \"one concrete corrective instruction\"}. "
+        "If there is no clear listed defect, use ok=true, issues=[], fix_hint=\"\". "
+        f"Asset: {label}. Narration/output language: {target_lang}. Story-world context for interpretation only: "
+        f"{context_excerpt}"
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    payload = {
+        "contents": [{"parts": [
+            {"text": review_prompt},
+            {"inline_data": {"mime_type": "image/jpeg", "data": encoded}},
+        ]}],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 512,
+            "responseMimeType": "application/json",
+        },
+    }
+    try:
+        response = requests.post(
+            f"{url}?key={api_key}",
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            timeout=THUMBNAIL_VISION_TIMEOUT,
+            proxies=proxies,
+        )
+        if int(getattr(response, "status_code", 0) or 0) != 200:
+            return skip(f"Gemini HTTP {getattr(response, 'status_code', 'unknown')}: {str(getattr(response, 'text', ''))[:180]}")
+        body = response.json()
+        candidates = body.get("candidates", []) if isinstance(body, dict) else []
+        if not candidates or not isinstance(candidates[0], dict):
+            return skip("Gemini returned no candidate")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        response_text = "\n".join(
+            str(item.get("text", "")) for item in parts
+            if isinstance(item, dict) and item.get("text")
+        ).strip()
+        response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(response_text)
+        if (
+            not isinstance(parsed, dict)
+            or set(parsed) != {"ok", "issues", "fix_hint"}
+            or type(parsed.get("ok")) is not bool
+            or not isinstance(parsed.get("issues"), list)
+            or not all(isinstance(item, str) for item in parsed["issues"])
+            or not isinstance(parsed.get("fix_hint"), str)
+        ):
+            return skip("Gemini JSON did not match the exact {ok:boolean, issues:string[], fix_hint:string} schema")
+        issues = [re.sub(r"\s+", " ", item).strip()[:180] for item in parsed["issues"] if item.strip()]
+        if parsed["ok"]:
+            result = {
+                "status": "PASS", "ok": True, "issues": [], "fix_hint": "",
+                "model": model_name, "reviewed_at": now_iso(),
+            }
+            log.info("[Thumbnail Vision QA] PASS | %s", label)
+            return result
+        result = {
+            "status": "REJECT", "ok": False, "issues": issues[:8],
+            "fix_hint": re.sub(r"\s+", " ", parsed["fix_hint"]).strip()[:700],
+            "model": model_name, "reviewed_at": now_iso(),
+        }
+        log.warning(
+            "[Thumbnail Vision QA] REJECT | %s | issues=%s",
+            label, "; ".join(result["issues"])[:500] or "unspecified visual defect",
+        )
+        return result
+    except requests.exceptions.RequestException as exc:
+        return skip(f"{type(exc).__name__}: {exc}")
+    except (ValueError, TypeError, KeyError) as exc:
+        return skip(f"invalid Gemini JSON/response: {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        return skip(f"{type(exc).__name__}: {exc}")
+    finally:
+        try:
+            _release_proxy(proxy)
+        except Exception as exc:
+            log.debug("[Thumbnail Vision QA] Proxy release ignored: %s", exc)
+
 
 
 def review_video_for_youtube(path: Path, context: str = "", temp_dir: Path | None = None) -> dict[str, Any]:
@@ -19485,6 +19772,7 @@ async def generate_flow_with_failover(
         _attempt_key_suffix: str = "",
         _audio_rewrite_round: int = 0,
         setting_era_lock: str = "",
+        pin_profile: bool = False,
 ) -> tuple[Path, str]:
     """Generate with bounded retries and two same-profile audio-silent retries.
 
@@ -19541,8 +19829,8 @@ async def generate_flow_with_failover(
     # Once the one silent-audio rewrite has been used, test it on at most two
     # accounts and submit it once per account. Never cycle through all 33 profiles
     # with a prompt after a known audio-backend failure.
-    max_profiles_to_try = max(1, len(manager.profiles))
-    if _audio_rewrite_round > 0:
+    max_profiles_to_try = 1 if pin_profile else max(1, len(manager.profiles))
+    if _audio_rewrite_round > 0 and not pin_profile:
         max_profiles_to_try = min(2, max_profiles_to_try)
     while (
             profile_attempts < max_profiles_to_try
@@ -19561,7 +19849,8 @@ async def generate_flow_with_failover(
                 target_file.name, kind, str(selection_error)[:220],
             )
             break
-        preferred_account = None
+        if not pin_profile:
+            preferred_account = None
 
         if profile["name"] in tried:
             alternatives = [
@@ -21518,8 +21807,9 @@ def build_slide_cutin_plan(
         project_key: str = "",
         enabled: bool = True,
         fps: int = FPS,
+        selection_probability: float = 0.50,
 ) -> dict[str, Any]:
-    """Deterministically plan an optional half-frequency 2K cut-in with frame-exact timing."""
+    """Deterministically plan an optional 2K cut-in with profile-controlled selection probability."""
     width, height = int(image_width or 0), int(image_height or 0)
     duration = max(0.0, float(scene_duration or 0.0))
     total_frames = max(1, int(round(duration * max(1, int(fps)))))
@@ -21533,7 +21823,8 @@ def build_slide_cutin_plan(
     seed_text = f"{project_key}|{scene_index}|{width}x{height}|{duration:.4f}|{SLIDE_CUTIN_VERSION}"
     seed = int(hashlib.sha256(seed_text.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
     rng = random.Random(seed)
-    if rng.random() >= 0.50:
+    probability = max(0.0, min(1.0, float(selection_probability)))
+    if rng.random() >= probability:
         return disabled
     lower_frame = max(1, int(math.ceil(total_frames * 0.35)))
     upper_frame = min(total_frames - 1, int(math.floor(total_frames * 0.65)))
@@ -28094,13 +28385,18 @@ def get_thumbnail_hero_emotion_prompt(
         + (f" CHANNEL THUMBNAIL VISUAL CUE LOCK: {thumbnail_cue}. Keep the hero on the specified frame side with natural colour and light." if thumbnail_cue else "")
         + (f" CHANNEL THUMBNAIL STYLE PROFILE LOCK: {variety_style}. Maintain documentary realism; vary only composition/light, never story facts or identity." if variety_style else "")
     )
-    return apply_minor_full_clothing_guard(
-        apply_visible_text_language_rule(
-            apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
-            target_lang,
-        ),
-        [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
-         if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
+    return enforce_thumbnail_no_background_text_rule(
+        apply_minor_full_clothing_guard(
+            apply_visible_text_language_rule(
+                apply_youtube_content_safety_rules(
+                    append_selected_visual_style(core, "thumbnail"),
+                    "thumbnail",
+                ),
+                target_lang,
+            ),
+            [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
+             if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
+        )
     )
 
 
@@ -28147,13 +28443,18 @@ def get_thumbnail_dramatic_scene_prompt(
         + (f" CHANNEL THUMBNAIL VISUAL CUE LOCK: {thumbnail_cue}. Keep the hero on the specified frame side with natural colour and light." if thumbnail_cue else "")
         + (f" CHANNEL THUMBNAIL STYLE PROFILE LOCK: {variety_style}. Maintain documentary realism; vary only composition/light, never story facts or identity." if variety_style else "")
     )
-    return apply_minor_full_clothing_guard(
-        apply_visible_text_language_rule(
-            apply_youtube_content_safety_rules(append_selected_visual_style(core, "thumbnail"), "thumbnail"),
-            target_lang,
-        ),
-        [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
-         if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
+    return enforce_thumbnail_no_background_text_rule(
+        apply_minor_full_clothing_guard(
+            apply_visible_text_language_rule(
+                apply_youtube_content_safety_rules(
+                    append_selected_visual_style(core, "thumbnail"),
+                    "thumbnail",
+                ),
+                target_lang,
+            ),
+            [entry for entry in ((character_bible or {}).get("characters", []) if isinstance(character_bible, dict) else [])
+             if isinstance(entry, dict) and str(entry.get("narrative_role", "")).casefold() == "protagonist"],
+        )
     )
 
 
@@ -28184,7 +28485,7 @@ def build_thumbnail_ab_test_manifest(
         result.append({
             "index": index,
             "role": role,
-            "prompt": str(prompt or ""),
+            "prompt": enforce_thumbnail_no_background_text_rule(str(prompt or "")),
             "path": str(output_dir / filename),
             "reference_images": unique,
             "done": False,
@@ -28391,6 +28692,8 @@ def prepare_thumbnail_flow_reference_paths(
 async def generate_thumbnail_with_unique_flow_references(
         manager, playwright, prompt: str, output_path: Path,
         reference_paths: list[Path], work_dir: Path,
+        preferred_account: str | None = None,
+        pin_profile: bool = False,
 ) -> None:
     """Generate a thumbnail with per-content preview names and always remove temporary copies."""
     upload_paths, temporary_paths = prepare_thumbnail_flow_reference_paths(
@@ -28399,7 +28702,9 @@ async def generate_thumbnail_with_unique_flow_references(
     try:
         await generate_flow_with_failover(
             manager, playwright, "image", prompt, output_path,
+            preferred_account=preferred_account,
             reference_images=upload_paths,
+            pin_profile=pin_profile,
         )
     finally:
         for temporary_path in temporary_paths:
@@ -28410,6 +28715,138 @@ async def generate_thumbnail_with_unique_flow_references(
                     "[Preview] Не удалось удалить временный Flow reference %s: %s",
                     temporary_path.name, cleanup_exc,
                 )
+
+
+async def run_thumbnail_vision_qa_with_retry(
+        manager, playwright, thumb_record: dict[str, Any], image_path: Path,
+        work_dir: Path, setting_context: dict[str, Any] | None = None,
+        target_lang: str = "ru", analysis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run one fail-open vision check and, on REJECT, exactly one same-profile regeneration."""
+    path = Path(image_path)
+    label = path.name
+    if label.casefold() not in THUMBNAIL_VISION_ALLOWED_FILENAMES:
+        return {"status": "SKIP", "reason": "asset is outside the three-thumbnail allowlist"}
+    if not ENABLE_THUMBNAIL_VISION_QA:
+        return {"status": "SKIP", "reason": "thumbnail vision QA disabled"}
+    if not path.is_file() or not is_valid_image(path, min_size=100):
+        return {"status": "SKIP", "reason": "thumbnail file missing or invalid"}
+
+    current_digest = sha256_file(path)
+    previous = thumb_record.get("thumbnail_vision_qa", {})
+    if isinstance(previous, dict) and previous.get("sha256") == current_digest:
+        return previous
+
+    try:
+        result = await asyncio.to_thread(
+            review_thumbnail_image_with_gemini,
+            path, label, setting_context=setting_context, target_lang=target_lang,
+        )
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        log.warning("[Thumbnail Vision QA] SKIP (fail-open) | %s | reason=%s", label, detail[:240])
+        result = {"status": "SKIP", "ok": None, "issues": [], "fix_hint": "", "reason": detail}
+    status = str(result.get("status", "SKIP")).upper()
+    if status != "REJECT":
+        result = dict(result)
+        result["sha256"] = current_digest
+        thumb_record["thumbnail_vision_qa"] = result
+        return result
+
+    # A previous one-time correction may be present after resume. Never loop.
+    if bool(thumb_record.get("thumbnail_vision_qa_retry_used")):
+        result = dict(result)
+        result["sha256"] = current_digest
+        result["accepted_after_retry_limit"] = True
+        thumb_record["thumbnail_vision_qa"] = result
+        log.warning("[Thumbnail Vision QA] ACCEPT (retry already used) | %s", label)
+        return result
+
+    fix_hint = re.sub(r"\s+", " ", str(result.get("fix_hint", "") or "")).strip()[:700]
+    if not fix_hint:
+        fix_hint = "Remove stray lettering/signage, correct physical clipping or fused anatomy, and restore one clean full-frame composition."
+    correction = (
+        "\n\nONE-TIME THUMBNAIL VISION QA CORRECTION — fix the following observed defect: "
+        + fix_hint
+        + " Preserve the exact story, people, animals, identities, period and setting. "
+        "Do not replace the concept or invent events. Keep one coherent full-bleed 16:9 image; "
+        "no split-screen, collage, frames, borders, signs, boards, plaques, banners, letters, readable text, "
+        "logos or watermarks. All visible body parts and objects must remain physically separate and correctly "
+        "connected; nothing may pass through walls, doors, grilles or mesh."
+    )
+    thumb_record["thumbnail_vision_qa_retry_used"] = True
+    thumb_record["prompt"] = enforce_thumbnail_no_background_text_rule(
+        str(thumb_record.get("prompt", "") or "") + correction
+    )
+    reference_paths = [
+        Path(str(ref)) for ref in (thumb_record.get("reference_images", []) or [])
+        if Path(str(ref)).is_file()
+    ]
+    active_profile = str(getattr(manager, "active_profile_name", "") or "") or None
+    backup = path.with_name(f".{path.stem}.vision-original-{uuid.uuid4().hex[:10]}{path.suffix}")
+    try:
+        # Keep the rejected source recoverable until the replacement is known to be valid.
+        os.replace(path, backup)
+        retry_prompt = prepare_thumbnail_prompt_for_submission(
+            str(thumb_record["prompt"]), reference_paths, analysis, target_lang,
+        )
+        if not active_profile:
+            raise FlowTechnicalError("No active Flow profile is available for same-profile thumbnail regeneration")
+        await generate_thumbnail_with_unique_flow_references(
+            manager, playwright, retry_prompt, path,
+            reference_paths, work_dir, preferred_account=active_profile,
+            pin_profile=True,
+        )
+        if not is_valid_image(path):
+            raise FlowTechnicalError(
+                f"Thumbnail Vision QA one-time regeneration did not produce a valid image: {label}"
+            )
+        final_digest = sha256_file(path)
+        accepted = {
+            "status": "REGENERATED_ACCEPTED",
+            "ok": False,
+            "issues": list(result.get("issues", [])),
+            "fix_hint": fix_hint,
+            "sha256": final_digest,
+            "regenerated": True,
+            "reviewed_at": result.get("reviewed_at", now_iso()),
+        }
+        thumb_record["thumbnail_vision_qa"] = accepted
+        backup.unlink(missing_ok=True)
+        log.info("[Thumbnail Vision QA] ACCEPT AFTER ONE REGEN | %s | profile=%s", label, active_profile or "active")
+        return accepted
+    except Exception as exc:
+        try:
+            # Only replace the target when the original was successfully moved to backup.
+            # If os.replace(path, backup) itself failed, keep the untouched original in place.
+            if backup.exists():
+                if path.exists():
+                    path.unlink(missing_ok=True)
+                os.replace(backup, path)
+        except OSError as restore_exc:
+            log.error("[Thumbnail Vision QA] Could not restore original %s: %s", label, restore_exc)
+        original_digest = sha256_file(path) if path.is_file() else current_digest
+        accepted = {
+            "status": "REGENERATION_FAILED_ACCEPTED_ORIGINAL",
+            "ok": None,
+            "issues": list(result.get("issues", [])),
+            "fix_hint": fix_hint,
+            "sha256": original_digest,
+            "regenerated": False,
+            "reason": f"{type(exc).__name__}: {exc}"[:300],
+        }
+        thumb_record["thumbnail_vision_qa"] = accepted
+        log.warning(
+            "[Thumbnail Vision QA] SKIP (fail-open) | %s | regeneration failed; original preserved: %s",
+            label, accepted["reason"],
+        )
+        return accepted
+    finally:
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            pass
+
 
 
 def copy_original_preview(folder: Path, output_dir: Path) -> Path | None:
@@ -29032,6 +29469,8 @@ async def process_project(
         state, channel_id, folder.name, story_source_sha256, channel_history_entries,
     )
     thumbnail_style_profile = str(variety_profile.get("thumbnail_style_profile", ""))
+    montage_style_profile = str(variety_profile.get("montage_style_profile", "balanced_narrative"))
+    state.data["montage_style_profile"] = montage_style_profile
     saved_cue = str(state.data.get("thumbnail_cue", "") or "")
     if saved_cue and state.data.get("thumbnail_cue_script_sha256") == story_source_sha256:
         thumbnail_cue = saved_cue
@@ -29519,44 +29958,43 @@ async def process_project(
         scene_break_count = 0
         last_fadeblack_scene = -999
         last_fadeblack_time = -1e9
+        montage_profile_rules = MONTAGE_STYLE_PROFILES.get(
+            montage_style_profile, MONTAGE_STYLE_PROFILES["balanced_narrative"],
+        )
         for scene_idx, scene_record in enumerate(main_clips):
             if scene_idx + 1 >= len(main_clips):
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
             next_scene = main_clips[scene_idx + 1]
-            pause = float(next_scene.get("pause_before", 0.0) or 0.0)
             next_start = float(next_scene.get("start", 0.0) or 0.0)
             if str(next_scene.get("parallax_motion_mode", next_scene.get("motion_mode", ""))).lower() == "comic_panel_pop":
                 scene_record["transition_out"] = "cut"
                 scene_record["transition_dur"] = 0.0
                 continue
-            fadeblack_allowed = scene_idx - last_fadeblack_scene >= 4 and next_start - last_fadeblack_time >= 50.0
-            if bool(next_scene.get("scene_break", False)):
+            scene_is_break = bool(next_scene.get("scene_break", False))
+            if scene_is_break:
                 scene_break_count += 1
-            if bool(next_scene.get("scene_break", False)):
-                scene_record["transition_out"] = "fadeblack"
-                scene_record["transition_dur"] = round(random.uniform(0.45, 0.50), 3)
+            fadeblack_allowed = (
+                scene_idx - last_fadeblack_scene >= int(montage_profile_rules["fadeblack_min_scene_gap"])
+                and next_start - last_fadeblack_time >= float(montage_profile_rules["fadeblack_min_time_gap"])
+            )
+            digest = hashlib.sha256(
+                f"{scene_record.get('start', 0)}:{next_scene.get('start', 0)}:{scene_idx}".encode("utf-8")
+            ).hexdigest()
+            bucket = int(digest[:8], 16) % 100
+            transition_type, transition_duration = choose_montage_transition(
+                montage_style_profile, bucket,
+                scene_break=scene_is_break,
+                fadeblack_allowed=fadeblack_allowed,
+                fadeblack_roll=int(digest[8:10], 16),
+                duration_seed=int(digest[10:18], 16),
+            )
+            scene_record["transition_out"] = transition_type
+            scene_record["transition_dur"] = transition_duration
+            if transition_type == "fadeblack":
                 last_fadeblack_scene = scene_idx
                 last_fadeblack_time = next_start
-            else:
-                digest = hashlib.sha256(
-                    f"{scene_record.get('start', 0)}:{next_scene.get('start', 0)}:{scene_idx}".encode("utf-8")
-                ).hexdigest()
-                bucket = int(digest[:8], 16) % 100
-                if bucket < 45:
-                    transition_type = "cut"
-                elif bucket < 85:
-                    transition_type = "dissolve"
-                else:
-                    transition_type = "whip_left" if int(digest[8:10], 16) % 2 == 0 else "whip_right"
-                scene_record["transition_out"] = transition_type
-                if transition_type in {"whip_left", "whip_right"}:
-                    scene_record["transition_dur"] = round(0.20 + (int(digest[10:12], 16) % 6) * 0.01, 3)
-                elif transition_type == "dissolve":
-                    scene_record["transition_dur"] = round(0.25 + (int(digest[12:14], 16) % 11) * 0.01, 3)
-                else:
-                    scene_record["transition_dur"] = 0.0
 
         state.data["main_clips"] = main_clips
 
@@ -30013,7 +30451,7 @@ async def process_project(
                 )
                 video_prompt = apply_story_world_continuity_anchor(
                     video_prompt, ctx, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_plan_video,
+                    str(scene_record.get("text", "")), scene_plan_video, include_primary=True,
                 )
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
@@ -30417,7 +30855,7 @@ async def process_project(
                 )
                 video_prompt = apply_story_world_continuity_anchor(
                     video_prompt, ctx, analysis.get("location_bible", {}),
-                    str(record.get("text", "")), scene_plan_video,
+                    str(record.get("text", "")), scene_plan_video, include_primary=True,
                 )
                 video_prompt = enforce_selected_visual_style(
                     enforce_flow_intro_silent_visual_policy(
@@ -31049,6 +31487,7 @@ async def process_project(
             cutin_plan = build_slide_cutin_plan(
                 cutin_width, cutin_height, scene_duration, beat_time_offset,
                 idx + 1, project_key=folder.name, enabled=ENABLE_SLIDE_CUTIN, fps=FPS,
+                selection_probability=float(montage_profile_rules.get("cut_in_probability", 0.50)),
             )
             record["parallax_cut_in"] = bool(cutin_plan.get("enabled"))
             record["parallax_cut_in_split"] = cutin_plan.get("split_seconds")
@@ -31852,6 +32291,13 @@ async def process_project(
                 )
             if not is_valid_image(path):
                 raise FlowTechnicalError(f"Thumbnail did not generate as a valid image: {path.name}")
+
+            if ENABLE_THUMBNAIL_VISION_QA:
+                await run_thumbnail_vision_qa_with_retry(
+                    manager, playwright, thumb, path, state.work_dir,
+                    setting_context=ctx, target_lang=project_lang, analysis=analysis,
+                )
+                state.save()
 
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
                 thumb_review = review_image_with_cache(thumb, path, context=str(
