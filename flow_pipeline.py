@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-15-V88.7-THUMBNAIL-VISION-QA-MONTAGE-VARIETY-PRIMARY-ANCHOR"
+PIPELINE_VERSION = "2026-12-16-V88.7.1-AUDIO-DIFF-CREDIT-APPROVE-THUMB-REF-WORLD-LOCK"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -984,6 +984,55 @@ def enforce_flow_video_reference_identity_prompt(
     return f"{base}\n\n{instruction}".strip() if base else instruction
 
 
+FLOW_REFERENCE_ANTI_CLONE_MARKER = "SINGLE HUMAN REFERENCE ANTI-CLONE LOCK —"
+FLOW_REFERENCE_ANTI_CLONE_RULE = (
+    FLOW_REFERENCE_ANTI_CLONE_MARKER
+    + " Apply the attached character reference likeness ONLY to that single designated character; "
+    "every other person in the frame must have a clearly different face, age, hair, and clothing — "
+    "never duplicate or clone the reference face onto another person."
+)
+
+
+def enforce_single_human_reference_anti_clone(
+        prompt: str, reference_images: list[Path] | None,
+        character_bible: dict[str, Any] | None = None,
+) -> str:
+    """Prevent a single human etalon from being copied onto other people in the same frame."""
+    base = str(prompt or "").strip()
+    if FLOW_REFERENCE_ANTI_CLONE_MARKER.casefold() in base.casefold():
+        return base
+    references = [Path(item) for item in (reference_images or []) if Path(item).is_file()]
+    if not references:
+        return base
+    bible = character_bible if isinstance(character_bible, dict) else {}
+    entries = bible.get("characters", [])
+    entries = entries if isinstance(entries, list) else []
+    human_count = 0
+    for reference in references:
+        if (reference.name.upper().startswith("LOC_")
+                or reference.parent.name.casefold() == "location_references"):
+            continue
+        matched = None
+        try:
+            resolved = reference.resolve()
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw = str(entry.get("reference_image_path", "") or "").strip()
+                if raw and Path(raw).resolve() == resolved:
+                    matched = entry
+                    break
+        except OSError:
+            matched = None
+        kind = " ".join(str((matched or {}).get(key, "") or "") for key in ("kind", "type", "category")).casefold()
+        if re.search(r"(?:animal|pet|dog|cat|horse|donkey|bird|щен|собак|кот|лошад|осел|осёл|птиц)", kind):
+            continue
+        human_count += 1
+    if human_count != 1:
+        return base
+    return (base + "\n\n" + FLOW_REFERENCE_ANTI_CLONE_RULE).strip() if base else FLOW_REFERENCE_ANTI_CLONE_RULE
+
+
 def enforce_flow_silent_video_audio(prompt: str) -> str:
     """Replace softer audio directives while preserving style/intro rules after them."""
     base = str(prompt or "").strip()
@@ -1009,6 +1058,28 @@ def enforce_flow_ambience_only_audio(prompt: str) -> str:
     if marker_pos >= 0:
         base = base[:marker_pos].rstrip()
     return f"{base}\n\n{FLOW_VIDEO_AUDIO_POLICY}".strip() if base else FLOW_VIDEO_AUDIO_POLICY
+
+
+FLOW_VEO_SILENT_LOCK_MARKER = "VEO SILENT VISUAL-ONLY LOCK —"
+FLOW_VEO_SILENT_LOCK = (
+    FLOW_VEO_SILENT_LOCK_MARKER
+    + " Silent visual-only video with no sound, no audio, no speech, and no dialogue."
+)
+
+
+def enforce_flow_veo_silent_lock(prompt: str) -> str:
+    """Add the compact mandatory no-sound directive once to every submitted Veo prompt."""
+    base = str(prompt or "").strip()
+    base = re.sub(
+        rf"(?im)^\s*{re.escape(FLOW_VEO_SILENT_LOCK_MARKER)}.*$",
+        " ", base,
+    ).strip()
+    if re.search(
+        r"silent visual-only video with no sound, no audio, no speech, and no dialogue\.",
+        base, flags=re.IGNORECASE,
+    ):
+        return base
+    return (base + "\n\n" + FLOW_VEO_SILENT_LOCK).strip() if base else FLOW_VEO_SILENT_LOCK
 
 
 FLOW_VIDEO_OUTPUT_MARKER = "MANDATORY VIDEO OUTPUT —"
@@ -5670,14 +5741,19 @@ def analyze_context(transcription: str) -> dict[str, Any]:
 Extract visual setting information from the story for consistent scene generation.
 Return ONLY valid JSON with these keys:
 {{
-  "setting": "specific place and environmental details",
-  "time_period": "historical era, year, or season when stated",
+  "setting": "specific recurring place and environmental details",
+  "region": "one concrete country/region/cultural-geographic area consistent with the story",
+  "time_period": "one concrete historical era/period (or contemporary period when the story is modern)",
+  "architecture": "one coherent architectural language and locally plausible construction materials",
+  "climate": "regional climate, season and natural environment",
   "mood": "restrained documentary atmosphere",
   "color_palette": "natural, consistent dominant colours",
-  "wardrobe_environment": "story-grounded period clothing, materials and environmental details; do not invent if unstated"
+  "wardrobe_environment": "period-appropriate everyday clothing, materials and environmental details",
+  "cultural_environment": "coherent local everyday objects, customs and visual culture"
 }}
 
-Do not invent facts that contradict the story. Use concise values.
+WORLD-CHOICE RULE: If the story does not explicitly name a country or century but uses a timeless/unspecified place (for example, 'long ago in a town' or 'in a busy town'), infer one concrete, internally consistent historical-cultural world from all available story clues and commit to exactly ONE region and ONE era. Keep architecture, climate, everyday clothing and material culture coherent with that choice. Never mix continents, centuries or incompatible clothing/technology. If the story is clearly modern/contemporary, anchor it to the matching contemporary world instead of forcing a historical period. If clues are sparse, choose one plausible coherent setting rather than returning a vague 'timeless/anywhere' description. Never contradict explicit narrated facts.
+Use concise values; the region and time period must be concrete enough to propagate into the setting-era lock and all scene/video prompts.
 
 STORY:
 {transcription[:15000]}
@@ -5695,7 +5771,7 @@ STORY:
         data = json.loads(match.group(0))
         if not isinstance(data, dict):
             return {}
-        allowed = {"setting", "time_period", "mood", "color_palette", "wardrobe_environment"}
+        allowed = {"setting", "region", "time_period", "architecture", "climate", "mood", "color_palette", "wardrobe_environment", "cultural_environment"}
         return {key: str(value).strip() for key, value in data.items() if key in allowed and value is not None}
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         log.warning("[Context Analysis] Could not parse setting context: %s", exc)
@@ -5706,10 +5782,11 @@ def build_setting_era_lock(context: Any, story_text: str = "") -> str:
     """Build one compact, source-grounded era/location/wardrobe anchor for every scene prompt."""
     data = context if isinstance(context, dict) else {}
     stored = re.sub(r"\s+", " ", str(data.get("setting_era_lock", "") or "")).strip()
-    if stored:
-        return stored[:360]
-    ordered_fields = ("time_period", "setting", "wardrobe_environment")
-    parts = []
+    ordered_fields = (
+        "region", "time_period", "setting", "architecture", "climate",
+        "wardrobe_environment", "cultural_environment",
+    )
+    parts = [stored] if stored else []
     for field in ordered_fields:
         value = re.sub(r"\s+", " ", str(data.get(field, "") or "")).strip(" ;,")
         if value and value.casefold() not in {part.casefold() for part in parts}:
@@ -9112,10 +9189,12 @@ Example shape:
                         "narration_start": float(window.get("start", (index - 1) * FLOW_CLIP_SECONDS)),
                         "narration_end": float(window.get("end", index * FLOW_CLIP_SECONDS)),
                         "narration_excerpt": narration_excerpt,
-                        "prompt": enforce_flow_intro_silent_visual_policy(
-                            enforce_flow_ambience_only_audio(
-                                apply_visible_text_language_rule(
-                                    apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
+                        "prompt": enforce_flow_veo_silent_lock(
+                            enforce_flow_intro_silent_visual_policy(
+                                enforce_flow_ambience_only_audio(
+                                    apply_visible_text_language_rule(
+                                        apply_youtube_content_safety_rules(locked_prompt, "video"), target_lang
+                                    )
                                 )
                             )
                         ),
@@ -10296,7 +10375,7 @@ For each clip, describe the actual event, people, objects and setting that best 
 
 Return exactly one line for every clip, preserving its numeric ID and this format exactly:
 [CLIP 1] CAST=PROTAGONIST | LOCATION_SCOPE=PRIMARY | SHOT_FRAMING=medium_three_quarter | CROWD_BG=false | one concise, concrete visual description
-Use LOCATION_SCOPE=PRIMARY only when the action physically occurs inside the main recurring Location Bible place; use EXTERIOR for outdoor/scale/weather/road/landscape/building-exterior views; use FLASHBACK for any memory, backstory, earlier event, or parallel event in another place/time; use OTHER for a standalone macro/object/atmosphere cutaway. Actively use FLASHBACK and EXTERIOR whenever the narration leaves the main physical location; do not imprison the whole video in PRIMARY just because one Location Bible location is dominant. Default to PRIMARY only when the current beat is actually inside that place.
+Use LOCATION_SCOPE=PRIMARY ONLY when the current action physically occurs inside the main recurring Location Bible place. If the current narration moves into ANY other enclosed/interior place — another person's house/room, a school/classroom, office/study, courtroom, hospital/clinic, shop interior, workshop, station interior, or any separate building — mark LOCATION_SCOPE=OTHER (never PRIMARY merely because the main location dominates the story). Use EXTERIOR for outdoor/scale/weather/road/landscape/building-exterior views; use FLASHBACK for memories/backstory/earlier events while preserving the story world. Keep freedom to choose the exact room or exterior required by the words, but do not carry the primary location's furnishings/props into a different interior. Default to PRIMARY only when the narration physically places this beat inside that exact recurring place.
 Use SHOT_FRAMING from exactly: wide_exterior, medium_three_quarter, side_profile, over_the_shoulder, macro_detail, low_or_high_angle. Vary framing across adjacent clips; never repeat the same framing more than twice in a row. Avoid repeated centered medium portraits.
 Set CROWD_BG=true when the narration/description calls for groups, troops, soldiers, divisions, armies, crowds, or many people in a vehicle/street; otherwise false. When CAST=NONE and CROWD_BG=true, people are only anonymous distant/softly defocused background silhouettes, never identifiable main characters. When CAST=NONE and CROWD_BG=false, choose EXTERIOR or a narration-grounded macro/object detail rather than an empty interior.
 Use LOCATION=LOC_1 or LOCATION=LOC_2 when a listed recurring place appears; otherwise use LOCATION=NONE. Never invent location IDs.
@@ -10720,7 +10799,7 @@ Return ONLY the final video prompt, 70-120 words.
             final_prompt, plan_entry,
             reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
         )
-        return apply_minor_full_clothing_guard(final_prompt, main_characters)
+        return enforce_flow_veo_silent_lock(apply_minor_full_clothing_guard(final_prompt, main_characters))
 
     fallback = (
         f"{visual_style_description('video').capitalize()} inspired by the story context, "
@@ -10764,7 +10843,7 @@ Return ONLY the final video prompt, 70-120 words.
         final_prompt, plan_entry,
         reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
     )
-    return apply_minor_full_clothing_guard(final_prompt, main_characters)
+    return enforce_flow_veo_silent_lock(apply_minor_full_clothing_guard(final_prompt, main_characters))
 
 
 def generate_image_prompt(
@@ -11872,12 +11951,15 @@ def classify_flow_policy_card_text(text: str) -> dict[str, str] | None:
     value = str(text or "").strip()
     if not value:
         return None
-    audio_marker = detect_new_flow_audio_generation_error(value, "")
-    if audio_marker:
-        return {"type": "audio_generation_error", "marker": audio_marker, "text": value}
+    # Prominent-person refusals always win over any neighbouring or parent-card
+    # wording. Audio errors are classified only after a concrete new card is
+    # diffed against the pre-submit card baseline (never from whole-page text).
     celebrity_marker = detect_new_flow_celebrity_policy_refusal(value, "")
     if celebrity_marker:
         return {"type": "celebrity_policy", "marker": celebrity_marker, "text": value}
+    audio_marker = detect_new_flow_audio_generation_error(value, "")
+    if audio_marker:
+        return {"type": "audio_generation_error", "marker": audio_marker, "text": value}
     content_marker = detect_new_flow_policy_refusal(value, "")
     if content_marker:
         return {"type": "content_policy", "marker": content_marker, "text": value}
@@ -11905,6 +11987,7 @@ def detect_new_flow_policy_card_snapshot(
             if signature:
                 baseline_counts[signature] = baseline_counts.get(signature, 0) + 1
         seen_counts: dict[str, int] = {}
+        newly_classified: list[dict[str, str]] = []
         for raw in current_state.get("cards", []) or []:
             card_text = str(raw or "").strip()
             signature = _flow_policy_snapshot_signature(card_text)
@@ -11914,20 +11997,28 @@ def detect_new_flow_policy_card_snapshot(
             if seen_counts[signature] > baseline_counts.get(signature, 0):
                 classified = classify_flow_policy_card_text(card_text)
                 if classified:
-                    return classified
+                    newly_classified.append(classified)
+        if newly_classified:
+            # Nested DOM nodes may expose a refund-only child before the complete
+            # audio-failure card. Resolve the whole set of new cards by semantic
+            # priority instead of returning the first (often shortest) fragment.
+            priority = {"celebrity_policy": 0, "audio_generation_error": 1, "content_policy": 2}
+            newly_classified.sort(key=lambda item: priority.get(str(item.get("type", "")), 3))
+            return newly_classified[0]
     current_body = str(current_state.get("body", "") or "")
     baseline_body = str(baseline_state.get("body", "") or "")
-    audio_marker = detect_new_flow_audio_generation_error(current_body, baseline_body)
-    if audio_marker:
-        return {"type": "audio_generation_error", "marker": audio_marker, "text": current_body}
+    # The body snapshot is useful as a secondary signal for celebrity/content
+    # refusals, but it contains old gallery cards and progress labels. Never
+    # classify audio_generation_error from body.innerText: that type requires
+    # a newly-added, individually captured gallery error card above.
+    celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body)
+    if celebrity:
+        return {"type": "celebrity_policy", "marker": celebrity, "text": current_body}
+    # Audio errors are intentionally NOT classified from a page-wide text delta.
+    # Only a newly-added concrete gallery card may produce audio_generation_error.
     marker = detect_new_flow_policy_refusal(current_body, baseline_body)
     if marker:
-        celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body)
-        return {
-            "type": "celebrity_policy" if celebrity else "content_policy",
-            "marker": celebrity or marker,
-            "text": current_body,
-        }
+        return {"type": "content_policy", "marker": marker, "text": current_body}
     return None
 
 
@@ -15263,6 +15354,9 @@ class FlowController:
         self._last_policy_reference_drop = False
         self._last_policy_celebrity_seen = False
         self._policy_character_bible: dict[str, Any] = {}
+        self._flow_credit_approval_last_attempt_at = 0.0
+        self._flow_credit_wait_extension_seconds = 0.0
+        self._flow_generation_wait_started_at: float | None = None
         # Used only if the Windows Chrome PID/create-time identity cannot be read.
         self._browser_connection_token = f"controller:{os.getpid()}:{time.time_ns()}"
 
@@ -15517,6 +15611,118 @@ class FlowController:
             if profile is not None:
                 self.account_manager.release_profile_lease(profile)
 
+    async def _try_auto_approve_flow_credit_prompt(self, page=None) -> bool:
+        """Approve an explicit Flow credit confirmation, preferring project-wide approval."""
+        target_page = page or self.page
+        if target_page is None or target_page.is_closed():
+            return False
+        now = time.monotonic()
+        if now - float(getattr(self, "_flow_credit_approval_last_attempt_at", 0.0) or 0.0) < 2.0:
+            return False
+        try:
+            candidates = await target_page.evaluate(r"""() => {
+                const visible = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && s.display !== 'none' &&
+                        s.visibility !== 'hidden' && Number(s.opacity) !== 0;
+                };
+                const creditContext = /(?:за\s+бонусы|бонус\w*|одобрять\s+в\s+проекте|подтвердить\s+генерац|for\s+credits|using\s+credits|credits?\s+(?:for|to)\s+(?:this\s+)?(?:generation|video|image)|always\s+approve\s+in\s+project|approve\s+generation|generate\s+\d+\s+(?:video|image))/i;
+                const buttons = Array.from(document.querySelectorAll('button,[role="button"]'));
+                const result = [];
+                buttons.forEach((button, index) => {
+                    if (!visible(button)) return;
+                    const label = String(button.innerText || button.getAttribute('aria-label') || button.getAttribute('title') || '')
+                        .replace(/\s+/g, ' ').trim();
+                    if (!label) return;
+                    let node = button;
+                    let context = '';
+                    for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
+                        const text = String(node.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (!text) continue;
+                        const isScoped = node.matches?.('[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid*="chat" i],[class*="chat" i],[class*="agent" i]');
+                        if (creditContext.test(text) && (isScoped || text.length <= 1800)) {
+                            context = text.slice(0, 1800);
+                            break;
+                        }
+                    }
+                    if (context) result.push({index, label, context});
+                });
+                return result;
+            }""")
+        except Exception as exc:
+            log.debug("[Flow Credit Approval] Не удалось проверить окно подтверждения: %s", str(exc)[:160])
+            return False
+        if not isinstance(candidates, list) or not candidates:
+            return False
+
+        def norm(value: str) -> str:
+            return _normalize_flow_policy_text(str(value or ""))
+
+        preferred = re.compile(
+            r"(?:always approve in project|always allow in project|всегда одобрять в проекте|всегда разрешать в проекте)",
+            re.IGNORECASE,
+        )
+        fallback = re.compile(r"^(?:одобрить|approve|confirm|подтвердить|разрешить)(?:\b|\s|$)", re.IGNORECASE)
+        negative = re.compile(r"(?:отклонить|decline|cancel|reject|отмена)", re.IGNORECASE)
+        usable = []
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            label = re.sub(r"\s+", " ", str(item.get("label", "") or "")).strip()
+            context = str(item.get("context", "") or "")
+            normalized_context = norm(context)
+            has_credit_context = bool(re.search(
+                r"(?:за бонусы|бонус\w*|одобрять в проекте|подтвердить генерац|"
+                r"for credits|using credits|credits for|credits to|"
+                r"always approve in project|always allow in project|approve generation|"
+                r"generate\s+\d+\s+(?:video|image)\b.{0,100}\bcredits?\b|"
+                r"generate\s+\d+\s+(?:video|image)\b.{0,100}\bбонус\w*)",
+                normalized_context,
+            ))
+            if not label or negative.search(label) or not has_credit_context:
+                continue
+            if preferred.search(label):
+                rank = 0
+            elif fallback.search(label):
+                rank = 1
+            else:
+                continue
+            try:
+                index = int(item.get("index", -1))
+            except (TypeError, ValueError):
+                continue
+            if index >= 0:
+                usable.append((rank, index, label))
+        if not usable:
+            return False
+        usable.sort(key=lambda item: (item[0], item[1]))
+        _rank, button_index, label = usable[0]
+        self._flow_credit_approval_last_attempt_at = now
+        try:
+            button = target_page.locator('button,[role="button"]').nth(button_index)
+            if not await button.is_visible():
+                return False
+            await button.click(timeout=2_500)
+        except Exception as exc:
+            log.debug("[Flow Credit Approval] Не удалось нажать '%s': %s", label, str(exc)[:160])
+            return False
+
+        # A credit prompt blocks generation itself. Exclude all elapsed time since
+        # the previous generation-start marker from the current attempt's watchdog.
+        started_at = getattr(self, "_flow_generation_wait_started_at", None)
+        if started_at is not None:
+            self._flow_credit_wait_extension_seconds = float(
+                getattr(self, "_flow_credit_wait_extension_seconds", 0.0) or 0.0
+            ) + max(0.0, time.monotonic() - float(started_at))
+            self._flow_generation_wait_started_at = time.monotonic()
+        profile_name = str((self.profile or {}).get("name", "unknown"))
+        log.info(
+            "[Flow Credit Approval] Автоматически нажата кнопка '%s' для %s; продолжаю ожидание генерации.",
+            label, profile_name,
+        )
+        return True
+
     async def body_text(self) -> str:
         try:
             return await self.page.locator("body").inner_text(timeout=5_000)
@@ -15561,11 +15767,15 @@ class FlowController:
                 cardTexts.sort((a, b) => a.length - b.length);
                 const cards = [];
                 const seen = new Set();
+                const hasAudioFailure = (value) => /(?:failed\s+to\s+generate\s+audio|could\s+not\s+generate\s+audio|unable\s+to\s+generate\s+audio|audio\s+generation\s+failed|не\s+удалось\s+сгенерировать\s+аудио|ошибка\s+генерации\s+аудио|не\s+удалось\s+создать\s+аудио)/i.test(value);
                 for (const text of cardTexts) {
                     const key = text.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
                     if (seen.has(key)) continue;
-                    // A larger parent containing an already captured card is not a distinct card.
-                    if (cards.some(existing => key.includes(existing.toLocaleLowerCase()))) continue;
+                    // Prefer a complete audio-failure card over a shorter nested
+                    // refund-only label; otherwise the refund leaf could hide the
+                    // technical audio reason and incorrectly become content_policy.
+                    const addsAudioFailure = hasAudioFailure(text) && !cards.some(existing => hasAudioFailure(existing));
+                    if (cards.some(existing => key.includes(existing.toLocaleLowerCase())) && !addsAudioFailure) continue;
                     seen.add(key);
                     cards.push(text);
                     if (cards.length >= 30) break;
@@ -16331,13 +16541,15 @@ class FlowController:
 
         policy_current_text = str(current_error_state.get("body", "") or current_raw)
         policy_baseline_text = str(baseline_state.get("body", "") or baseline_body)
+        celebrity_marker = detect_new_flow_celebrity_policy_refusal(policy_current_text, policy_baseline_text)
+        # Do not run audio classification over whole-page text. The structured
+        # gallery-card diff above is the sole source of audio_generation_error.
         policy_marker = detect_new_flow_policy_refusal(policy_current_text, policy_baseline_text)
-        if policy_marker:
-            celebrity_marker = detect_new_flow_celebrity_policy_refusal(policy_current_text, policy_baseline_text)
+        if celebrity_marker or policy_marker:
             raise FlowGenerationRejectedError(
-                f"Flow явно указал ограничение контента для {kind}: {policy_marker}",
+                f"Flow явно указал ограничение контента для {kind}: {celebrity_marker or policy_marker}",
                 is_celebrity_policy=bool(celebrity_marker),
-                policy_marker=celebrity_marker or policy_marker,
+                policy_marker=celebrity_marker or policy_marker or "content_policy",
             )
 
         # Flow also shows a generic Agent-side error card in localized UIs, e.g.
@@ -17542,6 +17754,9 @@ class FlowController:
         ]
 
         while time.time() - started < timeout:
+            if await self._try_auto_approve_flow_credit_prompt():
+                started = time.time()
+                submission_started_at = time.monotonic()
             elapsed_since_submit = (max(0.0, time.monotonic() - submission_started_at)
                                     if submission_started_at is not None else max(0.0, time.time() - started))
             if elapsed_since_submit < 20.0:
@@ -18019,6 +18234,8 @@ class FlowController:
         # older cards and this can move the fresh tile away from its download controls.
 
         while time.time() - started < timeout:
+            if await self._try_auto_approve_flow_credit_prompt():
+                started = time.time()
             # Explicit errors/quota are terminal for this attempt; inspect them each poll.
             await self.check_for_block_or_quota()
             candidates = []
@@ -18470,6 +18687,8 @@ class FlowController:
         await asyncio.sleep(1.0)
 
         while time.time() - started < timeout:
+            if await self._try_auto_approve_flow_credit_prompt():
+                started = time.time()
             # Flow sometimes adds an error card after a thumbnail appears. Keep
             # monitoring during this phase too, otherwise we wait for a download
             # menu forever and never enter the Gemini policy-rewrite path.
@@ -18747,6 +18966,12 @@ class FlowController:
                 if reference_images:
                     # Character and location assets have mutually exclusive prompt semantics.
                     prompt = enforce_flow_video_reference_identity_prompt(prompt, reference_images)
+            if reference_images:
+                prompt = enforce_single_human_reference_anti_clone(
+                    prompt, reference_images, getattr(self, "_policy_character_bible", {}),
+                )
+            if kind == "video":
+                prompt = enforce_flow_veo_silent_lock(prompt)
             prompt = _sanitize_flow_prompt_composition(
                 prompt, allow_grid=(kind == "image" and FLOW_IMAGE_GRID_2X2_MARKER in str(prompt or "")),
             )
@@ -18828,6 +19053,8 @@ class FlowController:
                 # output readiness and trigger a duplicate generation of a result
                 # that already appeared.
                 attempt_started = time.monotonic()
+                self._flow_generation_wait_started_at = attempt_started
+                self._flow_credit_wait_extension_seconds = 0.0
                 log.info("[Flow Timing] Таймер генерации %s запущен после подготовки промпта и эталонов", kind)
                 await self.generate_start()
                 self._last_prompt_attempts = attempt
@@ -18853,7 +19080,11 @@ class FlowController:
                 )
                 candidate_tile = tile
                 # Generation and output readiness share the original timeout budget.
-                remaining_budget = max_generate_wait - (time.monotonic() - attempt_started)
+                elapsed_without_credit_dialog = max(
+                    0.0, time.monotonic() - attempt_started
+                    - float(getattr(self, "_flow_credit_wait_extension_seconds", 0.0) or 0.0)
+                )
+                remaining_budget = max_generate_wait - elapsed_without_credit_dialog
                 ready_timeout = min(max_ready_wait, int(remaining_budget))
                 if ready_timeout < 1:
                     raise FlowTechnicalError(
@@ -28339,6 +28570,80 @@ def _thumbnail_character_reference_paths(character_bible: dict[str, Any] | None,
     ranked.sort(reverse=True)
     return [item[-1] for item in ranked[:max(0, int(limit))]]
 
+
+def _thumbnail_prompt_is_pure_landscape(prompt_text: str) -> bool:
+    """Return True only for an explicitly human-free/environment-only thumbnail concept."""
+    value = _normalize_flow_policy_text(prompt_text)
+    explicit_empty = bool(re.search(
+        r"(?:no people|without people|no person|without humans|empty landscape|empty scenery|\bdeserted\b|\bunoccupied\b|без людей|без человека|пустой пейзаж|пустая местность)",
+        value,
+    ))
+    person_cues = bool(re.search(
+        r"(?:protagonist|hero|main character|person|people|man|woman|child|family|character|face|portrait|геро[йя]|персонаж|мужчин|женщин|ребен|ребён|семь[яи])",
+        value,
+    ))
+    landscape_cues = bool(re.search(
+        r"(?:landscape|wide environment|mountain|forest|river|coast|desert|cityscape|village panorama|пейзаж|панорам|горы|лес|река|пустын|городской вид|сельский вид)",
+        value,
+    ))
+    return explicit_empty or (landscape_cues and not person_cues)
+
+
+def references_for_thumbnail(
+        thumbnail_label: str, character_bible: dict[str, Any] | None,
+        prompt_text: str, scene_text: str = "", *,
+        hero_path: Path | None = None, hero_entry: dict[str, Any] | None = None,
+        limit: int = 2,
+) -> list[Path]:
+    """Resolve thumbnail references with a guaranteed protagonist anchor for concept A."""
+    label = Path(str(thumbnail_label or "")).name.casefold()
+    bible = character_bible if isinstance(character_bible, dict) else {}
+    entries = bible.get("characters", [])
+    if not isinstance(entries, list):
+        entries = []
+    valid_hero = Path(hero_path).resolve() if hero_path and is_valid_image(Path(hero_path)) else None
+    matched = _thumbnail_character_reference_paths(
+        bible, prompt_text, scene_text, limit=max(2, int(limit)),
+        require_scene_match=False, hero_path=None, hero_entry=None,
+    )
+    matched = [Path(item).resolve() for item in matched if is_valid_image(Path(item))]
+    if valid_hero is not None:
+        matched = [item for item in matched if item != valid_hero]
+
+    selected: list[Path] = []
+    if label == "thumbnail_a_hero_emotion.jpg":
+        if valid_hero is not None:
+            selected.append(valid_hero)
+        selected.extend(matched[:max(0, min(1, int(limit) - len(selected)))])
+    elif label == "thumbnail_b_dramatic_scene.jpg":
+        hero_named = bool(
+            isinstance(hero_entry, dict)
+            and _character_mention_count(prompt_text, hero_entry, entries) > 0
+        )
+        hero_concept_cue = bool(re.search(
+            r"(?:\bprotagonist\b|\bmain character\b|\bhero\b|главн\w*\s+геро\w*)",
+            _normalize_flow_policy_text(prompt_text),
+        ))
+        pure_landscape = _thumbnail_prompt_is_pure_landscape(prompt_text)
+        attach_hero = valid_hero is not None and (hero_named or hero_concept_cue or (not matched and not pure_landscape))
+        if attach_hero:
+            selected.append(valid_hero)
+        selected.extend(matched[:max(0, int(limit) - len(selected))])
+    else:
+        selected.extend(matched[:max(0, int(limit))])
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for item in selected:
+        key = str(Path(item).resolve())
+        if key not in seen and is_valid_image(Path(item)):
+            seen.add(key)
+            unique.append(Path(item).resolve())
+    selected_text = ", ".join(item.name for item in unique) or "none"
+    log.info("[Thumbnail Reference] %s | selected=%s", Path(str(thumbnail_label or "thumbnail")).stem, selected_text)
+    return unique[:max(0, int(limit))]
+
+
 def get_thumbnail_hero_emotion_prompt(
         story_text: str, title: str, target_lang: str = "ru",
         character_bible: dict[str, Any] | None = None, thumbnail_cue: str = "",
@@ -32176,13 +32481,15 @@ async def process_project(
             )
             hero_etalon_path, hero_etalon_entry = get_project_protagonist_reference(analysis)
             character_bible_for_thumbnails = analysis.get("character_bible", {})
-            hero_reference_paths = _thumbnail_character_reference_paths(
-                character_bible_for_thumbnails, hero_prompt, full_transcription, limit=2,
-                hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
+            hero_reference_paths = references_for_thumbnail(
+                "Thumbnail_A_Hero_Emotion.jpg", character_bible_for_thumbnails,
+                hero_prompt, full_transcription, hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
+                limit=2,
             )
-            dramatic_reference_paths = _thumbnail_character_reference_paths(
-                character_bible_for_thumbnails, dramatic_prompt, full_transcription, limit=2,
-                hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
+            dramatic_reference_paths = references_for_thumbnail(
+                "Thumbnail_B_Dramatic_Scene.jpg", character_bible_for_thumbnails,
+                dramatic_prompt, full_transcription, hero_path=hero_etalon_path, hero_entry=hero_etalon_entry,
+                limit=2,
             )
             similar_reference_paths: list[Path] = []
             if source_preview_for_reference:
