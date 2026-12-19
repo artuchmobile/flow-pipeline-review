@@ -5764,15 +5764,25 @@ STORY:
         return {}
 
     try:
-        match = re.search(r"\{.*\}", response, re.DOTALL)
+        cleaned_response = re.sub(r"```(?:json)?\s*|\s*```", "", str(response or "")).strip()
+        match = re.search(r"\{.*\}", cleaned_response, re.DOTALL)
         if not match:
             log.warning("[Context Analysis] Gemini response did not contain a JSON object")
             return {}
-        data = json.loads(match.group(0))
+        raw_json = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", match.group(0))
+        try:
+            data = json.loads(raw_json, strict=False)
+        except json.JSONDecodeError:
+            repaired_json = re.sub(r",\s*([}\]])", r"\1", raw_json)
+            data = json.loads(repaired_json, strict=False)
         if not isinstance(data, dict):
             return {}
         allowed = {"setting", "region", "time_period", "architecture", "climate", "mood", "color_palette", "wardrobe_environment", "cultural_environment"}
-        return {key: str(value).strip() for key, value in data.items() if key in allowed and value is not None}
+        return {
+            key: re.sub(r"\s+", " ", str(value)).strip()
+            for key, value in data.items()
+            if key in allowed and value is not None and str(value).strip()
+        }
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         log.warning("[Context Analysis] Could not parse setting context: %s", exc)
         return {}
@@ -11155,6 +11165,49 @@ def _normalize_flow_policy_text(text: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+FLOW_CELEBRITY_EXPLICIT_REFUSAL_MARKERS = (
+    "this result was blocked because it may include a prominent person",
+    "blocked because it may include a prominent person",
+    "may include a prominent person",
+    "may include prominent people",
+    "cannot generate images of prominent people",
+    "cannot generate videos of prominent people",
+    "cannot generate images of public figures",
+    "cannot generate images of real people",
+    "cannot generate images of celebrities",
+    "can t generate images of prominent people",
+    "can t generate images of public figures",
+    "can t generate images of real people",
+    "can t generate images of celebrities",
+    "может содержать известного человека",
+    "может содержать известных людей",
+    "может содержать изображение известного человека",
+    "может содержать изображения известных людей",
+    "нельзя создавать изображения известных людей",
+    "запрещено создавать изображения известных людей",
+    "не могу создавать изображения известных людей",
+    "заблокирован так как может содержать известного человека",
+    "заблокирован так как может содержать известных людей",
+)
+FLOW_CELEBRITY_REFUSAL_CONTEXT_ANCHORS = (
+    "this result was blocked", "result was blocked", "was blocked",
+    "violate our polic", "violates our polic", "policy violation",
+    "credits for this generation will be refunded", "your credits will be refunded",
+    "send feedback if you think", "generation failed", "unable to generate",
+    "cannot generate", "can t generate", "cant generate", "not allowed",
+    "результат заблокирован", "заблокирован", "нарушать наши правила",
+    "нарушает наши правила", "нарушение правил",
+    "бонусы за эту генерацию будут возвращены", "не удалось сгенерировать",
+    "невозможно создать", "не могу создать", "не могу сгенерировать",
+    "нельзя создать", "недопустим",
+)
+FLOW_PROMPT_SAFEGUARD_EXCLUSIONS = (
+    "fictional person safeguard", "fictional ordinary everyday",
+    "not celebrities or public figures", "apply the attached character reference",
+    "never duplicate or clone", "absolute final visual style lock",
+    "do not reproduce or imply any real person", "recognizable real person likeness",
+    "mandatory video output", "end absolute final visual style lock",
+)
 FLOW_CELEBRITY_POLICY_MARKERS = (
     # Russian Flow wording, normalized through _normalize_flow_policy_text.
     "известных людей", "известные люди", "известного человека", "известным человеком",
@@ -11164,19 +11217,47 @@ FLOW_CELEBRITY_POLICY_MARKERS = (
     # English UI wording, including the new singular Flow result card.
     "this result was blocked because it may include a prominent person",
     "blocked because it may include a prominent person", "may include a prominent person",
-    "prominent person", "prominent people", "public figure", "public figures", "celebrities", "celebrity",
+    "prominent person", "prominent people", "public figure", "public figures",
     "real people", "real person", "identifiable person", "identifiable people",
-    "likeness of a real person", "likeness",
+    "likeness of a real person",
 )
 
 
-def detect_new_flow_celebrity_policy_refusal(current_text: str, baseline_text: str = "") -> str | None:
-    """Return a newly displayed real-person / celebrity likeness refusal marker."""
+def _count_anchored_celebrity_refusals(normalized_text: str, normalized_marker: str) -> int:
+    if not normalized_text or not normalized_marker:
+        return 0
+    count = 0
+    start = 0
+    while True:
+        pos = normalized_text.find(normalized_marker, start)
+        if pos < 0:
+            break
+        window = normalized_text[max(0, pos - 200):pos + len(normalized_marker) + 200]
+        has_anchor = any(anchor in window for anchor in FLOW_CELEBRITY_REFUSAL_CONTEXT_ANCHORS)
+        is_prompt_echo = any(excl in window for excl in FLOW_PROMPT_SAFEGUARD_EXCLUSIONS)
+        if has_anchor and not is_prompt_echo:
+            count += 1
+        start = pos + len(normalized_marker)
+    return count
+
+
+def detect_new_flow_celebrity_policy_refusal(
+        current_text: str, baseline_text: str = "", *, allow_contextual: bool = True,
+) -> str | None:
+    """Return a newly displayed real-person / celebrity likeness refusal marker without matching prompt echoes."""
     current = _normalize_flow_policy_text(current_text)
     baseline = _normalize_flow_policy_text(baseline_text)
-    for marker in FLOW_CELEBRITY_POLICY_MARKERS:
+    for marker in FLOW_CELEBRITY_EXPLICIT_REFUSAL_MARKERS:
         normalized_marker = _normalize_flow_policy_text(marker)
         if normalized_marker and current.count(normalized_marker) > baseline.count(normalized_marker):
+            return marker
+    if not allow_contextual:
+        return None
+    for marker in FLOW_CELEBRITY_POLICY_MARKERS:
+        normalized_marker = _normalize_flow_policy_text(marker)
+        if not normalized_marker:
+            continue
+        if _count_anchored_celebrity_refusals(current, normalized_marker) > _count_anchored_celebrity_refusals(baseline, normalized_marker):
             return marker
     return None
 
@@ -11848,17 +11929,12 @@ def detect_new_flow_policy_refusal(current_text: str, baseline_text: str = "") -
         "this request might violate our policy",
         "this generation may violate our policies",
         "this generation may violate our policy",
-        "prominent person",
         "may include a prominent person",
-        "public figure",
-        "real person",
-        "identifiable person",
-        "likeness of a real person",
-        "известного человека",
-        "известную личность",
-        "публичную личность",
-        "узнаваемого человека",
-        "известное лицо",
+        "may include prominent people",
+        "может содержать известного человека",
+        "может содержать известных людей",
+        "может содержать изображение известного человека",
+        "может содержать изображения известных людей",
         # New Flow gallery result cards may only show a blocked/refund notice.
         "this result was blocked",
         "send feedback if you think this may be an error",
@@ -12011,7 +12087,7 @@ def detect_new_flow_policy_card_snapshot(
     # refusals, but it contains old gallery cards and progress labels. Never
     # classify audio_generation_error from body.innerText: that type requires
     # a newly-added, individually captured gallery error card above.
-    celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body)
+    celebrity = detect_new_flow_celebrity_policy_refusal(current_body, baseline_body, allow_contextual=False)
     if celebrity:
         return {"type": "celebrity_policy", "marker": celebrity, "text": current_body}
     # Audio errors are intentionally NOT classified from a page-wide text delta.
@@ -15627,26 +15703,38 @@ class FlowController:
                     return r.width > 0 && r.height > 0 && s.display !== 'none' &&
                         s.visibility !== 'hidden' && Number(s.opacity) !== 0;
                 };
-                const creditContext = /(?:за\s+бонусы|бонус\w*|одобрять\s+в\s+проекте|подтвердить\s+генерац|for\s+credits|using\s+credits|credits?\s+(?:for|to)\s+(?:this\s+)?(?:generation|video|image)|always\s+approve\s+in\s+project|approve\s+generation|generate\s+\d+\s+(?:video|image))/i;
-                const buttons = Array.from(document.querySelectorAll('button,[role="button"]'));
+                document.querySelectorAll('[data-flow-credit-approve-idx]').forEach(el => {
+                    el.removeAttribute('data-flow-credit-approve-idx');
+                });
+                const creditContext = /(?:за\s+бонусы|за\s+\d+\s+бонус\w*|бонус\w*|одобрять\s+в\s+проекте|всегда\s+одобрять|подтвердить\s+генерац|for\s+credits|using\s+credits|costing\s+\d+\s+credits?|cost\w*\s+\d+\s+credits?|\d+\s+credits?|credits?\s+(?:for|to)\s+(?:this\s+)?(?:generation|video|image)|always\s+approve\s+in\s+project|always\s+allow\s+in\s+project|approve\s+generation|kick\s+off.{0,80}(?:video|image|generation)|generate\s+\d+\s+(?:video|image))/i;
+                const buttons = Array.from(document.querySelectorAll('button,[role="button"],[role="option"],mat-chip,[tabindex="0"]'));
                 const result = [];
+                let tagCounter = 0;
                 buttons.forEach((button, index) => {
                     if (!visible(button)) return;
+                    if (button.matches('input,textarea,select,[contenteditable="true"],.ProseMirror')) return;
+                    if (button.querySelector('button,[role="button"]')) return;
+                    const rect = button.getBoundingClientRect();
+                    if (rect.width > 520 || rect.height > 120) return;
                     const label = String(button.innerText || button.getAttribute('aria-label') || button.getAttribute('title') || '')
                         .replace(/\s+/g, ' ').trim();
-                    if (!label) return;
+                    if (!label || label.length > 90) return;
                     let node = button;
                     let context = '';
-                    for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
-                        const text = String(node.innerText || '').replace(/\s+/g, ' ').trim();
-                        if (!text) continue;
-                        const isScoped = node.matches?.('[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid*="chat" i],[class*="chat" i],[class*="agent" i]');
-                        if (creditContext.test(text) && (isScoped || text.length <= 1800)) {
-                            context = text.slice(0, 1800);
+                    for (let depth = 0; node && depth < 11; depth++, node = node.parentElement) {
+                        const fullText = String(node.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (!fullText) continue;
+                        const tail = fullText.slice(-2400);
+                        if (creditContext.test(tail)) {
+                            context = tail;
                             break;
                         }
                     }
-                    if (context) result.push({index, label, context});
+                    if (context) {
+                        const tag = String(tagCounter++);
+                        button.setAttribute('data-flow-credit-approve-idx', tag);
+                        result.push({index, tag, label, context});
+                    }
                 });
                 return result;
             }""")
@@ -15659,6 +15747,11 @@ class FlowController:
         def norm(value: str) -> str:
             return _normalize_flow_policy_text(str(value or ""))
 
+        def clean_btn_label(value: str) -> str:
+            cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+            cleaned = re.sub(r"^(?:check_circle|check|done|verified|bolt|auto_awesome|close|cancel)\s+", "", cleaned, flags=re.IGNORECASE)
+            return cleaned.strip()
+
         preferred = re.compile(
             r"(?:always approve in project|always allow in project|всегда одобрять в проекте|всегда разрешать в проекте)",
             re.IGNORECASE,
@@ -15669,13 +15762,15 @@ class FlowController:
         for item in candidates:
             if not isinstance(item, dict):
                 continue
-            label = re.sub(r"\s+", " ", str(item.get("label", "") or "")).strip()
+            raw_label = re.sub(r"\s+", " ", str(item.get("label", "") or "")).strip()
+            label = clean_btn_label(raw_label)
             context = str(item.get("context", "") or "")
             normalized_context = norm(context)
             has_credit_context = bool(re.search(
-                r"(?:за бонусы|бонус\w*|одобрять в проекте|подтвердить генерац|"
-                r"for credits|using credits|credits for|credits to|"
+                r"(?:за бонусы|за \d+ бонус\w*|бонус\w*|одобрять в проекте|всегда одобрять|подтвердить генерац|"
+                r"for credits|using credits|costing \d+ credits?|cost\w* \d+ credits?|\b\d+\s+credits?\b|credits for|credits to|"
                 r"always approve in project|always allow in project|approve generation|"
+                r"kick off.{0,80}(?:video|image|generation)|"
                 r"generate\s+\d+\s+(?:video|image)\b.{0,100}\bcredits?\b|"
                 r"generate\s+\d+\s+(?:video|image)\b.{0,100}\bбонус\w*)",
                 normalized_context,
@@ -15692,20 +15787,51 @@ class FlowController:
                 index = int(item.get("index", -1))
             except (TypeError, ValueError):
                 continue
-            if index >= 0:
-                usable.append((rank, index, label))
+            tag = str(item.get("tag", "") or "").strip()
+            if index >= 0 or tag:
+                usable.append((rank, index, tag, label))
         if not usable:
             return False
         usable.sort(key=lambda item: (item[0], item[1]))
-        _rank, button_index, label = usable[0]
+        _rank, button_index, button_tag, label = usable[0]
         self._flow_credit_approval_last_attempt_at = now
+        clicked = False
+        last_err = ""
         try:
-            button = target_page.locator('button,[role="button"]').nth(button_index)
-            if not await button.is_visible():
-                return False
-            await button.click(timeout=2_500)
+            button = (
+                target_page.locator(f'[data-flow-credit-approve-idx="{button_tag}"]').first
+                if button_tag
+                else target_page.locator('button,[role="button"]').nth(button_index)
+            )
+            if await button.is_visible():
+                try:
+                    await button.click(timeout=2_500)
+                    clicked = True
+                except Exception as click_exc:
+                    last_err = str(click_exc)[:160]
+                    try:
+                        await button.click(timeout=2_000, force=True)
+                        clicked = True
+                    except Exception as force_exc:
+                        last_err = str(force_exc)[:160]
         except Exception as exc:
-            log.debug("[Flow Credit Approval] Не удалось нажать '%s': %s", label, str(exc)[:160])
+            last_err = str(exc)[:160]
+        if not clicked and button_tag:
+            try:
+                clicked = bool(await target_page.evaluate(
+                    r"""(tag) => {
+                        const el = document.querySelector(`[data-flow-credit-approve-idx="${tag}"]`);
+                        if (!el) return false;
+                        el.scrollIntoView({block: "center", inline: "center"});
+                        el.click();
+                        return true;
+                    }""",
+                    button_tag,
+                ))
+            except Exception as js_exc:
+                last_err = str(js_exc)[:160]
+        if not clicked:
+            log.warning("[Flow Credit Approval] Не удалось нажать '%s': %s", label, last_err or "button not visible")
             return False
 
         # A credit prompt blocks generation itself. Exclude all elapsed time since
@@ -15745,7 +15871,8 @@ class FlowController:
                     '[data-message-author-role="user"],[data-testid*="user-message" i],' +
                     '[class*="user-message" i],[class*="user-prompt" i]'
                 );
-                const marker = /(prominent\s+person|prominent\s+people|public\s+figure|real\s+person|identifiable\s+person|likeness|failed\s+to\s+generate\s+audio|could\s+not\s+generate\s+audio|unable\s+to\s+generate\s+audio|audio\s+generation\s+failed|не\s+удалось\s+сгенерировать\s+аудио|ошибка\s+генерации\s+аудио|вернуть\s+видео\s+без\s+звука|this\s+result\s+was\s+blocked|send\s+feedback\s+if\s+you\s+think\s+this\s+may\s+be\s+an\s+error|credits?.{0,80}refunded|generation\s+failed|бонусы\s+за\s+эту\s+генерацию\s+будут\s+возвращены|результат\s+заблокирован|известного\s+человека|известную\s+личность|публичную\s+личность|узнаваемого\s+человека|известное\s+лицо)/i;
+                const marker = /(may\s+include\s+a?\s*prominent\s+person|may\s+include\s+prominent\s+people|failed\s+to\s+generate\s+audio|could\s+not\s+generate\s+audio|unable\s+to\s+generate\s+audio|audio\s+generation\s+failed|не\s+удалось\s+сгенерировать\s+аудио|ошибка\s+генерации\s+аудио|вернуть\s+видео\s+без\s+звука|this\s+result\s+was\s+blocked|this\s+(?:prompt|request|generation)\s+(?:may|might)\s+violate|send\s+feedback\s+if\s+you\s+think\s+this\s+may\s+be\s+an\s+error|credits?.{0,80}refunded|generation\s+failed|бонусы\s+за\s+эту\s+генерацию\s+будут\s+возвращены|результат\s+заблокирован|может\s+нарушать\s+наши\s+правила|нарушает\s+наши\s+правила|не\s+соответствует\s+нашим\s+правилам|заблокирован.{0,120}(?:известн|публичн|узнаваем|реальн)|(?:не\s+удалось|невозможно|нельзя|не\s+могу).{0,80}(?:известн|публичн|узнаваем|реальн))/i;
+                const promptEcho = /(fictional\s+person\s+safeguard|absolute\s+final\s+visual\s+style\s+lock|mandatory\s+video\s+output|apply\s+the\s+attached\s+character\s+reference|never\s+duplicate\s+or\s+clone|use\s+the\s+attached\s+original)/i;
                 const bodyClone = document.body.cloneNode(true);
                 bodyClone.querySelectorAll(
                     'input,textarea,select,[contenteditable="true"],[role="textbox"],.ProseMirror,' +
@@ -15761,7 +15888,7 @@ class FlowController:
                 for (const el of nodes.slice(0, 6000)) {
                     if (!visible(el) || excluded(el)) continue;
                     const text = String(el.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (text.length < 35 || text.length > 2200 || !marker.test(text)) continue;
+                    if (text.length < 35 || text.length > 2200 || promptEcho.test(text) || !marker.test(text)) continue;
                     cardTexts.push(text);
                 }
                 cardTexts.sort((a, b) => a.length - b.length);
@@ -16541,7 +16668,7 @@ class FlowController:
 
         policy_current_text = str(current_error_state.get("body", "") or current_raw)
         policy_baseline_text = str(baseline_state.get("body", "") or baseline_body)
-        celebrity_marker = detect_new_flow_celebrity_policy_refusal(policy_current_text, policy_baseline_text)
+        celebrity_marker = detect_new_flow_celebrity_policy_refusal(policy_current_text, policy_baseline_text, allow_contextual=False)
         # Do not run audio classification over whole-page text. The structured
         # gallery-card diff above is the sole source of audio_generation_error.
         policy_marker = detect_new_flow_policy_refusal(policy_current_text, policy_baseline_text)
@@ -26645,11 +26772,16 @@ def capitalize_words(text: str) -> str:
 
 
 def clean_title_candidate(text: str, max_chars: int = 100) -> str:
-    """Normalize a title to title case and enforce a hard character limit."""
+    """Normalize a title in natural sentence case and enforce a hard character limit."""
     value = (text or "").strip().strip('"\'“”„‟[]')
     value = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", value)
     value = re.sub(r"\s+", " ", value).strip()
-    value = capitalize_words(value)
+    if value:
+        letters = [ch for ch in value if ch.isalpha()]
+        if len(letters) >= 6 and value == value.upper():
+            value = value.lower()
+        if value[0].isalpha() and value[0].islower():
+            value = value[0].upper() + value[1:]
     if len(value) > max_chars:
         shortened = value[:max_chars]
         if " " in shortened:
@@ -26764,7 +26896,7 @@ def generate_story_title_seed(
     series_context = channel_history_prompt_context(channel_history_context, CHANNEL_HISTORY_PROMPT_WINDOW)
     prompt = f"""
 You are a careful documentary-channel editor. Read the actual narration below and create ONE accurate, compelling title in {language}.
-Base it on the protagonist, central discovery/conflict and distinctive facts present in this story. Do not use any old filename or previous title. Do not invent civilizations, events, characters, places or outcomes not in the narration. Avoid misleading sensationalism. The title must be at most 100 characters and every word should begin with a capital letter. Return only the title, with no labels or quotation marks.
+Base it on the protagonist, central discovery/conflict and distinctive facts present in this story. Do not use any old filename or previous title. Do not invent civilizations, events, characters, places or outcomes not in the narration. Avoid misleading sensationalism and dry academic phrasing; write a vivid, natural YouTube storytelling title with clear intrigue. The title must be at most 100 characters and use natural sentence case for {language} (capitalize only the first word and proper nouns, never English-style Title Case). Return only the title, with no labels or quotation marks.
 {series_context}
 NARRATION:
 {excerpt}
@@ -26874,8 +27006,8 @@ def translate_and_paraphrase_title(
     if target_lang == "es":
         prompt = f"""
 Eres editor de un canal documental en español. Traduce y adapta el título a español latinoamericano natural.
-Crea exactamente 5 opciones serias y periodísticas, cada una de 100 caracteres o menos.
-Cada palabra debe comenzar con mayúscula. No inventes hechos ni sensacionalices sufrimiento o violencia.
+Crea exactamente 5 opciones atractivas, naturales y narrativas para YouTube, cada una de 100 caracteres o menos (sin tono académico seco).
+Usa mayúsculas normales de oración en español (solo la primera palabra y nombres propios, nunca cada palabra con mayúscula). No inventes hechos ni sensacionalices sufrimiento o violencia.
 Devuelve solo estas líneas:
 Título Principal: [Opción 1]
 Opción 2: [Opción 2]
@@ -26889,8 +27021,8 @@ Título Original: {title}
     elif target_lang == "pl":
         prompt = f"""
 Przetłumacz i sparafrazuj tytuł filmu dokumentalnego na język polski.
-Utwórz dokładnie 5 poważnych, publicystycznych wariantów. Każdy tytuł ma maksymalnie 100 znaków.
-Każde słowo zaczyna się wielką literą. Nie sensacjonalizuj cierpienia ani przemocy, nie wymyślaj faktów.
+Utwórz dokładnie 5 naturalnych, wciągających tytułów narracyjnych na YouTube (bez suchego akademickiego tonu). Każdy tytuł ma maksymalnie 100 znaków.
+Stosuj naturalną pisownię zdań w języku polskim (wielką literą tylko pierwsze słowo i nazwy własne, bez angielskiego Title Case). Nie sensacjonalizuj cierpienia ani przemocy, nie wymyślaj faktów.
 Zwróć wyłącznie:
 Główne Tłumaczenie: [Wariant 1]
 Wariant 2: [Wariant 2]
@@ -26904,8 +27036,8 @@ Oryginał: {title}
     else:
         prompt = f"""
 You are a senior editor of an educational documentary channel.
-Translate/paraphrase the documentary title into Russian and create exactly 5 serious journalistic variants.
-Each TITLE itself must be 100 characters or fewer. Every word must start with a capital letter (Title Case).
+Translate/paraphrase the title into natural Russian and create exactly 5 engaging YouTube storytelling/documentary variants (lively, intriguing, human-sounding — avoid dry academic or bureaucratic phrasing).
+Each TITLE itself must be 100 characters or fewer. Use normal Russian sentence case: capitalize ONLY the first word and proper nouns (names, places); NEVER capitalize every word like English Title Case.
 Avoid sensationalist gore/violence wording, misleading claims, and invented facts.
 Return only these lines:
 Основной Перевод: [Вариант 1]
@@ -26966,13 +27098,13 @@ Original: {title}
     # If the model returned fewer than five distinct options, use a few neutral
     # editorial framings rather than repeating identical titles. They add no new factual claims.
     if target_lang == "es":
-        safe_suffixes = (" — Historia Y Contexto", " — Relato Documental", " — Datos Y Antecedentes",
-                         " — Análisis De Los Hechos")
+        safe_suffixes = (" — historia y contexto", " — relato documental", " — datos y antecedentes",
+                         " — análisis de los hechos")
     elif target_lang == "pl":
-        safe_suffixes = (" — Historia I Kontekst", " — Opowieść Dokumentalna", " — Fakty I Tło", " — Przegląd Wydarzeń")
+        safe_suffixes = (" — historia i kontekst", " — opowieść dokumentalna", " — fakty i tło", " — przegląd wydarzeń")
     else:
-        safe_suffixes = (" — История И Контекст", " — Документальный Рассказ", " — Факты И Предыстория",
-                         " — Обзор Событий")
+        safe_suffixes = (" — история и контекст", " — документальный рассказ", " — факты и предыстория",
+                         " — обзор событий")
     base = candidates[0] if candidates else fallback
     for suffix in safe_suffixes:
         if len(candidates) >= 5 or not base:
