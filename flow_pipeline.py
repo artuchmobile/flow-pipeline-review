@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-16-V88.7.1-AUDIO-DIFF-CREDIT-APPROVE-THUMB-REF-WORLD-LOCK"
+PIPELINE_VERSION = "2026-12-23-V88.7.2-QUIC-FIRST-LOCALSTATE-CONSENT-POLICY"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -302,17 +302,19 @@ FLOW_WINDOW_VISIBLE_GRAB_HEIGHT = 60
 
 CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 ENABLE_FLOW_QUIC_TOGGLE_RECOVERY = True
-# Apply transport overrides to the dedicated Flow Chrome process, not Local State.
-# Rotate through all three explicit Chromium transport states, including one repeat.
-FLOW_QUIC_RECOVERY_MODES = ("disabled", "enabled", "default", "disabled")
-FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 4
+# Flow's Something went wrong recovery toggles only the two states tested manually:
+# Default <-> Disabled. One full recovery round is performed per detected generic error.
+FLOW_QUIC_RECOVERY_MODES = ("disabled", "default")
+FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 2
 FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
 
 
 def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
-    """Return four QUIC restart modes beginning after the currently active mode."""
-    cycle = ("disabled", "enabled", "default")
+    """Return Default/Disabled alternation starting with the opposite of the active mode."""
+    cycle = ("default", "disabled")
     active = str(active_mode or "default").strip().casefold()
+    # Older builds may have left --enable-quic active. Treat it as Default for
+    # recovery so the next round switches to the manually tested Disabled state.
     if active not in cycle:
         active = "default"
     start = (cycle.index(active) + 1) % len(cycle)
@@ -320,8 +322,6 @@ def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
         cycle[(start + offset) % len(cycle)]
         for offset in range(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)))
     )
-
-
 def _chrome_quic_mode_arguments(quic_mode: str) -> tuple[str, ...]:
     """Return the one explicit Chrome QUIC switch for a requested recovery mode."""
     mode = str(quic_mode or "default").strip().casefold()
@@ -338,9 +338,9 @@ def _chrome_quic_mode_log_suffix(quic_mode: str) -> str:
     """Keep the startup/recovery log in sync with the actual Chrome argv."""
     mode = str(quic_mode or "default").strip().casefold()
     labels = {
-        "disabled": " (--disable-quic)",
-        "enabled": " (--enable-quic)",
-        "default": " (Default; без override)",
+        "disabled": " (chrome://flags/#enable-quic = Disabled)",
+        "enabled": " (chrome://flags/#enable-quic = Enabled)",
+        "default": " (chrome://flags/#enable-quic = Default)",
     }
     if mode not in labels:
         raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
@@ -587,7 +587,7 @@ FLOW_IMAGE_OUTPUT_READY_TIMEOUT = 120
 FLOW_VIDEO_OUTPUT_READY_TIMEOUT = 240
 FLOW_IMAGE_PRE_RETRY_GRACE_SECONDS = 5
 FLOW_IMAGE_PRE_RETRY_SCAN_SECONDS = 7
-FLOW_GENERATION_RETRIES_PER_PROFILE = 1  # one retry after the first attempt
+FLOW_GENERATION_RETRIES_PER_PROFILE = 2  # one retry after the first attempt
 FLOW_MAX_POLICY_REWRITES = 5
 FLOW_POLICY_REWRITE_MAX_ATTEMPTS = FLOW_MAX_POLICY_REWRITES  # legacy alias; counts rewrites, not technical retries
 FLOW_GENERATION_TIMEOUT = FLOW_VIDEO_GENERATION_TIMEOUT  # legacy/default timeout
@@ -10243,17 +10243,11 @@ def enforce_shot_variety(scenes: list[str]) -> list[str]:
 def _flow_quic_recovery_attempt_limit(
         configured_limit: int, elapsed_since_enter: float | None, instant_error_detected: bool = False,
 ) -> int:
-    """Cap only instant generic Flow errors (<8s after Enter) to one full QUIC restart."""
+    """Keep the configured two-round QUIC budget even when Flow fails immediately."""
     try:
-        configured = max(0, int(configured_limit))
+        return max(0, int(configured_limit))
     except (TypeError, ValueError):
-        configured = 0
-    try:
-        instant = elapsed_since_enter is not None and 0.0 <= float(elapsed_since_enter) < 8.0
-    except (TypeError, ValueError):
-        instant = False
-    return min(configured, 1) if instant or instant_error_detected else configured
-
+        return 0
 
 async def _download_flow_video_from_source_urls(
         request_context: Any,
@@ -13719,21 +13713,93 @@ def get_chrome_quic_mode_for_profile(profile: dict[str, Any]) -> str:
         except Exception:
             continue
 
-    # V80 could persist Disabled in Local State. Detect that old setting so the
-    # first V81 recovery switches away from it instead of applying Disabled twice.
+    # chrome://flags stores the selected experiment in Local State.
+    # Chromium uses @2 for Disabled and @1 for Enabled; absence means Default.
     local_state_path = Path(profile["user_data_dir"]) / "Local State"
     try:
         if local_state_path.is_file():
             state = json.loads(local_state_path.read_text(encoding="utf-8"))
             experiments = ((state.get("browser") or {}).get("enabled_labs_experiments") or [])
-            if isinstance(experiments, list) and "enable-quic@2" in experiments:
-                return "disabled"
+            if isinstance(experiments, list):
+                if "enable-quic@2" in experiments:
+                    return "disabled"
+                if "enable-quic@1" in experiments:
+                    return "enabled"
     except Exception as exc:
         log.debug("[Chrome QUIC] Не удалось прочитать legacy QUIC state профиля %s: %s",
                   profile.get("name", "?"), str(exc)[:160])
 
     # Normal launch is Chrome Default: no command-line or legacy Local State override.
     return "default"
+
+
+def set_chrome_quic_flag_mode(user_data_dir: str | Path, quic_mode: str) -> bool:
+    """Set chrome://flags/#enable-quic in the profile Local State before Chrome starts.
+
+    This mirrors the UI selection instead of relying only on a command-line switch:
+    absent entry = Default, enable-quic@2 = Disabled, enable-quic@1 = Enabled.
+    Every unrelated Local State key and experiment is preserved.
+    """
+    mode = str(quic_mode or "default").strip().casefold()
+    experiment_for_mode = {"default": None, "disabled": "enable-quic@2", "enabled": "enable-quic@1"}
+    if mode not in experiment_for_mode:
+        raise ValueError(f"Unsupported Chrome QUIC mode: {quic_mode!r}")
+
+    local_state_path = Path(user_data_dir) / "Local State"
+    if local_state_path.is_file():
+        try:
+            state = json.loads(local_state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось прочитать Chrome Local State для QUIC {mode}: {exc}") from exc
+        if not isinstance(state, dict):
+            raise RuntimeError("Chrome Local State должен содержать JSON-объект.")
+    else:
+        state = {}
+
+    browser = state.get("browser")
+    if browser is None:
+        browser = {}
+        state["browser"] = browser
+    if not isinstance(browser, dict):
+        raise RuntimeError("browser в Chrome Local State имеет неожиданный тип.")
+
+    experiments = browser.get("enabled_labs_experiments")
+    if experiments is None:
+        experiments = []
+    if not isinstance(experiments, list):
+        raise RuntimeError("browser.enabled_labs_experiments в Chrome Local State имеет неожиданный тип.")
+
+    preserved = [
+        item for item in experiments
+        if not (isinstance(item, str) and item.startswith("enable-quic@"))
+    ]
+    selected = experiment_for_mode[mode]
+    if selected:
+        preserved.append(selected)
+
+    if preserved == experiments and local_state_path.is_file():
+        return False
+
+    browser["enabled_labs_experiments"] = preserved
+    temp_path = local_state_path.with_name(local_state_path.name + ".quic.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(local_state_path))
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    log.info(
+        "[Chrome QUIC] chrome://flags/#enable-quic установлен в %s в Local State: %s",
+        mode.upper(), local_state_path,
+    )
+    return True
 
 
 def clear_legacy_chrome_quic_flag_override(user_data_dir: str | Path) -> bool:
@@ -14232,10 +14298,9 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
     # Apply current-user Chrome policies before the browser process is created.
     configure_chrome_suppress_prompts_policy()
 
-    if quic_mode == "default":
-        # Clean a possible persistent Disabled flag left by the former V80 code.
-        # No other Chrome experiments/settings are changed.
-        clear_legacy_chrome_quic_flag_override(user_data_dir)
+    # Persist the same selection that would be made manually at chrome://flags/#enable-quic.
+    # This runs only after the previous Chrome process has been fully closed.
+    set_chrome_quic_flag_mode(user_data_dir, quic_mode)
 
     port = int(profile["port"])
     proxy_port = get_flow_proxy_port(profile)
@@ -14261,7 +14326,8 @@ def launch_chrome_profile(profile: dict[str, Any], quic_mode: str = "default") -
         "--disable-session-crashed-bubble",
         "--hide-crash-restore-bubble",
     ]
-    cmd.extend(_chrome_quic_mode_arguments(quic_mode))
+    # QUIC is selected in the profile's chrome://flags Local State above; do not
+    # add --enable-quic/--disable-quic, which would mask the UI flag's real value.
     if proxy_port:
         cmd.extend([
             f"--proxy-server=http://127.0.0.1:{proxy_port}",
@@ -15509,6 +15575,7 @@ class FlowController:
     async def connect(
         self, profile: dict[str, Any], quic_mode: str = "default",
         restore_url: str | None = None, cdp_timeout: int = 35,
+        clear_flow_cookies_before_restore: bool = True,
     ) -> None:
         self.account_manager._invalidate_chrome_snapshot_cache()
         self.profile = profile
@@ -15551,23 +15618,30 @@ class FlowController:
         # A QUIC recovery restart should return to the exact project URL that
         # produced the error, not open whichever project happens to be first.
         if restore_url and "flow.google.com" in str(restore_url).casefold():
-            # Clear Flow-owned cookies in the NEW Chrome context before requesting
-            # the old project URL. Clearing them after connect() returns is too late:
-            # connect() would already have navigated with the stale Flow session.
-            try:
-                cleared, preserved = await self._clear_flow_scoped_cookies()
+            # Normally preserve the historical restore behavior. QUIC recovery opts
+            # out so Chrome first opens the exact project with the new transport mode;
+            # the caller then clears Flow cookies and reloads that project page in the
+            # user-tested order. Google sign-in cookies are never removed.
+            if clear_flow_cookies_before_restore:
+                try:
+                    cleared, preserved = await self._clear_flow_scoped_cookies()
+                    log.info(
+                        "[Chrome Restore] Перед возвратом к URL проекта очищены Flow-only cookies: "
+                        "removed=%s, preserved Google/other=%s.",
+                        cleared, preserved,
+                    )
+                except Exception as cookie_exc:
+                    # Do not strand an otherwise healthy Chrome process if one cookie
+                    # cannot be removed; continue but make the incomplete cleanup visible.
+                    log.warning(
+                        "[Chrome Restore] Не удалось полностью очистить Flow-only cookies перед "
+                        "возвратом к проекту: %s. Продолжаю восстановление вкладки.",
+                        str(cookie_exc)[:220],
+                    )
+            else:
                 log.info(
-                    "[Chrome QUIC Recovery] Перед возвратом к URL проекта очищены Flow-only cookies: "
-                    "removed=%s, preserved Google/other=%s.",
-                    cleared, preserved,
-                )
-            except Exception as cookie_exc:
-                # Do not strand an otherwise healthy Chrome process if one cookie
-                # cannot be removed; continue but make the incomplete cleanup visible.
-                log.warning(
-                    "[Chrome QUIC Recovery] Не удалось полностью очистить Flow-only cookies перед "
-                    "возвратом к проекту: %s. Продолжаю восстановление вкладки.",
-                    str(cookie_exc)[:220],
+                    "[Chrome QUIC Recovery] Сначала открываю сохранённый URL проекта; "
+                    "Flow-only cookies будут очищены после загрузки страницы."
                 )
 
             flow_pages = [p for p in context.pages if "flow.google.com" in p.url.casefold() and not p.is_closed()]
@@ -15936,11 +16010,14 @@ class FlowController:
             log.debug("[Flow Policy] Не удалось снять структурный baseline ошибок UI: %s", str(exc)[:160])
         return {"body": await self.body_text(), "cards": [], "cards_available": False, "chat_badges": [], "chat_badge_count": 0}
 
-    async def _dismiss_flow_cookie_consent(self, stage: str = "Flow page") -> bool:
-        """Dismiss a post-cookie-reset consent dialog without accepting optional tracking.
+    async def _dismiss_flow_cookie_consent(
+            self, stage: str = "Flow page", *, allow_accept_all: bool = False,
+    ) -> bool:
+        """Dismiss a Flow/Google cookie prompt using exact consent controls.
 
-        Prefer Reject all / Only necessary buttons. Never click Accept all automatically.
-        The handler is deliberately text/role based so it survives Google/Flow DOM changes.
+        Reject all / Only necessary is preferred. The QUIC recovery may explicitly
+        permit an exact Accept/OK confirmation because the operator requested that
+        post-reload consent screen to be completed automatically.
         """
         if self.page is None or self.page.is_closed():
             return False
@@ -15965,6 +16042,14 @@ class FlowController:
             r"solo necesarias|"
             r"odrzuc wszystkie(?: pliki cookie)?|odrzuc opcjonalne|tylko niezbedne|"
             r"alle ablehnen|nur notwendige(?: cookies)?|nur essenzielle(?: cookies)?)$",
+            re.IGNORECASE,
+        )
+        confirm_labels = re.compile(
+            r"^(?:ok|okay|got it|accept|accept all|accept all cookies|i agree|agree|agree to all|allow all|"
+            r"принять|принять все|принимаю|согласен|согласна|согласиться|ок|хорошо|понятно|"
+            r"aceptar|aceptar todo|aceptar todas|de acuerdo|entendido|"
+            r"akceptuj|akceptuj wszystkie|zgadzam się|zgadzam sie|"
+            r"akzeptieren|alle akzeptieren|einverstanden)$",
             re.IGNORECASE,
         )
 
@@ -16011,16 +16096,24 @@ class FlowController:
                             # Normalize accents/case before matching labels such as Polish
                             # "Odrzuć wszystkie" and Spanish "Rechazar todas".
                             label_normalized = _normalize_flow_policy_text(label)
-                            if not reject_labels.fullmatch(label_normalized):
+                            reject_match = bool(reject_labels.fullmatch(label_normalized))
+                            confirm_match = bool(allow_accept_all and confirm_labels.fullmatch(label_normalized))
+                            if not reject_match and not confirm_match:
                                 continue
-                            log.info(
-                                "[Flow Consent] Найден диалог cookies на этапе '%s'; выбираю безопасный вариант '%s' "
-                                "(отказ от необязательных cookies).",
-                                stage, label,
-                            )
+                            if reject_match:
+                                log.info(
+                                    "[Flow Consent] Найден диалог cookies на этапе '%s'; выбираю безопасный вариант '%s' "
+                                    "(отказ от необязательных cookies).",
+                                    stage, label,
+                                )
+                            else:
+                                log.info(
+                                    "[Flow Consent] Найден диалог cookies на этапе '%s'; подтверждаю запрос кнопкой '%s'.",
+                                    stage, label,
+                                )
                             await button.click(timeout=5_000)
                             await asyncio.sleep(1.0)
-                            log.info("[Flow Consent] ✅ Диалог cookies закрыт без принятия необязательных cookies.")
+                            log.info("[Flow Consent] ✅ Диалог cookies обработан.")
                             return True
                         except Exception:
                             continue
@@ -16029,8 +16122,8 @@ class FlowController:
 
             if scopes:
                 log.warning(
-                    "[Flow Consent] Найден диалог cookies на этапе '%s', но безопасная кнопка отказа/только необходимых "
-                    "не найдена. Не нажимаю Accept all автоматически.",
+                    "[Flow Consent] Найден диалог cookies на этапе '%s', но подходящая точная кнопка "
+                    "отказа/подтверждения не найдена; не нажимаю произвольные элементы.",
                     stage,
                 )
             return False
@@ -16325,7 +16418,16 @@ class FlowController:
         return cleared, preserved
 
     async def _recover_with_quic_toggle(self, kind: str, attempt_number: int) -> tuple[str, int]:
-        """Restart only this Flow profile with a command-line QUIC mode override."""
+        """Toggle QUIC, reopen the same project, then clear Flow cookies and reset Agent.
+
+        Order intentionally mirrors the manually verified recovery:
+        1) restart Chrome with the opposite Default/Disabled QUIC state;
+        2) return to the exact Flow project URL;
+        3) clear only flow.google.com cookies;
+        4) reload that project page;
+        5) complete a visible cookie-consent prompt if one appears;
+        6) create a new Agent session.
+        """
         profile = dict(self.profile or {})
         if not profile or not profile.get("user_data_dir") or not profile.get("port"):
             raise FlowTechnicalError("QUIC recovery: активный Chrome profile не определён.")
@@ -16339,8 +16441,10 @@ class FlowController:
                 f"QUIC recovery: попытка {attempt_number} вне списка режимов {recovery_modes!r}."
             )
         quic_mode = str(recovery_modes[mode_index]).casefold()
-        if quic_mode not in {"disabled", "enabled", "default"}:
-            raise FlowTechnicalError(f"QUIC recovery: неизвестный режим {quic_mode!r}.")
+        if quic_mode not in {"disabled", "default"}:
+            raise FlowTechnicalError(
+                f"QUIC recovery: разрешены только переключения Default/Disabled, получено {quic_mode!r}."
+            )
         if not AUTO_LAUNCH_CHROME:
             raise FlowTechnicalError(
                 "QUIC recovery требует перезапуска Chrome, но AUTO_LAUNCH_CHROME=False."
@@ -16352,40 +16456,28 @@ class FlowController:
             previous_url = ""
 
         log.warning(
-            "[Flow QUIC Recovery] Профиль %s: перезапуск %s/%s с QUIC=%s%s после повторной общей ошибки Flow.",
-            profile_name, attempt_number, len(recovery_modes), quic_mode.upper(),
+            "[Flow QUIC Recovery] Раунд %s/%s для %s: меняю QUIC на %s%s; сначала перезапуск Chrome и возврат в проект, "
+            "затем Flow-cookie cleanup → reload → consent → Create new session.",
+            attempt_number, len(recovery_modes), profile_name, quic_mode.upper(),
             _chrome_quic_mode_log_suffix(quic_mode),
         )
-        try:
-            cleared, preserved = await self._clear_flow_scoped_cookies()
-            log.info(
-                "[Chrome QUIC Recovery] Перед перезапуском очищены Flow-only cookies: "
-                "removed=%s, preserved Google/other=%s.",
-                cleared, preserved,
-            )
-        except Exception as cookie_exc:
-            log.warning(
-                "[Chrome QUIC Recovery] Не удалось полностью очистить Flow-only cookies перед "
-                "перезапуском: %s. Продолжаю закрытие профиля.",
-                str(cookie_exc)[:220],
-            )
+
+        # Important: do NOT clear Flow cookies before the QUIC restart. The tested
+        # procedure first changes transport settings and opens the project page.
         stopped_processes = await self.disconnect(close_chrome=True)
-        # Allow Windows/Chrome to finish releasing the profile before relaunch.
         await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
 
         try:
-            # connect() reuses normal startup/CDP readiness and restores the exact
-            # project URL, avoiding an unrelated project-list click after restart.
             await self.connect(
                 profile,
                 quic_mode=quic_mode,
                 restore_url=previous_url or None,
                 cdp_timeout=FLOW_QUIC_RECOVERY_RESTART_TIMEOUT_SECONDS,
+                clear_flow_cookies_before_restore=False,
             )
         except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
             raise
         except Exception:
-            # Do not leave a partially-started Chrome process holding this profile.
             if self.profile is None:
                 try:
                     await asyncio.to_thread(close_chrome_profile_process, profile)
@@ -16393,15 +16485,67 @@ class FlowController:
                     pass
             raise
 
-        # Record the actual process state after CDP attach, not merely the requested mode.
         self._flow_quic_mode_active = get_chrome_quic_mode_for_profile(profile)
-        await self._dismiss_flow_cookie_consent("after Chrome QUIC restart")
-        await self.ensure_mode("Video" if kind == "video" else "Image")
-        await self.check_for_block_or_quota()
         self.account_manager.refresh_browser_session_identity(profile)
         self.account_manager._invalidate_chrome_snapshot_cache()
 
-        # A new Chrome process needs a new project-scoped Agent session identity.
+        # At this point the new Chrome is already on the original project page.
+        # Now clear Flow-only cookies and force a second request to that same URL.
+        try:
+            cleared, preserved = await self._clear_flow_scoped_cookies()
+            log.info(
+                "[Flow QUIC Recovery] Проект открыт с QUIC=%s; очищены Flow-only cookies: "
+                "removed=%s, preserved Google/other=%s.",
+                self._flow_quic_mode_active.upper(), cleared, preserved,
+            )
+        except Exception as cookie_exc:
+            log.warning(
+                "[Flow QUIC Recovery] Не удалось полностью очистить Flow-only cookies после открытия проекта: %s. "
+                "Всё равно выполняю повторную загрузку страницы.",
+                str(cookie_exc)[:220],
+            )
+
+        if self.page is None or self.page.is_closed():
+            raise FlowTechnicalError("QUIC recovery: вкладка проекта закрылась до повторной загрузки после очистки cookies.")
+        try:
+            await self.page.reload(
+                wait_until="commit",
+                timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+            )
+        except Exception as reload_exc:
+            log.warning(
+                "[Flow QUIC Recovery] Повторная загрузка проекта после очистки cookies вернула %s: %s; "
+                "проверяю состояние уже открытой вкладки.",
+                type(reload_exc).__name__, str(reload_exc)[:180],
+            )
+            if self.page is None or self.page.is_closed():
+                raise FlowTechnicalError(
+                    "QUIC recovery: вкладка проекта закрылась при reload после очистки Flow cookies."
+                ) from reload_exc
+
+        if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
+            raise FlowTechnicalError(
+                f"QUIC recovery: Flow project page не восстановилась после повторной загрузки ({previous_url or self.page.url})."
+            )
+        await asyncio.sleep(1.0)
+
+        consent_dismissed = await self._dismiss_flow_cookie_consent(
+            "after Flow-cookie cleanup and second project reload", allow_accept_all=True,
+        )
+        if consent_dismissed:
+            await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
+            # Google may re-render a short Flow banner (for example an OK button)
+            # after the full-page consent action; inspect once more, not in a blind loop.
+            await self._dismiss_flow_cookie_consent(
+                "after Google consent returned to Flow", allow_accept_all=True,
+            )
+
+        await self.ensure_mode("Video" if kind == "video" else "Image")
+        await self._dismiss_flow_cookie_consent(
+            "immediately before creating the new Agent session", allow_accept_all=True,
+        )
+        await self.check_for_block_or_quota()
+
         current_project_state = getattr(self.account_manager, "current_project_state", None)
         if current_project_state is not None:
             await self.ensure_new_agent_session_for_project(current_project_state)
@@ -16409,9 +16553,10 @@ class FlowController:
             await self.start_new_agent_session()
 
         log.info(
-            "[Flow QUIC Recovery] ✅ Профиль %s перезапущен; активный QUIC=%s; "
-            "повторная отправка %s пойдёт штатным циклом с повторной загрузкой референсов.",
-            profile_name, self._flow_quic_mode_active.upper(), kind,
+            "[Flow QUIC Recovery] ✅ Раунд %s/%s завершён: профиль %s работает с QUIC=%s; "
+            "порядок выполнен: Chrome restart → project → Flow cookies clear → project reload → consent → Create new session. "
+            "Повторно отправляю тот же prompt с его актуальными references.",
+            attempt_number, len(recovery_modes), profile_name, self._flow_quic_mode_active.upper(),
         )
         return self._flow_quic_mode_active, stopped_processes
 
@@ -16419,115 +16564,99 @@ class FlowController:
     async def _recover_from_generic_flow_error(
             self, kind: str, marker: str, cooldown_seconds: float = 0.0,
     ) -> None:
-        """Recover a Flow transient/throttling error without wiping Google sign-in."""
+        """Run the tested QUIC-first sequence for generic Flow errors; keep rate-limit recovery separate."""
         is_rate_limit = "rate limit" in str(marker).casefold() or cooldown_seconds > 0
+        profile_name = str((self.profile or {}).get("name", "unknown"))
 
-        if self._flow_generic_error_recovery_used:
-            if is_rate_limit:
+        # Flow request throttling is not the QUIC/HTTP2 generic failure path. Keep its
+        # dedicated Flow-cookie reset and optional VPN rotation behavior unchanged.
+        if is_rate_limit:
+            if self._flow_generic_error_recovery_used:
                 await asyncio.to_thread(rotate_adguard_windows_vpn, f"repeat {marker}")
                 raise FlowGenerationFailedError(
-                    f"Flow снова показал '{marker}', хотя автоматическое восстановление уже выполнялось для этого задания."
+                    f"Flow снова показал '{marker}', хотя cookie/session recovery уже выполнялось для этого задания."
                 )
-
-            profile_name = str((self.profile or {}).get("name", "unknown"))
-            quic_attempt_limit = _flow_quic_recovery_attempt_limit(
-                min(
-                    max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
-                    max(0, int(self._flow_quic_extra_attempt_limit)),
-                ),
-                None,
-                instant_error_detected=bool(getattr(self, "_flow_instant_generic_error_detected", False)),
-            )
-            if (
-                ENABLE_FLOW_QUIC_TOGGLE_RECOVERY
-                and should_use_flow_quic_toggle_recovery(marker)
-                and self._flow_quic_toggle_attempts_used < quic_attempt_limit
-            ):
-                self._flow_quic_toggle_attempts_used += 1
-                quic_attempt = self._flow_quic_toggle_attempts_used
-                recovery_modes = getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES)
-                selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
-                log.warning(
-                    "[Flow QUIC Recovery] %s: проверяю режим %s%s (%s/%s; эффективный предел=%s).",
-                    profile_name, str(selected_mode).upper(),
-                    _chrome_quic_mode_log_suffix(selected_mode), quic_attempt, len(recovery_modes), quic_attempt_limit,
-                )
-                try:
-                    await self._recover_with_quic_toggle(kind, quic_attempt)
-                except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
-                    raise
-                except Exception as exc:
-                    raise FlowGenerationFailedError(
-                        f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} failed for "
-                        f"{profile_name}: {exc}"
-                    ) from exc
-                self._flow_quic_extra_attempts_granted += 1
-                raise FlowQuicRecoveryRetry(
-                    f"QUIC recovery {quic_attempt}/{FLOW_QUIC_TOGGLE_MAX_ATTEMPTS} completed; resend prompt."
-                )
-
-            raise FlowGenerationFailedError(
-                f"Flow снова показал '{marker}' после cookie/session reset; "
-                "доступный лимит QUIC-переключений/общих попыток исчерпан."
-            )
-        self._flow_generic_error_recovery_used = True
-
-        profile_name = str((self.profile or {}).get("name", "unknown"))
-        log.warning(
-            "[Flow Recovery] Обнаружена новая ошибка '%s' для %s. Очищаю только cookies flow.google.com "
-            "и перезагружаю вкладку; Google login не трогаю.",
-            marker, profile_name,
-        )
-
-        try:
-            await self._clear_flow_scoped_cookies()
-        except Exception as exc:
+            self._flow_generic_error_recovery_used = True
             log.warning(
-                "[Flow Recovery] Ошибка очистки Flow-only cookies (всё равно пробую reload): %s",
-                str(exc)[:200],
+                "[Flow Rate Limit Recovery] Новое ограничение запросов для %s: очищаю только Flow cookies, "
+                "перезагружаю страницу и создаю новую Agent-сессию.", profile_name,
             )
-
-        if is_rate_limit:
+            try:
+                await self._clear_flow_scoped_cookies()
+            except Exception as exc:
+                log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
             await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
-
-        try:
-            await self.page.reload(
-                wait_until="commit",
-                timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+            try:
+                await self.page.reload(wait_until="commit", timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS)
+            except Exception as exc:
+                if self.page is None or self.page.is_closed():
+                    raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
+                log.warning("[Flow Rate Limit Recovery] reload вернул %s: %s", type(exc).__name__, str(exc)[:160])
+            await asyncio.sleep(1.5)
+            consent_dismissed = await self._dismiss_flow_cookie_consent(
+                "immediately after Flow rate-limit cookie cleanup/reload"
             )
-        except Exception as exc:
-            log.warning(
-                "[Flow Recovery] page.reload вернул %s: %s; проверяю уже открытую вкладку.",
-                type(exc).__name__, str(exc)[:180],
+            if consent_dismissed:
+                await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
+            await self.ensure_mode("Video" if kind == "video" else "Image")
+            await self._dismiss_flow_cookie_consent("after Flow editor became ready")
+            await self.check_for_block_or_quota()
+            await self.start_new_agent_session()
+            if cooldown_seconds > 0:
+                log.info("[Flow Rate Limit] Выдерживаю паузу %.0fs перед повторной отправкой.", cooldown_seconds)
+                await asyncio.sleep(cooldown_seconds)
+            return
+
+        if not should_use_flow_quic_toggle_recovery(marker):
+            raise FlowGenerationFailedError(
+                f"Flow error '{marker}' is not eligible for QUIC recovery; no transport setting was changed."
             )
-            if self.page is None or self.page.is_closed():
-                raise FlowTechnicalError("Flow recovery: вкладка закрылась во время перезагрузки.") from exc
 
-        await asyncio.sleep(1.5)
-        consent_dismissed = await self._dismiss_flow_cookie_consent("immediately after Flow cookie cleanup/reload")
-        if consent_dismissed:
-            # A full Google consent page can redirect back to Flow after a choice.
-            await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
-
-        await self.ensure_mode("Video" if kind == "video" else "Image")
-        await self._dismiss_flow_cookie_consent("after Flow editor became ready")
-        await self.check_for_block_or_quota()
-
-        # Start a fresh Agent chat after the Flow page has recovered. This uses the
-        # current History -> Create new session UI and never blocks the profile if UI changed.
-        await self.start_new_agent_session()
-
-        if cooldown_seconds > 0:
-            log.info(
-                "[Flow Rate Limit] После очистки cookies и создания новой Agent-сессии выдерживаю паузу %.0fs перед повтором.",
-                cooldown_seconds,
-            )
-            await asyncio.sleep(cooldown_seconds)
-
-        log.info(
-            "[Flow Recovery] ✅ Вкладка Flow восстановлена для %s. Текущий prompt будет повторён штатным retry-механизмом.",
-            profile_name,
+        quic_attempt_limit = _flow_quic_recovery_attempt_limit(
+            min(
+                max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)),
+                max(0, int(self._flow_quic_extra_attempt_limit)),
+            ),
+            None,
+            instant_error_detected=bool(getattr(self, "_flow_instant_generic_error_detected", False)),
         )
+        if not ENABLE_FLOW_QUIC_TOGGLE_RECOVERY or self._flow_quic_toggle_attempts_used >= quic_attempt_limit:
+            raise FlowGenerationFailedError(
+                f"Flow снова показал '{marker}' после {self._flow_quic_toggle_attempts_used} QUIC-раундов; "
+                f"лимит восстановления исчерпан ({quic_attempt_limit})."
+            )
+
+        if not AUTO_LAUNCH_CHROME:
+            raise FlowGenerationFailedError(
+                "Flow показал Something went wrong, но AUTO_LAUNCH_CHROME=False: "
+                "нельзя автоматически переключить QUIC и перезапустить профиль."
+            )
+
+        self._flow_generic_error_recovery_used = True
+        self._flow_quic_toggle_attempts_used += 1
+        quic_attempt = self._flow_quic_toggle_attempts_used
+        recovery_modes = tuple(getattr(self, "_flow_quic_recovery_modes_for_target", FLOW_QUIC_RECOVERY_MODES))
+        selected_mode = recovery_modes[quic_attempt - 1] if quic_attempt <= len(recovery_modes) else "unknown"
+        log.warning(
+            "[Flow QUIC Recovery] %s: generic error '%s' — запускаю полный recovery-раунд %s/%s, QUIC=%s%s. "
+            "Это выполняется уже при первом Something went wrong, до простой cookie-only попытки.",
+            profile_name, marker, quic_attempt, quic_attempt_limit, str(selected_mode).upper(),
+            _chrome_quic_mode_log_suffix(selected_mode) if selected_mode in {"default", "disabled", "enabled"} else "",
+        )
+        try:
+            await self._recover_with_quic_toggle(kind, quic_attempt)
+        except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+            raise
+        except Exception as exc:
+            raise FlowGenerationFailedError(
+                f"QUIC recovery {quic_attempt}/{quic_attempt_limit} failed for {profile_name}: {exc}"
+            ) from exc
+
+        self._flow_quic_extra_attempts_granted += 1
+        raise FlowQuicRecoveryRetry(
+            f"QUIC recovery round {quic_attempt}/{quic_attempt_limit} completed; resend the same prompt and references."
+        )
+
 
     async def check_for_generation_rejection(
             self,
@@ -16709,12 +16838,9 @@ class FlowController:
             elapsed_since_enter = (time.monotonic() - entered_at) if entered_at is not None else None
             if elapsed_since_enter is not None and 0.0 <= elapsed_since_enter < 8.0:
                 self._flow_instant_generic_error_detected = True
-                current_limit = getattr(self, "_flow_quic_extra_attempt_limit", FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)
-                self._flow_quic_extra_attempt_limit = _flow_quic_recovery_attempt_limit(
-                    current_limit, elapsed_since_enter, instant_error_detected=True,
-                )
                 log.warning(
-                    "[Flow Recovery] Мгновенная общая ошибка за %.2fs после Enter: лимит полных QUIC/Chrome-перезапусков этого задания снижен до 1.",
+                    "[Flow Recovery] Мгновенная общая ошибка за %.2fs после Enter: запускаю QUIC-first recovery; "
+                    "полный двухраундовый бюджет Default/Disabled сохраняется.",
                     elapsed_since_enter,
                 )
             if media_found:
@@ -16726,9 +16852,10 @@ class FlowController:
             else:
                 await self._recover_from_generic_flow_error(kind, generic_marker)
                 raise FlowTechnicalError(
-                    f"Flow показал новую общую ошибку '{generic_marker}'. Cookies flow.google.com очищены, "
-                    "вкладка перезагружена, History → Create new session выполнено; "
-                    "повторяю тот же prompt без ожидания полного таймаута генерации."
+                    f"Flow показал новую общую ошибку '{generic_marker}'. Выполнен QUIC-first recovery: "
+                    "Chrome перезапущен с противоположным Default/Disabled режимом, открыт тот же проект, "
+                    "после этого очищены Flow cookies, проект перезагружен, обработано окно согласия и создана "
+                    "новая Agent-сессия; повторяю тот же prompt без ожидания полного таймаута."
                 )
 
         failure_markers = (
@@ -16834,8 +16961,10 @@ class FlowController:
                 recovery_marker = f"FlowGenerationFailedError: {marker}"
                 await self._recover_from_generic_flow_error(kind, recovery_marker)
                 raise FlowTechnicalError(
-                    f"FlowGenerationFailedError: {marker}. Flow-only cookies and Agent session were "
-                    "reset; retry the same prompt before any QUIC escalation."
+                    f"FlowGenerationFailedError: {marker}. QUIC-first recovery was completed: Chrome restarted "
+                    "with the opposite Default/Disabled mode, the same project was reopened, Flow cookies were "
+                    "cleared after project load, the page was reloaded, consent was handled and a new Agent "
+                    "session was created. Retrying the same prompt."
                 )
 
     async def check_for_block_or_quota(self) -> None:
