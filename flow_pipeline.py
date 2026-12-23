@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.6-QUIC-POLICY-PARALLEL-RATE-LIMIT-4X-COOKIE-PLUS-4X-QUIC"
+PIPELINE_VERSION = "2026-12-23-V88.7.7-QUIC-RECOVERY-LEASE-LOCK-RATE-LIMIT-JITTER"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -613,7 +613,8 @@ YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD = 0.82
 ENABLE_FINAL_VIDEO_SAFETY_REVIEW = False
 FLOW_DOWNLOAD_TIMEOUT = 180
 FLOW_UPSCALE_DOWNLOAD_TIMEOUT = 100  # images and videos: wait 100s for upscale, then fall back to native/original
-FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session reset before retrying a throttled request
+FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # minimum wait after Flow cookie/session reset before retrying a throttled request
+FLOW_RATE_LIMIT_RECOVERY_JITTER_SECONDS = (0.8, 3.0)  # de-synchronize parallel workers; not a human-behavior simulation
 FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
 FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
 FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
@@ -15752,7 +15753,9 @@ class FlowController:
         await self.check_for_block_or_quota()
         move_profile_window_to_target(port, self.worker_id)
 
-    async def disconnect(self, close_chrome: bool = False) -> int:
+    async def disconnect(
+            self, close_chrome: bool = False, *, release_profile_lease: bool = True,
+    ) -> int:
         profile = self.profile
         browser = self.browser
         stopped_processes = 0
@@ -15777,8 +15780,13 @@ class FlowController:
                 self.account_manager._invalidate_chrome_snapshot_cache()
             return stopped_processes
         finally:
-            if profile is not None:
+            if profile is not None and release_profile_lease:
                 self.account_manager.release_profile_lease(profile)
+            elif profile is not None:
+                log.info(
+                    "[Flow Profile Lease] Сохраняю lease профиля %s за worker %s на время перезапуска Chrome/QUIC.",
+                    profile.get("name", "unknown"), self.worker_id or "sequential",
+                )
 
     async def _try_auto_approve_flow_credit_prompt(self, page=None) -> bool:
         """Approve an explicit Flow credit confirmation, preferring project-wide approval."""
@@ -16483,7 +16491,12 @@ class FlowController:
 
         # Important: do NOT clear Flow cookies before the QUIC restart. The tested
         # procedure first changes transport settings and opens the project page.
-        stopped_processes = await self.disconnect(close_chrome=True)
+        # Keep this worker's profile/CDP lease for the entire Chrome restart window.
+        # disconnect() normally releases it, which lets a sibling worker open the same
+        # user-data-dir while this controller is still restoring the project URL.
+        stopped_processes = await self.disconnect(
+            close_chrome=True, release_profile_lease=False,
+        )
         await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
 
         try:
@@ -16644,8 +16657,16 @@ class FlowController:
                         profile_name,
                     )
                 if cooldown_seconds > 0:
-                    log.info("[Flow Rate Limit] Выдерживаю паузу %.0fs перед повторной отправкой.", cooldown_seconds)
-                    await asyncio.sleep(cooldown_seconds)
+                    jitter_min, jitter_max = FLOW_RATE_LIMIT_RECOVERY_JITTER_SECONDS
+                    jitter = random.uniform(
+                        max(0.0, float(jitter_min)), max(float(jitter_min), float(jitter_max)),
+                    )
+                    effective_pause = float(cooldown_seconds) + jitter
+                    log.info(
+                        "[Flow Rate Limit] Выдерживаю паузу %.1fs (база %.1fs + рассинхронизация %.1fs) перед повторной отправкой.",
+                        effective_pause, float(cooldown_seconds), jitter,
+                    )
+                    await asyncio.sleep(effective_pause)
                 return
 
             # Stage 2: the cookie/session-only stage did not clear the rate limit.
