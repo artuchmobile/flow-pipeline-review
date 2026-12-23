@@ -613,6 +613,8 @@ ENABLE_FINAL_VIDEO_SAFETY_REVIEW = False
 FLOW_DOWNLOAD_TIMEOUT = 180
 FLOW_UPSCALE_DOWNLOAD_TIMEOUT = 100  # images and videos: wait 100s for upscale, then fall back to native/original
 FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session reset before retrying a throttled request
+FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
+FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
@@ -16578,16 +16580,28 @@ class FlowController:
                 )
             self._flow_generic_error_recovery_used = True
             log.warning(
-                "[Flow Rate Limit Recovery] Новое ограничение запросов для %s: очищаю только Flow cookies, "
-                "перезагружаю страницу и создаю новую Agent-сессию.", profile_name,
+                "[Flow Rate Limit Recovery] Новое ограничение запросов для %s: сначала очищаю только Flow cookies; "
+                "VPN пока не переключаю, затем ограниченно перезагружаю страницу и создаю новую Agent-сессию.",
+                profile_name,
             )
             try:
                 await self._clear_flow_scoped_cookies()
             except Exception as exc:
                 log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
-            await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
+            if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY:
+                log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация при первом восстановлении.")
+                await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
+            else:
+                log.info("[Flow Rate Limit Recovery] Первый проход без VPN-ротации: пробую cookie-only recovery.")
+            reload_timeout_ms = min(
+                int(FLOW_PAGE_NAVIGATION_TIMEOUT_MS), int(FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS),
+            )
+            log.info(
+                "[Flow Rate Limit Recovery] Перезагружаю Flow; тайм-аут %s секунд.",
+                max(1, reload_timeout_ms // 1000),
+            )
             try:
-                await self.page.reload(wait_until="commit", timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS)
+                await self.page.reload(wait_until="commit", timeout=reload_timeout_ms)
             except Exception as exc:
                 if self.page is None or self.page.is_closed():
                     raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
