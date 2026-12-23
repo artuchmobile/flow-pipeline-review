@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.4-QUIC-POLICY-PARALLEL-STALE-IMAGE-PREFETCH"
+PIPELINE_VERSION = "2026-12-23-V88.7.5-QUIC-POLICY-PARALLEL-RATE-LIMIT-4X-COOKIE-RECOVERY"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -614,6 +614,7 @@ FLOW_DOWNLOAD_TIMEOUT = 180
 FLOW_UPSCALE_DOWNLOAD_TIMEOUT = 100  # images and videos: wait 100s for upscale, then fall back to native/original
 FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session reset before retrying a throttled request
 FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
+FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # retry Flow-cookie/session recovery four times before profile failover
 FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
@@ -11144,6 +11145,14 @@ class FlowQuicRecoveryRetry(FlowTechnicalError):
     """One QUIC toggle/restart succeeded; resend the same prompt and references."""
 
 
+class FlowRateLimitRecoveryRetry(FlowTechnicalError):
+    """Flow-only cookies/session were refreshed; resend the same prompt in this browser."""
+
+
+class FlowRateLimitRecoveryExhausted(FlowTechnicalError):
+    """Four Flow-cookie/session recovery rounds failed; rotate to another browser/profile."""
+
+
 class FlowAudioGenerationError(FlowTechnicalError):
     """Flow's audio synthesis failed while no usable video result was produced."""
 
@@ -15485,9 +15494,9 @@ class FlowController:
         self.profile = None
         self.worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper() or None
         self._last_prompt_attempts = 0
-        # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
-        # If the same card returns, let the normal retry/profile failover handle it.
+        # Keep generic/QUIC recovery separate from the bounded Flow rate-limit cookie-recovery counter.
         self._flow_generic_error_recovery_used = False
+        self._flow_rate_limit_recoveries_used = 0
         self._flow_quic_toggle_attempts_used = 0
         self._flow_quic_extra_attempt_limit = 0
         self._flow_quic_extra_attempts_granted = 0
@@ -16570,29 +16579,40 @@ class FlowController:
         is_rate_limit = "rate limit" in str(marker).casefold() or cooldown_seconds > 0
         profile_name = str((self.profile or {}).get("name", "unknown"))
 
-        # Flow request throttling is not the QUIC/HTTP2 generic failure path. Keep its
-        # dedicated Flow-cookie reset and optional VPN rotation behavior unchanged.
+        # Flow throttling has its own four-round cookie/session recovery budget; it does not
+        # consume the generic QUIC recovery guard. Only after all four rounds fail do we
+        # let generate_flow_with_failover close this Chrome and choose another profile.
         if is_rate_limit:
-            if self._flow_generic_error_recovery_used:
-                await asyncio.to_thread(rotate_adguard_windows_vpn, f"repeat {marker}")
-                raise FlowGenerationFailedError(
-                    f"Flow снова показал '{marker}', хотя cookie/session recovery уже выполнялось для этого задания."
+            rate_limit_max = max(1, int(FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET))
+            rate_limit_used = max(0, int(getattr(self, "_flow_rate_limit_recoveries_used", 0) or 0))
+            if rate_limit_used >= rate_limit_max:
+                log.error(
+                    "[Flow Rate Limit Recovery] Профиль %s: исчерпаны %s cookie/session recovery-раунда; "
+                    "не переключаю транспорт и передаю задачу в failover для замены браузера/профиля.",
+                    profile_name, rate_limit_max,
                 )
-            self._flow_generic_error_recovery_used = True
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate limit persisted after {rate_limit_max} Flow-cookie/session recovery rounds on {profile_name}."
+                )
+            rate_limit_attempt = rate_limit_used + 1
+            self._flow_rate_limit_recoveries_used = rate_limit_attempt
             log.warning(
-                "[Flow Rate Limit Recovery] Новое ограничение запросов для %s: сначала очищаю только Flow cookies; "
-                "VPN пока не переключаю, затем ограниченно перезагружаю страницу и создаю новую Agent-сессию.",
-                profile_name,
+                "[Flow Rate Limit Recovery] Ограничение запросов для %s: cookie/session recovery %s/%s; "
+                "очищаю только Flow cookies, перезагружаю страницу и создаю новую Agent-сессию.",
+                profile_name, rate_limit_attempt, rate_limit_max,
             )
             try:
                 await self._clear_flow_scoped_cookies()
             except Exception as exc:
                 log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
-            if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY:
-                log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация при первом восстановлении.")
+            if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY and rate_limit_attempt == 1:
+                log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
                 await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
             else:
-                log.info("[Flow Rate Limit Recovery] Первый проход без VPN-ротации: пробую cookie-only recovery.")
+                log.info(
+                    "[Flow Rate Limit Recovery] Раунд %s/%s без VPN-ротации: обновляю только Flow cookies/session.",
+                    rate_limit_attempt, rate_limit_max,
+                )
             reload_timeout_ms = min(
                 int(FLOW_PAGE_NAVIGATION_TIMEOUT_MS), int(FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS),
             )
@@ -16711,10 +16731,12 @@ class FlowController:
                     f"rate limit: {rate_limit_marker}",
                     cooldown_seconds=FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS,
                 )
-                raise FlowTechnicalError(
-                    "Flow показал ограничение частоты запросов. Cookies flow.google.com очищены, "
-                    "страница перезагружена, History → Create new session выполнено; "
-                    f"выдержана пауза {FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS:.0f}s. Повторяю текущий prompt."
+                raise FlowRateLimitRecoveryRetry(
+                    "Flow показал ограничение частоты запросов. Flow cookies очищены, страница перезагружена, "
+                    "History → Create new session выполнено; "
+                    f"выдержана пауза {FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS:.0f}s. "
+                    f"Повторяю тот же prompt после recovery {self._flow_rate_limit_recoveries_used}/"
+                    f"{FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET}."
                 )
 
         # New Flow builds render a dark error card in the left gallery while the Agent
@@ -19214,9 +19236,10 @@ class FlowController:
         self._last_policy_reference_drop = False
         self._last_policy_celebrity_seen = False
         video_wrong_media_retry_used = False
-        # One cookie-clear/reload/History-session recovery is allowed for this media target.
-        # It covers both generic Flow errors and the new localized request-rate warning.
+        # Generic/QUIC recovery and localized request-rate recovery have independent budgets.
+        # Rate limits receive up to four Flow-cookie/reload/new-session rounds on this browser.
         self._flow_generic_error_recovery_used = False
+        self._flow_rate_limit_recoveries_used = 0
         self._flow_instant_generic_error_detected = False
         self._flow_last_enter_at = None
 
@@ -19568,6 +19591,28 @@ class FlowController:
                 await asyncio.sleep(0.8)
                 continue
 
+            except FlowRateLimitRecoveryRetry as e:
+                last_error = e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow Rate Limit Recovery] Профиль %s: recovery %s/%s выполнен; "
+                    "разрешаю дополнительную отправку того же prompt без смены браузера "
+                    "(технический бюджет %s, всего отправок %s).",
+                    (self.profile or {}).get("name", "unknown"),
+                    self._flow_rate_limit_recoveries_used, FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                    standard_attempt_limit, prompt_submission_limit,
+                )
+                await asyncio.sleep(0.8)
+                continue
+            except FlowRateLimitRecoveryExhausted as e:
+                last_error = e
+                log.error(
+                    "[Flow Rate Limit Recovery] %s: лимит %s обновлений Flow cookies исчерпан; "
+                    "прекращаю повторы в этом Chrome и перехожу к замене профиля.",
+                    (self.profile or {}).get("name", "unknown"), FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                )
+                break
             except FlowQuicRecoveryRetry as e:
                 last_error = e
                 if standard_attempt_limit - base_standard_attempt_limit >= self._flow_quic_extra_attempt_limit:
