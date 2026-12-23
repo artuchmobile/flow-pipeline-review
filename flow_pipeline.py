@@ -31086,7 +31086,14 @@ async def process_project(
                 image_target = Path(str(scene_record.get("image_path") or (
                     state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
                 )))
-                if is_valid_image(image_target) or int(scene_record.get("quality_retry_count", 0) or 0) > 0:
+                needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
+                if (
+                    (is_valid_image(image_target) and not needs_image_regeneration)
+                    or int(scene_record.get("quality_retry_count", 0) or 0) > 0
+                ):
+                    # A valid legacy JPG is not sufficient when the checkpoint explicitly
+                    # marks it stale. Queue that replacement in W1..W4 instead of silently
+                    # sending it through the later sequential image-generation path.
                     # Keep an in-progress QA retry on the exact serial prompt path.
                     continue
                 scene_prompt_plan = (
