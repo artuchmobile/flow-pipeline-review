@@ -11851,6 +11851,7 @@ FLOW_RATE_LIMIT_MARKERS = (
     "requests are happening too quickly",
     "you are asking too fast",
     "youre asking too fast",
+    "asking too fast",
     "please slow down and try again",
     "you are going too fast",
     "youre going too fast",
