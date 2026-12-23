@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.2-QUIC-FIRST-LOCALSTATE-CONSENT-POLICY"
+PIPELINE_VERSION = "2026-12-23-V88.7.3-QUIC-POLICY-RATE-LIMIT-RECOVERY"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
