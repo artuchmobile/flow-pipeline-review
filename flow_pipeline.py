@@ -155,7 +155,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-# Historical base marker: PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
+# Historical base marker: PIPELINE_VERSION = "2026-12-23-V88.2.2-FLOW-PROMINENT-PERSON-RATE-LIMIT-RECOVERY"
 # Earlier validation baseline: PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
