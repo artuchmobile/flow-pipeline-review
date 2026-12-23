@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.5-QUIC-POLICY-PARALLEL-RATE-LIMIT-4X-COOKIE-RECOVERY"
+PIPELINE_VERSION = "2026-12-23-V88.7.6-QUIC-POLICY-PARALLEL-RATE-LIMIT-4X-COOKIE-PLUS-4X-QUIC"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -309,8 +309,8 @@ FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 2
 FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
 
 
-def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
-    """Return Default/Disabled alternation starting with the opposite of the active mode."""
+def _flow_quic_modes_after_current(active_mode: str, attempts: int | None = None) -> tuple[str, ...]:
+    """Return Default/Disabled alternation starting opposite the active mode."""
     cycle = ("default", "disabled")
     active = str(active_mode or "default").strip().casefold()
     # Older builds may have left --enable-quic active. Treat it as Default for
@@ -318,9 +318,10 @@ def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
     if active not in cycle:
         active = "default"
     start = (cycle.index(active) + 1) % len(cycle)
+    attempt_count = FLOW_QUIC_TOGGLE_MAX_ATTEMPTS if attempts is None else max(0, int(attempts))
     return tuple(
         cycle[(start + offset) % len(cycle)]
-        for offset in range(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)))
+        for offset in range(attempt_count)
     )
 def _chrome_quic_mode_arguments(quic_mode: str) -> tuple[str, ...]:
     """Return the one explicit Chrome QUIC switch for a requested recovery mode."""
@@ -614,7 +615,8 @@ FLOW_DOWNLOAD_TIMEOUT = 180
 FLOW_UPSCALE_DOWNLOAD_TIMEOUT = 100  # images and videos: wait 100s for upscale, then fall back to native/original
 FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session reset before retrying a throttled request
 FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
-FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # retry Flow-cookie/session recovery four times before profile failover
+FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
+FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
 FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
@@ -11149,8 +11151,12 @@ class FlowRateLimitRecoveryRetry(FlowTechnicalError):
     """Flow-only cookies/session were refreshed; resend the same prompt in this browser."""
 
 
+class FlowRateLimitQuicRecoveryRetry(FlowTechnicalError):
+    """A rate-limit fallback QUIC/Chrome recovery round succeeded; resend the same prompt."""
+
+
 class FlowRateLimitRecoveryExhausted(FlowTechnicalError):
-    """Four Flow-cookie/session recovery rounds failed; rotate to another browser/profile."""
+    """Four cookie/session and four QUIC recovery rounds failed; rotate browser/profile."""
 
 
 class FlowAudioGenerationError(FlowTechnicalError):
@@ -15498,6 +15504,7 @@ class FlowController:
         # Keep generic/QUIC recovery separate from the bounded Flow rate-limit cookie-recovery counter.
         self._flow_generic_error_recovery_used = False
         self._flow_rate_limit_recoveries_used = 0
+        self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_quic_toggle_attempts_used = 0
         self._flow_quic_extra_attempt_limit = 0
         self._flow_quic_extra_attempts_granted = 0
@@ -16580,67 +16587,125 @@ class FlowController:
         is_rate_limit = "rate limit" in str(marker).casefold() or cooldown_seconds > 0
         profile_name = str((self.profile or {}).get("name", "unknown"))
 
-        # Flow throttling has its own four-round cookie/session recovery budget; it does not
-        # consume the generic QUIC recovery guard. Only after all four rounds fail do we
-        # let generate_flow_with_failover close this Chrome and choose another profile.
+        # Rate-limit recovery is deliberately staged and independent of generic-error handling:
+        # four Flow-only cookie/session refreshes first, then four full Chrome QUIC recovery rounds.
         if is_rate_limit:
             rate_limit_max = max(1, int(FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET))
             rate_limit_used = max(0, int(getattr(self, "_flow_rate_limit_recoveries_used", 0) or 0))
-            if rate_limit_used >= rate_limit_max:
+
+            # Stage 1: clear only Flow cookies, reload Flow, and explicitly create a fresh Agent session.
+            if rate_limit_used < rate_limit_max:
+                rate_limit_attempt = rate_limit_used + 1
+                self._flow_rate_limit_recoveries_used = rate_limit_attempt
+                log.warning(
+                    "[Flow Rate Limit Recovery] Ограничение запросов для %s: cookie/session recovery %s/%s; "
+                    "очищаю только Flow cookies, перезагружаю страницу и создаю новую Agent-сессию.",
+                    profile_name, rate_limit_attempt, rate_limit_max,
+                )
+                try:
+                    await self._clear_flow_scoped_cookies()
+                except Exception as exc:
+                    log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
+                if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY and rate_limit_attempt == 1:
+                    log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
+                    await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
+                else:
+                    log.info(
+                        "[Flow Rate Limit Recovery] Раунд %s/%s без VPN-ротации: обновляю только Flow cookies/session.",
+                        rate_limit_attempt, rate_limit_max,
+                    )
+                reload_timeout_ms = min(
+                    int(FLOW_PAGE_NAVIGATION_TIMEOUT_MS), int(FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS),
+                )
+                log.info(
+                    "[Flow Rate Limit Recovery] Перезагружаю Flow; тайм-аут %s секунд.",
+                    max(1, reload_timeout_ms // 1000),
+                )
+                try:
+                    await self.page.reload(wait_until="commit", timeout=reload_timeout_ms)
+                except Exception as exc:
+                    if self.page is None or self.page.is_closed():
+                        raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
+                    log.warning("[Flow Rate Limit Recovery] reload вернул %s: %s", type(exc).__name__, str(exc)[:160])
+                await asyncio.sleep(1.5)
+                consent_dismissed = await self._dismiss_flow_cookie_consent(
+                    "immediately after Flow rate-limit cookie cleanup/reload"
+                )
+                if consent_dismissed:
+                    await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
+                await self.ensure_mode("Video" if kind == "video" else "Image")
+                await self._dismiss_flow_cookie_consent("after Flow editor became ready")
+                await self.check_for_block_or_quota()
+                session_started = await self.start_new_agent_session()
+                if not session_started:
+                    log.warning(
+                        "[Flow Rate Limit Recovery] Не удалось подтвердить History → Create new session для %s; "
+                        "следующий QUIC fallback всё равно повторит полный сброс сессии.",
+                        profile_name,
+                    )
+                if cooldown_seconds > 0:
+                    log.info("[Flow Rate Limit] Выдерживаю паузу %.0fs перед повторной отправкой.", cooldown_seconds)
+                    await asyncio.sleep(cooldown_seconds)
+                return
+
+            # Stage 2: the cookie/session-only stage did not clear the rate limit.
+            # Reuse the manually tested full QUIC restart flow, but give rate limits
+            # their own four-round budget and alternate Disabled <-> Default each time.
+            rate_limit_quic_max = max(1, int(FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS))
+            rate_limit_quic_used = max(
+                0, int(getattr(self, "_flow_rate_limit_quic_recoveries_used", 0) or 0)
+            )
+            if rate_limit_quic_used >= rate_limit_quic_max:
                 log.error(
-                    "[Flow Rate Limit Recovery] Профиль %s: исчерпаны %s cookie/session recovery-раунда; "
-                    "не переключаю транспорт и передаю задачу в failover для замены браузера/профиля.",
-                    profile_name, rate_limit_max,
+                    "[Flow Rate Limit Recovery] Профиль %s: исчерпаны оба этапа — %s cookie/session и "
+                    "%s QUIC recovery-раунда; передаю задачу в failover для замены браузера/профиля.",
+                    profile_name, rate_limit_max, rate_limit_quic_max,
                 )
                 raise FlowRateLimitRecoveryExhausted(
-                    f"Flow rate limit persisted after {rate_limit_max} Flow-cookie/session recovery rounds on {profile_name}."
+                    f"Flow rate limit persisted after {rate_limit_max} cookie/session and "
+                    f"{rate_limit_quic_max} QUIC recovery rounds on {profile_name}."
                 )
-            rate_limit_attempt = rate_limit_used + 1
-            self._flow_rate_limit_recoveries_used = rate_limit_attempt
+            if not ENABLE_FLOW_QUIC_TOGGLE_RECOVERY or not AUTO_LAUNCH_CHROME:
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate limit persisted after {rate_limit_max} cookie/session rounds on {profile_name}; "
+                    "the QUIC/Chrome restart fallback is disabled or Chrome auto-launch is unavailable."
+                )
+
+            rate_limit_quic_attempt = rate_limit_quic_used + 1
+            if rate_limit_quic_used == 0:
+                self._flow_quic_recovery_modes_for_target = _flow_quic_modes_after_current(
+                    self._flow_quic_mode_active, rate_limit_quic_max,
+                )
+            self._flow_rate_limit_quic_recoveries_used = rate_limit_quic_attempt
+            recovery_modes = tuple(
+                getattr(self, "_flow_quic_recovery_modes_for_target", ())
+            )
+            selected_mode = (
+                recovery_modes[rate_limit_quic_attempt - 1]
+                if rate_limit_quic_attempt <= len(recovery_modes) else "unknown"
+            )
             log.warning(
-                "[Flow Rate Limit Recovery] Ограничение запросов для %s: cookie/session recovery %s/%s; "
-                "очищаю только Flow cookies, перезагружаю страницу и создаю новую Agent-сессию.",
-                profile_name, rate_limit_attempt, rate_limit_max,
+                "[Flow Rate Limit QUIC Recovery] Профиль %s: после %s/%s cookie/session циклов "
+                "запускаю полный QUIC recovery %s/%s, режим=%s%s.",
+                profile_name, rate_limit_used, rate_limit_max,
+                rate_limit_quic_attempt, rate_limit_quic_max, selected_mode.upper(),
+                _chrome_quic_mode_log_suffix(selected_mode)
+                if selected_mode in {"default", "disabled", "enabled"} else "",
             )
             try:
-                await self._clear_flow_scoped_cookies()
+                await self._recover_with_quic_toggle(kind, rate_limit_quic_attempt)
+            except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+                raise
             except Exception as exc:
-                log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
-            if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY and rate_limit_attempt == 1:
-                log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
-                await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
-            else:
-                log.info(
-                    "[Flow Rate Limit Recovery] Раунд %s/%s без VPN-ротации: обновляю только Flow cookies/session.",
-                    rate_limit_attempt, rate_limit_max,
-                )
-            reload_timeout_ms = min(
-                int(FLOW_PAGE_NAVIGATION_TIMEOUT_MS), int(FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS),
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate-limit QUIC recovery {rate_limit_quic_attempt}/{rate_limit_quic_max} "
+                    f"failed for {profile_name}: {exc}"
+                ) from exc
+
+            raise FlowRateLimitQuicRecoveryRetry(
+                f"Rate-limit QUIC recovery {rate_limit_quic_attempt}/{rate_limit_quic_max} completed; "
+                "resend the same prompt and references."
             )
-            log.info(
-                "[Flow Rate Limit Recovery] Перезагружаю Flow; тайм-аут %s секунд.",
-                max(1, reload_timeout_ms // 1000),
-            )
-            try:
-                await self.page.reload(wait_until="commit", timeout=reload_timeout_ms)
-            except Exception as exc:
-                if self.page is None or self.page.is_closed():
-                    raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
-                log.warning("[Flow Rate Limit Recovery] reload вернул %s: %s", type(exc).__name__, str(exc)[:160])
-            await asyncio.sleep(1.5)
-            consent_dismissed = await self._dismiss_flow_cookie_consent(
-                "immediately after Flow rate-limit cookie cleanup/reload"
-            )
-            if consent_dismissed:
-                await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
-            await self.ensure_mode("Video" if kind == "video" else "Image")
-            await self._dismiss_flow_cookie_consent("after Flow editor became ready")
-            await self.check_for_block_or_quota()
-            await self.start_new_agent_session()
-            if cooldown_seconds > 0:
-                log.info("[Flow Rate Limit] Выдерживаю паузу %.0fs перед повторной отправкой.", cooldown_seconds)
-                await asyncio.sleep(cooldown_seconds)
-            return
 
         if not should_use_flow_quic_toggle_recovery(marker):
             raise FlowGenerationFailedError(
@@ -19238,9 +19303,10 @@ class FlowController:
         self._last_policy_celebrity_seen = False
         video_wrong_media_retry_used = False
         # Generic/QUIC recovery and localized request-rate recovery have independent budgets.
-        # Rate limits receive up to four Flow-cookie/reload/new-session rounds on this browser.
+        # Rate limits get four cookie/session rounds first, then four full QUIC/Chrome rounds.
         self._flow_generic_error_recovery_used = False
         self._flow_rate_limit_recoveries_used = 0
+        self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_instant_generic_error_detected = False
         self._flow_last_enter_at = None
 
@@ -19606,12 +19672,28 @@ class FlowController:
                 )
                 await asyncio.sleep(0.8)
                 continue
+            except FlowRateLimitQuicRecoveryRetry as e:
+                last_error = e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow Rate Limit QUIC Recovery] Профиль %s: QUIC recovery %s/%s выполнен; "
+                    "повторяю тот же prompt и references в перезапущенном Chrome (всего отправок %s).",
+                    (self.profile or {}).get("name", "unknown"),
+                    self._flow_rate_limit_quic_recoveries_used, FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS,
+                    prompt_submission_limit,
+                )
+                await asyncio.sleep(0.8)
+                continue
             except FlowRateLimitRecoveryExhausted as e:
                 last_error = e
                 log.error(
-                    "[Flow Rate Limit Recovery] %s: лимит %s обновлений Flow cookies исчерпан; "
-                    "прекращаю повторы в этом Chrome и перехожу к замене профиля.",
-                    (self.profile or {}).get("name", "unknown"), FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                    "[Flow Rate Limit Recovery] %s: исчерпаны %s cookie/session + %s QUIC recovery-раундов; "
+                    "прекращаю повторы в этом Chrome и перехожу к замене профиля. Причина: %s",
+                    (self.profile or {}).get("name", "unknown"),
+                    FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                    FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS,
+                    str(e)[:220],
                 )
                 break
             except FlowQuicRecoveryRetry as e:
