@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.7.8-PARALLEL-QA-REGENERATION"
+PIPELINE_VERSION = "2026-12-24-V88.8.0-STREAMING-MEDIA-PIPELINE"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -27705,7 +27705,7 @@ class ParallelFlowWorkerPool:
 
     async def generate(
             self, jobs: list[dict[str, Any]], *, grid_manifest_path: Path | None = None,
-            visual_style_id: str | None = None,
+            visual_style_id: str | None = None, on_job_result: Any | None = None,
     ) -> dict[str, dict[str, Any]]:
         configured_worker_count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS)
         if not jobs:
@@ -27726,6 +27726,52 @@ class ParallelFlowWorkerPool:
 
         queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
         results: dict[str, dict[str, Any]] = {}
+        published_job_keys: set[str] = set()
+
+        def publish_job_result(job_key: str, result: dict[str, Any]) -> None:
+            key = str(job_key)
+            if key in published_job_keys:
+                return
+            payload = dict(result or {})
+            results[key] = payload
+            published_job_keys.add(key)
+            if callable(on_job_result):
+                try:
+                    on_job_result(key, payload)
+                except Exception as callback_exc:
+                    log.warning(
+                        "[Parallel Flow] Не удалось передать событие готовности %s: %s",
+                        key, str(callback_exc)[:180],
+                    )
+
+        def publish_grid_source_results(
+                grid_job: dict[str, Any], *, saved_source_keys: set[str] | None = None,
+                fallback_jobs: list[dict[str, Any]] | None = None, reason: str = "grid_recovery",
+        ) -> None:
+            saved_keys = set(saved_source_keys or set())
+            fallback_keys = set()
+            for fallback_job in fallback_jobs or []:
+                fallback_key = str(fallback_job.get("key", ""))
+                suffix = ":grid-fallback"
+                fallback_keys.add(fallback_key[:-len(suffix)] if fallback_key.endswith(suffix) else fallback_key)
+            source_jobs = grid_job.get("grid_source_jobs", [])
+            for source_job in source_jobs if isinstance(source_jobs, list) else []:
+                if not isinstance(source_job, dict):
+                    continue
+                source_key = str(source_job.get("key", "") or "")
+                if not source_key or source_key in published_job_keys or source_key in fallback_keys:
+                    continue
+                target_path = Path(str(source_job.get("target_file", "")))
+                if source_key in saved_keys and is_valid_image(target_path):
+                    publish_job_result(source_key, {
+                        "ok": True, "path": str(target_path), "worker": "grid", "kind": "image",
+                    })
+                else:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(target_path), "worker": "grid", "kind": "image",
+                        "error": str(reason or "grid_slot_not_saved")[:500],
+                    })
+
         for position, job in enumerate(jobs):
             kind = str(job.get("kind", "")).casefold()
             if kind not in queues:
@@ -27854,8 +27900,25 @@ class ParallelFlowWorkerPool:
                                     len(saved_slots), worker_id,
                                 )
                             reason = str(split_result.get("reason") or "partial_grid_validation")
-                            enqueue_grid_fallbacks(job, reason)
-                        results[job["key"]] = result_record
+                            saved_slot_names = {str(value).upper() for value in saved_slots}
+                            saved_source_keys: set[str] = set()
+                            for slot_name in saved_slot_names:
+                                slot_record = (grid_record.get("slots") or {}).get(slot_name, {})
+                                source_key = str(slot_record.get("job_id", "") or "")
+                                target_path = Path(str(slot_record.get("target_path", "")))
+                                if source_key and is_valid_image(target_path):
+                                    saved_source_keys.add(source_key)
+                            fallback_jobs = enqueue_grid_fallbacks(job, reason)
+                            publish_grid_source_results(
+                                job, saved_source_keys=saved_source_keys,
+                                fallback_jobs=fallback_jobs, reason=reason,
+                            )
+                        publish_job_result(job["key"], result_record)
+                        if job.get("from_grid_fallback"):
+                            fallback_key = str(job.get("key", ""))
+                            suffix = ":grid-fallback"
+                            if fallback_key.endswith(suffix):
+                                publish_job_result(fallback_key[:-len(suffix)], result_record)
                     except Exception as exc:
                         error_text = str(exc)[:1200]
                         results[job["key"]] = {
@@ -27872,7 +27935,17 @@ class ParallelFlowWorkerPool:
                                     slot_updates={slot: {"status": "fallback_1x1", "reason": grid_reason}
                                                   for slot in FLOW_IMAGE_GRID_2X2_SLOTS},
                                 )
-                                enqueue_grid_fallbacks(job, grid_reason)
+                                fallback_jobs = enqueue_grid_fallbacks(job, grid_reason)
+                                publish_grid_source_results(
+                                    job, saved_source_keys=set(),
+                                    fallback_jobs=fallback_jobs, reason=grid_reason,
+                                )
+                        publish_job_result(job["key"], results[job["key"]])
+                        if job.get("from_grid_fallback"):
+                            fallback_key = str(job.get("key", ""))
+                            suffix = ":grid-fallback"
+                            if fallback_key.endswith(suffix):
+                                publish_job_result(fallback_key[:-len(suffix)], results[job["key"]])
                         log.warning(
                             "[Parallel Flow] %s job=%s (%s) failed; sequential pipeline may retry: %s",
                             worker_id, job["key"], selected_kind, str(exc)[:260],
@@ -27896,10 +27969,69 @@ class ParallelFlowWorkerPool:
                     worker_manager.release_profile_lease(profile)
                 FLOW_WORKER_CONTEXT.reset(context_token)
 
-        await asyncio.gather(*(
+        worker_outcomes = await asyncio.gather(*(
             run_worker(worker_id, preference)
             for worker_id, preference in zip(worker_ids, preferences)
-        ))
+        ), return_exceptions=True)
+        for worker_id, outcome in zip(worker_ids, worker_outcomes):
+            if isinstance(outcome, BaseException):
+                log.error(
+                    "[Parallel Flow] %s worker завершился с ошибкой вне отдельного задания: %s",
+                    worker_id, str(outcome)[:300],
+                )
+
+        # A worker may stop gracefully when no unleased profile remains. Resolve
+        # every queued item so a streaming consumer never waits forever for an event.
+        for queue in queues.values():
+            while not queue.empty():
+                try:
+                    pending_job = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                queue.task_done()
+                pending_key = str(pending_job.get("key", ""))
+                reason = "no_parallel_profile_available"
+                failed_record = {
+                    "ok": False, "path": str(pending_job.get("target_file", "")),
+                    "worker": "pool", "kind": str(pending_job.get("kind", "")),
+                    "error": reason,
+                }
+                if pending_job.get("is_grid_job"):
+                    publish_grid_source_results(
+                        pending_job, saved_source_keys=set(), fallback_jobs=[], reason=reason,
+                    )
+                publish_job_result(pending_key, failed_record)
+                if pending_job.get("from_grid_fallback"):
+                    suffix = ":grid-fallback"
+                    if pending_key.endswith(suffix):
+                        publish_job_result(pending_key[:-len(suffix)], failed_record)
+
+        # Grid source keys are not queue items themselves. Resolve any that were
+        # not reported because of an unexpected worker exit or malformed manifest.
+        for queued_job in jobs:
+            if queued_job.get("is_grid_job"):
+                for source_job in queued_job.get("grid_source_jobs", []) or []:
+                    source_key = str(source_job.get("key", "") or "")
+                    if source_key and source_key not in published_job_keys:
+                        target_path = Path(str(source_job.get("target_file", "")))
+                        publish_job_result(source_key, {
+                            "ok": False, "path": str(target_path), "worker": "pool",
+                            "kind": "image", "error": "parallel_job_not_completed",
+                        })
+            elif queued_job.get("kind") == "image" and not queued_job.get("from_grid_fallback"):
+                source_key = str(queued_job.get("key", "") or "")
+                if source_key and source_key not in published_job_keys:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(queued_job.get("target_file", "")),
+                        "worker": "pool", "kind": "image", "error": "parallel_job_not_completed",
+                    })
+            elif queued_job.get("kind") == "video":
+                source_key = str(queued_job.get("key", "") or "")
+                if source_key and source_key not in published_job_keys:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(queued_job.get("target_file", "")),
+                        "worker": "pool", "kind": "video", "error": "parallel_job_not_completed",
+                    })
         return results
 
 
@@ -30246,6 +30378,7 @@ async def process_project(
     parallax_render_futures: dict[int, Any] = {}
     parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
     parallax_render_temp_paths: set[Path] = set()
+    parallel_generation_task: asyncio.Task | None = None
 
     try:
         # 1. Audio
@@ -31120,6 +31253,9 @@ async def process_project(
             len(video_batch_indices), len(image_batch_indices), len(state.data["main_clips"]),
         )
         parallel_prefetched_images: set[int] = set()
+        parallel_job_events: dict[str, asyncio.Event] = {}
+        parallel_job_results: dict[str, dict[str, Any]] = {}
+        parallel_results: dict[str, dict[str, Any]] = {}
         parallel_pool = getattr(manager, "parallel_worker_pool", None)
         if parallel_pool is not None:
             parallel_jobs: list[dict[str, Any]] = []
@@ -31375,74 +31511,57 @@ async def process_project(
                 parallel_jobs.extend(standalone_image_jobs)
             if parallel_jobs:
                 log.info(
-                    "[Parallel Flow] Основной этап: сырая генерация %s заданий (%s grid 2x2 + %s обычных JPG/видео); "
-                    "QA, мастеринг, MiDaS и итоговая склейка остаются последовательными.",
+                    "[Streaming Flow] Запускаю %s raw-заданий (%s grid 2x2 + %s обычных JPG/видео) в фоне; "
+                    "QA и обработка каждой сцены начнутся сразу после готовности её файла.",
                     len(parallel_jobs), len(grid_jobs), len(standalone_image_jobs) if parallel_image_jobs else 0,
                 )
-                parallel_results = await parallel_pool.generate(
-                    parallel_jobs, grid_manifest_path=grid_manifest_path,
-                    visual_style_id=project_style,
+                for job in parallel_image_jobs:
+                    job_key = str(job.get("key", "") or "")
+                    if job_key:
+                        parallel_job_events[job_key] = asyncio.Event()
+                for job in parallel_jobs:
+                    if str(job.get("kind", "")).casefold() == "video":
+                        job_key = str(job.get("key", "") or "")
+                        if job_key:
+                            parallel_job_events[job_key] = asyncio.Event()
+
+                def _on_parallel_job_result(job_key: str, result: dict[str, Any]) -> None:
+                    key = str(job_key)
+                    parallel_job_results[key] = dict(result or {})
+                    ready_event = parallel_job_events.get(key)
+                    if ready_event is not None:
+                        ready_event.set()
+
+                parallel_generation_task = asyncio.create_task(
+                    parallel_pool.generate(
+                        parallel_jobs, grid_manifest_path=grid_manifest_path,
+                        visual_style_id=project_style, on_job_result=_on_parallel_job_result,
+                    ),
+                    name=f"flow-streaming-media-{folder.name}",
+                )
+                log.info(
+                    "[Streaming Flow] W1..W4 продолжают генерацию в фоне; основной цикл не ждёт завершения всего пакета."
                 )
 
-                # Grid splitting and all grid-to-1x1 recovery now happen inside the
-                # worker immediately after the raw JPEG download. This is only a final
-                # manifest/file reconciliation; it must never launch another pool.
-                try:
-                    disk_manifest = json.loads(grid_manifest_path.read_text(encoding="utf-8")) if grid_manifest_path.is_file() else image_grid_manifest
-                except Exception as manifest_exc:
-                    log.warning("[Image Grid 2x2] Финальная сверка манифеста не удалась: %s", manifest_exc)
-                    disk_manifest = image_grid_manifest
-                for grid_record in disk_manifest.get("grids", []) if isinstance(disk_manifest, dict) else []:
-                    grid_id = str(grid_record.get("grid_id", ""))
-                    grid_result = parallel_results.get(f"image-grid:{grid_id}", {})
-                    split_result = grid_result.get("split_result", {}) if isinstance(grid_result, dict) else {}
-                    if split_result.get("saved_slots"):
-                        seam = split_result.get("seam") or {}
-                        size = split_result.get("size") or (0, 0)
-                        log.debug(
-                            "[Image Grid 2x2] Reconciled %s: saved=%s/4, source=%sx%s, seam=(%s,%s)",
-                            grid_id, len(split_result.get("saved_slots", [])), size[0], size[1],
-                            seam.get("center_x", "?"), seam.get("center_y", "?"),
-                        )
-                    updates: dict[str, dict[str, Any]] = {}
-                    for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
-                        slot_record = grid_record.get("slots", {}).get(slot, {})
-                        scene_index = int(slot_record.get("scene_index", -1))
-                        target_path = Path(str(slot_record.get("target_path", "")))
-                        if scene_index < 0:
-                            continue
-                        if is_valid_image(target_path):
-                            parallel_prefetched_images.add(scene_index)
-                            if str(slot_record.get("status", "")) != "saved":
-                                updates[slot] = {
-                                    "status": "saved", "saved_path": str(target_path),
-                                    "reconciled": True,
-                                }
-                        elif str(slot_record.get("status", "")) == "saved":
-                            updates[slot] = {
-                                "status": "fallback_1x1", "reason": "reconciliation_missing_tile",
-                            }
-                            log.warning(
-                                "[Image Grid 2x2] %s/%s marked saved but file is missing; sequential 1x1 stage will recover scene %s.",
-                                grid_id, slot, scene_index + 1,
-                            )
-                    if updates:
-                        _flow_update_grid_manifest(
-                            grid_manifest_path, grid_id,
-                            status="partial" if any(v.get("status") == "saved" for v in grid_record.get("slots", {}).values()) else "fallback_1x1",
-                            slot_updates=updates,
-                        )
-
-                for scene_index in image_batch_indices:
-                    image_record = state.data["main_clips"][scene_index]
-                    image_path_for_result = Path(str(image_record.get("image_path", "")))
-                    result = parallel_results.get(f"scene-image:{scene_index}", {})
-                    fallback_result = parallel_results.get(f"scene-image:{scene_index}:grid-fallback", {})
-                    if ((result.get("ok") or fallback_result.get("ok")) and is_valid_image(image_path_for_result)):
-                        parallel_prefetched_images.add(scene_index)
+        async def _finish_parallel_generation_before_fallback(reason: str) -> None:
+            if parallel_generation_task is None:
+                return
+            if not parallel_generation_task.done():
                 log.info(
-                    "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
-                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + sum(1 for key in parallel_results if str(key).endswith(":grid-fallback")),
+                    "[Streaming Flow] Ожидаю завершения W1..W4 перед последовательным fallback (%s), "
+                    "чтобы не запускать дополнительный браузер параллельно пулу.",
+                    reason,
+                )
+            try:
+                completed_results = await parallel_generation_task
+                if isinstance(completed_results, dict):
+                    parallel_results.update(completed_results)
+            except asyncio.CancelledError:
+                raise
+            except Exception as pool_exc:
+                log.warning(
+                    "[Streaming Flow] Пул завершился с ошибкой; штатный sequential fallback сохранён: %s",
+                    str(pool_exc)[:300],
                 )
 
         while generation_position < len(generation_order):
@@ -31456,6 +31575,31 @@ async def process_project(
             idx = generation_order[generation_position]
             generation_position += 1
             record = state.data["main_clips"][idx]
+            if parallel_pool is not None:
+                parallel_kind = (
+                    "video" if str(record.get("media_type", "image")).casefold() == "video" else "image"
+                )
+                parallel_key = f"scene-{parallel_kind}:{idx}"
+                ready_event = parallel_job_events.get(parallel_key)
+                if ready_event is not None:
+                    await ready_event.wait()
+                    job_result = parallel_job_results.get(parallel_key, {})
+                    if (
+                        parallel_kind == "image" and job_result.get("ok")
+                        and is_valid_image(Path(str(record.get("image_path", ""))))
+                    ):
+                        parallel_prefetched_images.add(idx)
+                        log.info(
+                            "[Streaming Flow] Scene %s: JPG готов; запускаю QA/рендер, пока W1..W4 продолжают следующие задания.",
+                            idx + 1,
+                        )
+                    elif not job_result.get("ok"):
+                        log.warning(
+                            "[Streaming Flow] Scene %s: параллельное %s-задание не готово (%s); "
+                            "сохранён штатный sequential fallback.",
+                            idx + 1, parallel_kind, str(job_result.get("error", "unknown error"))[:220],
+                        )
+
             previous_image_for_scene = last_scene_image_path
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
@@ -31644,6 +31788,9 @@ async def process_project(
                     )
                     video_prompt = enforce_single_shot_multi_reference_prompt(
                         video_prompt, len(video_references),
+                    )
+                    await _finish_parallel_generation_before_fallback(
+                        f"video scene {idx + 1} main-manager fallback"
                     )
                     await generate_flow_with_failover(
                         manager, playwright, "video", video_prompt, raw_video,
@@ -32016,6 +32163,9 @@ async def process_project(
                     if prefetched_ok:
                         log.info("[Parallel Flow] Scene %s uses prefetched JPG; QA stays in sequential loop.", idx + 1)
                     else:
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} main-manager fallback"
+                        )
                         await generate_flow_with_failover(
                             manager,
                             playwright,
@@ -32057,6 +32207,9 @@ async def process_project(
                         strict_prompt = apply_scene_shot_framing_prompt(
                             strict_prompt, scene_plan_for_effect,
                             reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
+                        )
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} QA retry"
                         )
                         await generate_flow_with_failover(
                             manager,
@@ -32121,6 +32274,9 @@ async def process_project(
                         safe_retry_generation_prompt = apply_scene_shot_framing_prompt(
                             safe_retry_generation_prompt, scene_plan_for_effect,
                             reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
+                        )
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} content-safety replacement"
                         )
                         await generate_flow_with_failover(
                             manager, playwright, "image",
@@ -32352,6 +32508,70 @@ async def process_project(
             record["render_effect_version"] = render_mode
             scene_render_changed = True
             state.save()
+
+        await _finish_parallel_generation_before_fallback("all scene jobs consumed")
+        if parallel_generation_task is not None:
+            # Grid splitting and all grid-to-1x1 recovery now happen inside the
+            # worker immediately after the raw JPEG download. This is only a final
+            # manifest/file reconciliation; it must never launch another pool.
+            try:
+                disk_manifest = json.loads(grid_manifest_path.read_text(encoding="utf-8")) if grid_manifest_path.is_file() else image_grid_manifest
+            except Exception as manifest_exc:
+                log.warning("[Image Grid 2x2] Финальная сверка манифеста не удалась: %s", manifest_exc)
+                disk_manifest = image_grid_manifest
+            for grid_record in disk_manifest.get("grids", []) if isinstance(disk_manifest, dict) else []:
+                grid_id = str(grid_record.get("grid_id", ""))
+                grid_result = parallel_results.get(f"image-grid:{grid_id}", {})
+                split_result = grid_result.get("split_result", {}) if isinstance(grid_result, dict) else {}
+                if split_result.get("saved_slots"):
+                    seam = split_result.get("seam") or {}
+                    size = split_result.get("size") or (0, 0)
+                    log.debug(
+                        "[Image Grid 2x2] Reconciled %s: saved=%s/4, source=%sx%s, seam=(%s,%s)",
+                        grid_id, len(split_result.get("saved_slots", [])), size[0], size[1],
+                        seam.get("center_x", "?"), seam.get("center_y", "?"),
+                    )
+                updates: dict[str, dict[str, Any]] = {}
+                for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+                    slot_record = grid_record.get("slots", {}).get(slot, {})
+                    scene_index = int(slot_record.get("scene_index", -1))
+                    target_path = Path(str(slot_record.get("target_path", "")))
+                    if scene_index < 0:
+                        continue
+                    if is_valid_image(target_path):
+                        parallel_prefetched_images.add(scene_index)
+                        if str(slot_record.get("status", "")) != "saved":
+                            updates[slot] = {
+                                "status": "saved", "saved_path": str(target_path),
+                                "reconciled": True,
+                            }
+                    elif str(slot_record.get("status", "")) == "saved":
+                        updates[slot] = {
+                            "status": "fallback_1x1", "reason": "reconciliation_missing_tile",
+                        }
+                        log.warning(
+                            "[Image Grid 2x2] %s/%s marked saved but file is missing; sequential 1x1 stage will recover scene %s.",
+                            grid_id, slot, scene_index + 1,
+                        )
+                if updates:
+                    _flow_update_grid_manifest(
+                        grid_manifest_path, grid_id,
+                        status="partial" if any(v.get("status") == "saved" for v in grid_record.get("slots", {}).values()) else "fallback_1x1",
+                        slot_updates=updates,
+                    )
+
+            for scene_index in image_batch_indices:
+                image_record = state.data["main_clips"][scene_index]
+                image_path_for_result = Path(str(image_record.get("image_path", "")))
+                result = parallel_results.get(f"scene-image:{scene_index}", {})
+                fallback_result = parallel_results.get(f"scene-image:{scene_index}:grid-fallback", {})
+                if ((result.get("ok") or fallback_result.get("ok")) and is_valid_image(image_path_for_result)):
+                    parallel_prefetched_images.add(scene_index)
+            log.info(
+                "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
+                sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + sum(1 for key in parallel_results if str(key).endswith(":grid-fallback")),
+            )
+
 
         # Barrier: every queued slide must be published before all_parts/concat is built.
         if parallax_executor is not None:
@@ -33263,6 +33483,18 @@ async def process_project(
         log.exception(e)
         return False
     finally:
+        if parallax_lifecycle_active:    finally:
+        if parallel_generation_task is not None and not parallel_generation_task.done():
+            parallel_generation_task.cancel()
+            try:
+                await parallel_generation_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as pool_cleanup_exc:
+                log.warning(
+                    "[Streaming Flow] Ошибка закрытия фонового пула при выходе из проекта: %s",
+                    str(pool_cleanup_exc)[:240],
+                )
         if parallax_lifecycle_active:
             # Ctrl+C / exception: stop accepting queued work, signal the active
             # frame loop, wait for the single worker to exit, and remove temp files.
@@ -33506,7 +33738,7 @@ def run_gui(
     combo_parallel_workers.pack()
     ttk.Label(
         root,
-        text="1–4 отдельных окна Flow для параллельной загрузки raw-медиа; QA, мастеринг, MiDaS и монтаж остаются последовательными",
+        text="1–4 окна Flow: потоковая генерация raw-медиа; QA и MiDaS начинают обработку готовых сцен до завершения остальных заданий",
         justify="center", wraplength=560,
     ).pack(pady=(2, 4))
 
