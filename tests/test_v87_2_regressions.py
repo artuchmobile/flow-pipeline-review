@@ -535,7 +535,7 @@ def test_quic_cli_flags_and_logs(ns):
     assert '_chrome_quic_mode_log_suffix(quic_mode)' in SOURCE
     assert "chrome://flags/#enable-quic = Enabled" in ns["_chrome_quic_mode_log_suffix"]("enabled")
     assert re.search(
-        r"FLOW_QUIC_RECOVERY_MODES\\s*=\\s*\\(\\s*['\\\"]disabled['\\\"]\\s*,\\s*['\\\"]default['\\\"]",
+        r"FLOW_QUIC_RECOVERY_MODES\s*=\s*\(\s*['\"]disabled['\"]\s*,\s*['\"]default['\"]",
         SOURCE,
     )
 
