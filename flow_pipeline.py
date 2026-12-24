@@ -31591,6 +31591,21 @@ async def process_project(
                                 state.data.get("scene_plan", [""])[scene_index]
                                 if scene_index < len(state.data.get("scene_plan", [])) else ""
                             )
+                            # Match the original ordered main-loop preparation: upgrade the
+                            # storyboard's CAST/populated-human details before prompt and
+                            # reference selection, then persist the same plan fields QA reads.
+                            scene_prompt_plan = _upgrade_scene_plan_for_populated_humans(
+                                scene_prompt_plan, str(scene_record.get("text", "")),
+                                str(scene_record.get("scene_description", "") or scene_prompt_plan),
+                                analysis.get("character_bible", {}), scene_index + 1,
+                            )
+                            if scene_index < len(state.data.get("scene_plan", [])):
+                                state.data["scene_plan"][scene_index] = scene_prompt_plan
+                            scene_record["plan"] = scene_prompt_plan
+                            raw_scene_description = str(scene_prompt_plan or "")
+                            if "|" in raw_scene_description:
+                                raw_scene_description = raw_scene_description.split("|", 1)[1].strip()
+                            scene_record["scene_description"] = _scene_subject_text(raw_scene_description)
                             saved_prompt = str(scene_record.get("prompt", "") or "")
                             saved_prompt_lower = saved_prompt.casefold()
                             if any(marker in saved_prompt_lower for marker in (
@@ -31616,8 +31631,6 @@ async def process_project(
                                     scene_index, str(scene_record.get("text", "")),
                                     before_text, after_text, scene_prompt_plan, chars, ctx,
                                     target_lang=project_lang, setting_era_lock=setting_era_lock,
-                                    location_bible=analysis.get("location_bible", {}),
-                                    character_bible=analysis.get("character_bible", {}),
                                 )
                                 state.save()
 
@@ -31634,10 +31647,6 @@ async def process_project(
                                 base_prompt, analysis.get("location_bible", {}),
                                 str(scene_record.get("text", "")), scene_prompt_plan,
                             )
-                            base_prompt = apply_story_world_continuity_anchor(
-                                base_prompt, ctx, analysis.get("location_bible", {}),
-                                str(scene_record.get("text", "")), scene_prompt_plan,
-                            )
                             generation_prompt = make_full_color_edge_to_edge_prompt(
                                 base_prompt,
                                 saved_quality_issues if quality_retry_count > 0 else None,
@@ -31652,30 +31661,17 @@ async def process_project(
                                 generation_prompt, analysis.get("location_bible", {}),
                                 str(scene_record.get("text", "")), scene_prompt_plan,
                             )
-                            generation_prompt = apply_story_world_continuity_anchor(
-                                generation_prompt, ctx, analysis.get("location_bible", {}),
-                                str(scene_record.get("text", "")), scene_prompt_plan,
-                            )
                             cast_mode = _scene_cast_mode(scene_prompt_plan)
-                            protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
-                                str(scene_record.get("text", "")), cast_mode,
-                                analysis.get("character_bible", {}),
-                            )
-                            if protagonist_exclusion:
-                                generation_prompt = (
-                                    generation_prompt.rstrip() + "\n\n" + protagonist_exclusion
-                                ).strip()
-                            scene_references = references_for_scene(
+                            scene_references = [] if scene_record.get("flow_policy_no_character_references") else references_for_scene(
                                 analysis.get("character_bible", {}),
                                 f"CAST={cast_mode}" if cast_mode else "",
                                 scene_record.get("prompt", ""),
                                 location_bible=analysis.get("location_bible", {}),
                                 scene_index=scene_index,
                                 scene_narration=str(scene_record.get("text", "")),
-                                scene_description="\n".join((
-                                    str(scene_record.get("scene_description", "") or scene_prompt_plan),
-                                    str(scene_record.get("prompt", "") or ""),
-                                )),
+                                scene_description=str(
+                                    scene_record.get("scene_description", "") or scene_prompt_plan
+                                ),
                             )
                             if cast_mode == "NONE":
                                 # CAST=NONE may still carry an animal-companion or location-only
@@ -31689,10 +31685,6 @@ async def process_project(
                                 generation_prompt = apply_cast_none_no_people_guard(
                                     generation_prompt, scene_prompt_plan,
                                     str(scene_record.get("text", "")),
-                                )
-                                generation_prompt = _apply_populated_humans_prompt(
-                                    generation_prompt, str(scene_record.get("text", "")),
-                                    scene_prompt_plan, analysis.get("character_bible", {}),
                                 )
                             else:
                                 generation_prompt = add_reference_usage_instruction(
