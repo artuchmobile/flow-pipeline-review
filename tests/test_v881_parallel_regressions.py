@@ -266,7 +266,10 @@ def test_playwright_download_zero_byte_fallback_and_broken_part_cleanup():
 
 
 def test_windows_worker_geometry_is_visible_and_non_overlapping():
-    geometry_ns = _helpers_namespace("flow_worker_index", "get_parallel_flow_window_geometry")
+    geometry_ns = _helpers_namespace(
+        "normalize_parallel_workers", "flow_worker_index",
+        "get_parallel_flow_window_geometry",
+    )
     geometry_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
     geometry = geometry_ns["get_parallel_flow_window_geometry"]
     work_area = (40, 30, 1900, 1050)
