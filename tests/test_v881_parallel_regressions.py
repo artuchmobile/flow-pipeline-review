@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -104,6 +105,7 @@ print("V88.1 clean subprocess import with Gemini key/proxy files: PASS")
 
 def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
     ns = _helpers_namespace("_try_acquire_profile_lease", "_release_profile_lease")
+    ns["_FLOW_PROFILE_LEASE_LOCK"] = threading.RLock()
     busy_profiles: set[str] = set()
     busy_ports: set[int] = set()
     profile_owners: dict[str, str] = {}
