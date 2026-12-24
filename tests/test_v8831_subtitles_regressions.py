@@ -260,7 +260,7 @@ def test_gui_defaults_and_stage4_signature_include_hardsub_setting():
     assert "burn_subtitles=%s" in SOURCE
     assert any(
         f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
-        for version in ("V88.10.2", "V88.10.3")
+        for version in ("V88.10.2", "V88.10.3", "V88.10.4")
     )
 
 
