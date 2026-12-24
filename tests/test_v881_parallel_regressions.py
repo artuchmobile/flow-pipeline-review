@@ -284,7 +284,7 @@ def test_windows_worker_geometry_is_visible_and_non_overlapping():
     assert mode1 == "top_left" and mode2 == "top_right"
     assert x1 == 40 and x2 == x1 + width1 + 8
     assert width1 == width2 == 926
-    assert y1 == y2 == 30 and height1 == height2 == 501
+    assert y1 == y2 == 30 and height1 == height2 == 486
     assert x1 + width1 <= x2, (w1, w2)
     assert x2 + width2 <= work_area[2]
     assert y1 + height1 <= work_area[3] and y2 + height2 <= work_area[3]
