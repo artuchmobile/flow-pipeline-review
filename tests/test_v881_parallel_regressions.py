@@ -327,6 +327,12 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
     assert "stream_queue=parallel_stream_queue" in process_project
     assert "expected_job_count=len(parallel_jobs) + len(candidate_image_indices)" in process_project
     assert "async def _produce_parallel_image_jobs()" in process_project
+    assert "image_warmup_jobs_remaining = (" in process_project
+    assert "image_warmup_jobs_remaining -= 1" in process_project
+    assert "grid_window_size = 4" in process_project
+    assert 'await _flush_grid_window("bounded_window")' in process_project
+    assert 'await _flush_grid_window("producer_complete")' in process_project
+    assert "отправляю первую волну 1x1" in process_project
     assert "parallel_stream_queue.put(image_job)" in process_project
     assert "parallel_prefetched_images" in process_project
     assert "with FLOW_IMAGE_GRID_MANIFEST_LOCK" in process_project
