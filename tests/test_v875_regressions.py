@@ -113,6 +113,12 @@ def load_helpers():
         "apply_visible_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
         "apply_setting_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
         "apply_location_prompt_lock": lambda prompt, *_args, **_kwargs: prompt,
+        # These unrelated scene-level locks are mocked here; this regression
+        # specifically verifies the setting-era and anti-metaphor prompt path.
+        "apply_story_world_continuity_anchor": lambda prompt, *_args, **_kwargs: prompt,
+        "protagonist_exclusion_instruction_for_scene": lambda *_args, **_kwargs: "",
+        "_apply_populated_humans_prompt": lambda prompt, *_args, **_kwargs: prompt,
+        "apply_scene_shot_framing_prompt": lambda prompt, *_args, **_kwargs: prompt,
         "enforce_story_literal_visual_rules": lambda prompt, *_args, **_kwargs: prompt,
         "apply_youtube_content_safety_rules": lambda prompt, *_args, **_kwargs: prompt,
         "append_relevant_character_locks": lambda prompt, *_args, **_kwargs: prompt,
