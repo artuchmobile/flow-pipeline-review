@@ -366,13 +366,17 @@ def test_midas_animal_negation_and_positive_animals(ns):
 
 
 def test_four_quic_switches_and_image_budget(ns):
+    # QUIC recovery deliberately alternates only Disabled/Default. Legacy
+    # --enable-quic is normalized to Default before the next recovery round.
     assert ns["_flow_quic_modes_after_current"]("default") == (
-        "disabled", "enabled", "default", "disabled"
+        "disabled", "default", "disabled", "default"
     )
     assert ns["_flow_quic_modes_after_current"]("disabled") == (
-        "enabled", "default", "disabled", "enabled"
+        "default", "disabled", "default", "disabled"
     )
-    assert len(ns["_flow_quic_modes_after_current"]("enabled")) == 4
+    assert ns["_flow_quic_modes_after_current"]("enabled") == (
+        "disabled", "default", "disabled", "default"
+    )
 
     base_image_budget = 8
     total_budget = base_image_budget + ns["FLOW_QUIC_TOGGLE_MAX_ATTEMPTS"]
