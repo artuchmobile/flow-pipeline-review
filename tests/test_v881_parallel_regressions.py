@@ -278,14 +278,18 @@ def test_windows_worker_geometry_is_visible_and_non_overlapping():
     w2 = geometry("W2", work_area, window_width=1020, gap=8)
     x1, y1, width1, height1, mode1 = w1
     x2, y2, width2, height2, mode2 = w2
-    assert mode1 == "top_right" and mode2 == "bottom_right"
-    assert x1 == x2 == 880 and width1 == width2 == 1020
-    assert y1 == 30 and y2 >= y1 + height1
-    assert x1 + width1 <= work_area[2] and x2 + width2 <= work_area[2]
+    # Four configured workers use the adaptive 2x2 layout on this 1860px
+    # work area: W1/W2 occupy the top row side-by-side rather than the old
+    # two-worker right-column stack.
+    assert mode1 == "top_left" and mode2 == "top_right"
+    assert x1 == 40 and x2 == x1 + width1 + 8
+    assert width1 == width2 == 926
+    assert y1 == y2 == 30 and height1 == height2 == 501
+    assert x1 + width1 <= x2, (w1, w2)
+    assert x2 + width2 <= work_area[2]
     assert y1 + height1 <= work_area[3] and y2 + height2 <= work_area[3]
-    assert y1 + height1 <= y2, (w1, w2)
-    assert geometry(0, work_area, window_width=1020)[4] == "top_right"
-    assert geometry(1, work_area, window_width=1020)[4] == "bottom_right"
+    assert geometry(0, work_area, window_width=1020)[4] == "top_left"
+    assert geometry(1, work_area, window_width=1020)[4] == "top_right"
 
 
 def test_submit_stagger_enforces_four_second_minimum_gap():
