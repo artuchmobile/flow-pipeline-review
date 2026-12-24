@@ -1158,7 +1158,7 @@ _ACTIVE_VISUAL_STYLE_CONTEXT: contextvars.ContextVar[str | None] = contextvars.C
 def _current_visual_style_id() -> str:
     """Return the project style for this task, with legacy session fallback."""
     contextual_style = _ACTIVE_VISUAL_STYLE_CONTEXT.get()
-    return normalize_visual_style(contextual_style if contextual_style is not None else _current_visual_style_id())
+    return normalize_visual_style(contextual_style if contextual_style is not None else ACTIVE_VISUAL_STYLE_ID)
 
 
 def visual_style_label(style_id: str | None = None) -> str:
@@ -31593,6 +31593,18 @@ async def process_project(
                     "[Streaming Flow] W1..W4 продолжают генерацию в фоне; основной цикл не ждёт завершения всего пакета."
                 )
 
+        # When a previous project is assembling its final delivery, let this project
+        # keep generating raw Flow media in W1..W4, but serialize scene rendering/QA,
+        # Parallax and FFmpeg work to avoid competing for GPU/NVENC resources.
+        if finalization_lock is not None:
+            await finalization_lock.acquire()
+            finalization_lock_acquired = True
+            log.info(
+                "[Project Overlap] %s: raw Flow generation may run while the prior video "
+                "finalizes; scene rendering waits for the shared render/finalization lock.",
+                folder.name,
+            )
+
         async def _finish_parallel_generation_before_fallback(reason: str) -> None:
             if parallel_generation_task is None:
                 return
@@ -32749,6 +32761,9 @@ async def process_project(
                 "🔄 [Переходы] Версия переходов изменилась: перестраиваю только общий монтаж, движение готовых слайдов не меняю.")
 
         if finalization_lock is not None:
+            if finalization_lock_acquired:
+                finalization_lock.release()
+                finalization_lock_acquired = False
             await finalization_lock.acquire()
             finalization_lock_acquired = True
         state.set_stage("montage")
