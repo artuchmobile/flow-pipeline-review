@@ -91,7 +91,7 @@ def load_helpers():
         "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only.",
         "FLOW_FINAL_STYLE_LOCK_START": "[[FLOW_STYLE_LOCK_START]]",
         "FLOW_FINAL_STYLE_LOCK_END": "[[FLOW_STYLE_LOCK_END]]",
-        "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 4,
+        "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 2,
         "visual_style_description": visual_style_description,
         "visual_style_rules": visual_style_rules,
         "universal_visual_guardrails": lambda *_args, **_kwargs: (
@@ -332,12 +332,12 @@ def test_flow_fallback_download_card_anchor(ns):
 
 
 def test_per_profile_quic_counter_and_task_budget(ns):
-    counters = {"pro_07": 4}
-    assert ns["_flow_profile_quic_toggle_count"](counters, "pro_07") == 4
+    counters = {"pro_07": 2}
+    assert ns["_flow_profile_quic_toggle_count"](counters, "pro_07") == 2
     assert ns["_flow_profile_quic_toggle_count"](counters, "pro_12") == 0
 
-    # pro_07's exhausted recovery must not consume pro_12's independent four-mode reserve.
-    assert ns["_flow_quic_extra_attempt_budget"]("video", 66, 2, 0) == 4
+    # pro_07's exhausted two-round recovery must not consume pro_12's independent reserve.
+    assert ns["_flow_quic_extra_attempt_budget"]("video", 66, 2, 0) == 2
     assert ns["_flow_quic_extra_attempt_budget"](
         "video", 66, 2, ns["_flow_profile_quic_toggle_count"](counters, "pro_07")
     ) == 0
