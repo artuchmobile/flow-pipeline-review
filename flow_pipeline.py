@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.10.0-STREAMING-PROMPT-TO-FLOW"
+PIPELINE_VERSION = "2026-12-24-V88.10.1-STREAMING-PROMPT-TO-FLOW-MANIFEST-LOCK"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -31518,8 +31518,28 @@ async def process_project(
                     grid_job["target_file"] = raw_grid_path
                     grid_job["grid_manifest_record"] = copy.deepcopy(grid_record)
                     grid_job["grid_slots"] = grid_record.get("slots", {})
-                    image_grid_manifest["grids"].append(copy.deepcopy(grid_record))
-                    atomic_write_json(grid_manifest_path, image_grid_manifest)
+                    # Merge the new grid against the latest on-disk manifest under
+                    # the same lock used by worker status updates. This prevents a
+                    # later producer append from restoring stale "planned" statuses.
+                    with FLOW_IMAGE_GRID_MANIFEST_LOCK:
+                        try:
+                            current_manifest = (
+                                json.loads(grid_manifest_path.read_text(encoding="utf-8"))
+                                if grid_manifest_path.is_file() else {"version": 1, "grids": []}
+                            )
+                        except Exception:
+                            current_manifest = {"version": 1, "grids": []}
+                        if not isinstance(current_manifest, dict):
+                            current_manifest = {"version": 1, "grids": []}
+                        current_grids = current_manifest.get("grids", [])
+                        if not isinstance(current_grids, list):
+                            current_grids = []
+                        current_grids.append(copy.deepcopy(grid_record))
+                        current_manifest["version"] = 1
+                        current_manifest["grids"] = current_grids
+                        atomic_write_json(grid_manifest_path, current_manifest)
+                        image_grid_manifest.clear()
+                        image_grid_manifest.update(current_manifest)
                     log.info(
                         "[Streaming Flow] Подготовлена совместимая grid-группа %s: сцены %s; "
                         "отправляю её в свободный W1..W4.",
