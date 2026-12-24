@@ -271,6 +271,7 @@ def test_windows_worker_geometry_is_visible_and_non_overlapping():
         "get_parallel_flow_window_geometry",
     )
     geometry_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
+    geometry_ns["FLOW_PARALLEL_WORKERS"] = 4
     geometry = geometry_ns["get_parallel_flow_window_geometry"]
     work_area = (40, 30, 1900, 1050)
     w1 = geometry("W1", work_area, window_width=1020, gap=8)
