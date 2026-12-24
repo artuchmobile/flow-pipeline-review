@@ -155,7 +155,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-# Historical base marker: PIPELINE_VERSION = "2026-12-24-V88.9.1-LOW-LATENCY-STREAM-WINDOW"
+# Historical base marker: PIPELINE_VERSION = "2026-12-24-V88.9.0-PROJECT-FINALIZATION-OVERLAP"
 # Earlier validation baseline: PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.10.2-STREAMING-PROMPT-TO-FLOW-LOGIC-PARITY"
+PIPELINE_VERSION = "2026-12-24-V88.10.3-LOW-LATENCY-STREAM-WINDOW"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -31477,15 +31477,17 @@ async def process_project(
 
             async def _produce_parallel_image_jobs() -> None:
                 strict_grid_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-                mixed_grid_candidates: list[dict[str, Any]] = []
                 grid_sequence = 0
                 producer_aborted = False
                 # Start the first available Flow windows without waiting for a full 2x2
                 # grid. Later scenes still use compatible 2x2 batches when they fill
                 # within a bounded four-scene preparation window.
-                image_warmup_jobs_remaining = min(
-                    normalize_parallel_workers(FLOW_PARALLEL_WORKERS),
-                    len(candidate_image_indices),
+                image_warmup_jobs_remaining = (
+                    min(
+                        normalize_parallel_workers(FLOW_PARALLEL_WORKERS),
+                        len(candidate_image_indices),
+                    )
+                    if ENABLE_IMAGE_GRID_2X2 else 0
                 )
                 grid_window_size = 4
                 prepared_in_grid_window = 0
@@ -31595,11 +31597,17 @@ async def process_project(
                             reason, flushed_single_count,
                         )
 
-                log.info(
-                    "[Streaming Flow] Быстрый старт: первые %s image-сцен отправляются в W1..W4 "
-                    "сразу как 1x1; далее окно совместимых grid-групп — не более %s подготовленных сцен.",
-                    image_warmup_jobs_remaining, grid_window_size,
-                )
+                if ENABLE_IMAGE_GRID_2X2:
+                    log.info(
+                        "[Streaming Flow] Быстрый старт: первые %s image-сцен отправляются в W1..W4 "
+                        "сразу как 1x1; далее окно совместимых grid-групп — не более %s подготовленных сцен.",
+                        image_warmup_jobs_remaining, grid_window_size,
+                    )
+                else:
+                    log.info(
+                        "[Streaming Flow] Image grid отключён: каждая сцена отправляется в W1..W4 "
+                        "как 1x1 сразу после готовности prompt/references."
+                    )
 
                 try:
                     for scene_index in candidate_image_indices:
