@@ -519,25 +519,25 @@ def test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir):
 
 def test_quic_cli_flags_and_logs(ns):
     expected = {
-        "disabled": (("--disable-quic",), " (--disable-quic)"),
-        "enabled": (("--enable-quic",), " (--enable-quic)"),
-        "default": ((), " (Default; без override)"),
+        "disabled": (("--disable-quic",), " (chrome://flags/#enable-quic = Disabled)"),
+        "enabled": (("--enable-quic",), " (chrome://flags/#enable-quic = Enabled)"),
+        "default": ((), " (chrome://flags/#enable-quic = Default)"),
     }
     for mode, (argv, log_suffix) in expected.items():
         assert ns["_chrome_quic_mode_arguments"](mode) == argv
         assert ns["_chrome_quic_mode_log_suffix"](mode) == log_suffix
+    # Recovery itself uses only the manually verified Disabled/Default pair.
     modes = ns["_flow_quic_modes_after_current"]("default")
-    assert modes == ("disabled", "enabled", "default", "disabled")
+    assert modes == ("disabled", "default", "disabled", "default")
     actual_flags = [ns["_chrome_quic_mode_arguments"](mode) for mode in modes]
-    assert actual_flags == [("--disable-quic",), ("--enable-quic",), (), ("--disable-quic",)]
+    assert actual_flags == [("--disable-quic",), (), ("--disable-quic",), ()]
     assert 'cmd.extend(_chrome_quic_mode_arguments(quic_mode))' in SOURCE
     assert '_chrome_quic_mode_log_suffix(quic_mode)' in SOURCE
-    assert '--enable-quic' in ns["_chrome_quic_mode_log_suffix"]("enabled")
+    assert "chrome://flags/#enable-quic = Enabled" in ns["_chrome_quic_mode_log_suffix"]("enabled")
     assert re.search(
-        r"FLOW_QUIC_RECOVERY_MODES\s*=\s*\(\s*['\"]disabled['\"]\s*,\s*['\"]enabled['\"]\s*,\s*['\"]default['\"]\s*,\s*['\"]disabled['\"]",
+        r"FLOW_QUIC_RECOVERY_MODES\\s*=\\s*\\(\\s*['\\\"]disabled['\\\"]\\s*,\\s*['\\\"]default['\\\"]",
         SOURCE,
     )
-
 
 def test_video_reference_prompt_and_audience_meta_cast(ns):
     prompt = ns["enforce_flow_video_reference_identity_prompt"](
