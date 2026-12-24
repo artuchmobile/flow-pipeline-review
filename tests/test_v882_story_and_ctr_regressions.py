@@ -42,6 +42,17 @@ class _Log:
         return None
 
 
+def _constant_value(name: str) -> Any:
+    for node in MODULE.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
+        ):
+            return ast.literal_eval(node.value)
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"Missing literal constant in flow_pipeline.py: {name}")
+
+
 def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
     nodes = []
     missing = []
@@ -57,6 +68,27 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
     dependencies = set()
     if any(name in {"generate_image_prompt", "generate_video_prompt"} for name in names):
         dependencies.add("apply_cast_none_no_people_guard")
+    if "apply_cast_none_no_people_guard" in names:
+        dependencies.update({
+            "scene_crowd_bg", "_scene_plan_parts", "_scene_plan_marker_value",
+            "_strip_scene_plan_metadata", "_scene_has_crowd_markers",
+            "normalize_location_scope", "infer_location_scope",
+            "normalize_shot_framing", "_scene_cast_mode",
+        })
+    if any(name in {
+        "references_for_scene", "location_reference_for_scene",
+        "resolve_location_for_scene", "apply_location_prompt_lock",
+    } for name in names):
+        dependencies.update({
+            "_animal_reference_species_family", "_should_attach_animal_reference",
+            "should_apply_location_lock", "scene_location_scope",
+            "normalize_location_scope", "infer_location_scope",
+            "_scene_plan_marker_value",
+        })
+    if "add_reference_usage_instruction" in names:
+        dependencies.update({
+            "scene_shot_framing", "normalize_shot_framing", "_scene_plan_marker_value",
+        })
     if any(name in {"get_thumbnail_hero_emotion_prompt", "get_thumbnail_dramatic_scene_prompt", "get_thumbnail_prompt_2"} for name in names):
         dependencies.add("_call_thumbnail_prompt_with_retries")
     for dependency in sorted(dependencies):
@@ -80,6 +112,12 @@ def _namespace(*names: str, **globals_: Any) -> dict[str, Any]:
         "copy": copy,
         "difflib": difflib,
     }
+    ns.update({
+        "LOCATION_SCOPE_VALUES": _constant_value("LOCATION_SCOPE_VALUES"),
+        "SHOT_FRAMING_VALUES": _constant_value("SHOT_FRAMING_VALUES"),
+        "SHOT_FRAMING_INSTRUCTIONS": _constant_value("SHOT_FRAMING_INSTRUCTIONS"),
+        "CHANNEL_THUMBNAIL_STYLE_PROFILES": _constant_value("CHANNEL_THUMBNAIL_STYLE_PROFILES"),
+    })
     nested_globals = globals_.pop("globals_", {})
     if isinstance(nested_globals, dict):
         ns.update(nested_globals)
@@ -155,8 +193,8 @@ def test_cast_none_environment_guard_does_not_invent_people():
 
     scene_plan = _function_source("generate_scene_plan")
     assert "mode == \"NONE\"" in scene_plan
-    assert "not _is_descriptive_environment_scene(current, character_bible)" in scene_plan
-    assert "mode = corrected_mode" in scene_plan
+    assert '_scene_requires_populated_humans(current, description, character_bible)' in scene_plan
+    assert 'mode = "SUPPORTING"' in scene_plan
 
 
 def test_secondary_character_reference_wins_over_protagonist_fallback():
@@ -279,6 +317,7 @@ def test_location_bible_limit_lock_and_sha8_reference_names():
             "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
             "ACTIVE_VISUAL_STYLE_ID": "realistic",
             "normalize_visual_style": lambda value: "realistic",
+            "_current_visual_style_id": lambda: "realistic",
             "safe_name": lambda value, fallback="x", max_length=80: re.sub(r"[^A-Za-z0-9_-]+", "_", value)[:max_length] or fallback,
             "call_text_api": lambda prompt: json.dumps(response, ensure_ascii=False),
             "_scene_subject_text": lambda value: str(value or ""),
@@ -504,7 +543,7 @@ def test_ctr_thumbnail_concepts_manifest_and_preview_reference_compatibility():
 
 def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
     required_markers = (
-        "FLOW_PARALLEL_WORKERS = 2",
+        "FLOW_PARALLEL_WORKERS = 4",
         "FLOW_FILE_DIALOG_LOCK",
         "PREVIEW_REF_",
         "setting_era_lock",
