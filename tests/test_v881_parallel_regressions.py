@@ -288,26 +288,35 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
         node for node in MODULE.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "FLOW_PARALLEL_WORKERS" for target in node.targets)
     )
-    assert isinstance(constant.value, ast.Constant) and constant.value.value == 2
+    assert isinstance(constant.value, ast.Constant) and constant.value.value == 4
     assert "parallel_workers: int | None = None" in SOURCE
     assert '"parallel_workers": parallel_workers' in SOURCE
     assert "parallel_workers, callouts_enabled" in SOURCE
     pool = _class("ParallelFlowWorkerPool")
     pool_text = ast.get_source_segment(SOURCE, pool) or ""
     assert "process_project" not in pool_text
-    assert 'run_worker("W1", "video")' in pool_text
-    assert 'run_worker("W2", "image")' in pool_text
+    assert "run_worker(worker_id, preference)" in pool_text
+    assert "assign_parallel_worker_preferences(" in pool_text
     assert "await generate_flow_with_failover(" in pool_text
     assert "queues = {\"video\": asyncio.Queue(), \"image\": asyncio.Queue()}" in pool_text
+    assert "stream_queue: asyncio.Queue | None = None" in pool_text
+    assert "stream_finished_event.is_set()" in pool_text
+    assert "queue_changed_event.wait()" in pool_text
+    assert "for queued_job in submitted_jobs" in pool_text
 
     build_intro = ast.get_source_segment(SOURCE, _function("build_intro")) or ""
     process_project = ast.get_source_segment(SOURCE, _function("process_project")) or ""
     assert "await parallel_pool.generate(intro_jobs)" in build_intro
-    assert "await parallel_pool.generate(parallel_jobs)" in process_project
+    assert "parallel_pool.generate(" in process_project
+    assert "stream_queue=parallel_stream_queue" in process_project
+    assert "expected_job_count=len(parallel_jobs) + len(candidate_image_indices)" in process_project
+    assert "async def _produce_parallel_image_jobs()" in process_project
+    assert "parallel_stream_queue.put(image_job)" in process_project
     assert "parallel_prefetched_images" in process_project
+    assert "with FLOW_IMAGE_GRID_MANIFEST_LOCK" in process_project
     assert "image_quality_issues(image_path, project_style)" in process_project
     assert "ThreadPoolExecutor(\n                max_workers=1, thread_name_prefix=\"MiDaS-Parallax\"" in process_project
-    assert "ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None" in SOURCE
+    assert "manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)" in SOURCE
 
 
 def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
