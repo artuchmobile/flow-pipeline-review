@@ -36,13 +36,13 @@ def _helpers_namespace(*names: str):
 
 
 
-def test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies():
+def test_clean_subprocess_import_with_local_gemini_keys_and_proxies():
     """Exercise import-time INFO logging with real temporary secret files."""
     with tempfile.TemporaryDirectory(prefix="v881-import-") as temp_dir:
         app_dir = Path(temp_dir)
         shutil.copy2(SOURCE_PATH, app_dir / "flow_pipeline.py")
-        groq_keys = app_dir / "groq_keys.txt"
-        groq_keys.write_text("test_groq_key_for_import_probe\n", encoding="utf-8")
+        gemini_keys = app_dir / "gemini_keys.txt"
+        gemini_keys.write_text("test_gemini_key_for_import_probe\n", encoding="utf-8")
         (app_dir / "gemini_proxies.txt").write_text(
             "127.0.0.1:8080\n", encoding="utf-8"
         )
@@ -72,13 +72,13 @@ sys.modules["adguard_rotator"] = adguard_module
 
 import flow_pipeline as pipeline
 
-assert pipeline.GROQ_API_KEYS == ["test_groq_key_for_import_probe"], pipeline.GROQ_API_KEYS
+assert pipeline.GEMINI_API_KEYS == ["test_gemini_key_for_import_probe"], pipeline.GEMINI_API_KEYS
 assert pipeline.GEMINI_PROXIES_LIST == ["http://127.0.0.1:8080"], pipeline.GEMINI_PROXIES_LIST
 
 # The filter must also be harmless if worker context is temporarily unavailable.
 del pipeline.FLOW_WORKER_CONTEXT
 pipeline.log.info("[Import Regression] log filter survived missing worker context")
-print("V88.1 clean subprocess import with Groq/proxy files: PASS")
+print("V88.1 clean subprocess import with Gemini key/proxy files: PASS")
 """
         env = os.environ.copy()
         env["GROQ_KEYS_FILE"] = str(groq_keys)
@@ -97,10 +97,10 @@ print("V88.1 clean subprocess import with Groq/proxy files: PASS")
         assert result.returncode == 0, (
             "Clean flow_pipeline import failed with temporary key/proxy files.\n" + output
         )
-        assert "[Groq Key Engine] Загружено API-ключей: 1" in output, output
+        assert "test_gemini_key_for_import_probe" not in output, "secret value leaked to import logs"
         assert "[Proxy Engine] ✅ Загружено прокси: 1" in output, output
         assert "[Import Regression] log filter survived missing worker context" in output, output
-        assert "V88.1 clean subprocess import with Groq/proxy files: PASS" in output, output
+        assert "V88.1 clean subprocess import with Gemini key/proxy files: PASS" in output, output
 
 
 def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
