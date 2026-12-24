@@ -565,7 +565,7 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
     assert not missing, f"V84-V88.1 mechanisms removed: {missing}"
     assert any(
         f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
-        for version in ("V88.10.2", "V88.10.3")
+        for version in ("V88.10.2", "V88.10.3", "V88.10.4")
     )
     assert "V88.2.1" in SOURCE
     assert "telegram_notification" not in SOURCE.casefold()
