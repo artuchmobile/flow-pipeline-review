@@ -31175,18 +31175,6 @@ async def process_project(
                 "[Character Reference] Контроль случайного скачивания включён для %s локальных эталонов.",
                 len(known_character_reference_images),
             )
-        parallax_available = initialize_parallax_backend()
-        if parallax_available:
-            parallax_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="MiDaS-Parallax"
-            )
-            parallax_lifecycle_active = True
-        active_render_version = (
-            PARALLAX_RENDER_VERSION if parallax_available
-            else PARALLAX_FALLBACK_RENDER_VERSION
-        )
-        scene_render_changed = False
-
         # One-scene look-ahead: generate the next missing scene prompt in a worker
         # thread while Flow is waiting for the current image (and, if needed, while
         # the current still is rendered). This does not generate images in parallel,
@@ -31604,6 +31592,18 @@ async def process_project(
                 "finalizes; scene rendering waits for the shared render/finalization lock.",
                 folder.name,
             )
+
+        parallax_available = initialize_parallax_backend()
+        if parallax_available:
+            parallax_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="MiDaS-Parallax"
+            )
+            parallax_lifecycle_active = True
+        active_render_version = (
+            PARALLAX_RENDER_VERSION if parallax_available
+            else PARALLAX_FALLBACK_RENDER_VERSION
+        )
+        scene_render_changed = False
 
         async def _finish_parallel_generation_before_fallback(reason: str) -> None:
             if parallel_generation_task is None:
