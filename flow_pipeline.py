@@ -155,7 +155,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-# Historical base marker: PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
+# Historical base marker: PIPELINE_VERSION = "2026-12-24-V88.9.1-LOW-LATENCY-STREAM-WINDOW"
 # Earlier validation baseline: PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
@@ -31480,6 +31480,15 @@ async def process_project(
                 mixed_grid_candidates: list[dict[str, Any]] = []
                 grid_sequence = 0
                 producer_aborted = False
+                # Start the first available Flow windows without waiting for a full 2x2
+                # grid. Later scenes still use compatible 2x2 batches when they fill
+                # within a bounded four-scene preparation window.
+                image_warmup_jobs_remaining = min(
+                    normalize_parallel_workers(FLOW_PARALLEL_WORKERS),
+                    len(candidate_image_indices),
+                )
+                grid_window_size = 4
+                prepared_in_grid_window = 0
                 image_order = {
                     str(f"scene-image:{scene_index}"): order
                     for order, scene_index in enumerate(image_batch_indices)
@@ -31547,8 +31556,54 @@ async def process_project(
                     )
                     await parallel_stream_queue.put(grid_job)
 
+                async def _flush_grid_window(reason: str) -> None:
+                    """Publish partial compatible buckets instead of holding them to project end."""
+                    mixed_grid_candidates: list[dict[str, Any]] = []
+                    flushed_single_count = 0
+                    for (cast_key, reference_key, location_scope), remainder in list(strict_grid_buckets.items()):
+                        pending_jobs = list(remainder)
+                        if not pending_jobs:
+                            continue
+                        if (
+                            str(cast_key).upper() == "NONE"
+                            and not reference_key
+                            and str(location_scope).upper() != "FLASHBACK"
+                        ):
+                            mixed_grid_candidates.extend(pending_jobs)
+                        else:
+                            for source_job in pending_jobs:
+                                await parallel_stream_queue.put(source_job)
+                            flushed_single_count += len(pending_jobs)
+                    strict_grid_buckets.clear()
+
+                    mixed_grid_candidates.sort(
+                        key=lambda item: image_order.get(str(item.get("key", "")), len(image_order))
+                    )
+                    complete_mixed_count = len(mixed_grid_candidates) // 4
+                    for batch_number in range(complete_mixed_count):
+                        group = mixed_grid_candidates[batch_number * 4:(batch_number + 1) * 4]
+                        await _enqueue_grid_group(group)
+                    mixed_remainder = mixed_grid_candidates[complete_mixed_count * 4:]
+                    for image_job in mixed_remainder:
+                        await parallel_stream_queue.put(image_job)
+                    flushed_single_count += len(mixed_remainder)
+
+                    if flushed_single_count:
+                        log.info(
+                            "[Streaming Flow] Окно подготовки закрыто (%s): %s неполных/несовместимых сцен "
+                            "отправлены как 1x1, не ожидая окончания всего проекта.",
+                            reason, flushed_single_count,
+                        )
+
+                log.info(
+                    "[Streaming Flow] Быстрый старт: первые %s image-сцен отправляются в W1..W4 "
+                    "сразу как 1x1; далее окно совместимых grid-групп — не более %s подготовленных сцен.",
+                    image_warmup_jobs_remaining, grid_window_size,
+                )
+
                 try:
                     for scene_index in candidate_image_indices:
+                        count_for_grid_window = False
                         scene_record = state.data["main_clips"][scene_index]
                         image_target = Path(str(scene_record.get("image_path") or (
                             state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
@@ -31726,6 +31781,23 @@ async def process_project(
                                     scene_index + 1, rejection_reason,
                                 )
                                 await parallel_stream_queue.put(image_job)
+                                if image_warmup_jobs_remaining > 0:
+                                    image_warmup_jobs_remaining -= 1
+                                else:
+                                    count_for_grid_window = True
+                                continue
+
+                            # Give the workers their first raw scenes immediately. The
+                            # producer continues preparing later prompts/references while
+                            # these independent 1x1 jobs are already running in Flow.
+                            if image_warmup_jobs_remaining > 0:
+                                log.info(
+                                    "[Streaming Flow] Scene %s: отправляю первую волну 1x1 "
+                                    "сразу после готовности prompt/references (%s warmup slots remain after this).",
+                                    scene_index + 1, image_warmup_jobs_remaining - 1,
+                                )
+                                await parallel_stream_queue.put(image_job)
+                                image_warmup_jobs_remaining -= 1
                                 continue
 
                             cast_key = str(
@@ -31744,6 +31816,7 @@ async def process_project(
                                 group = list(bucket)
                                 strict_grid_buckets[bucket_key] = []
                                 await _enqueue_grid_group(group)
+                            count_for_grid_window = True
 
                         except asyncio.CancelledError:
                             raise
@@ -31761,30 +31834,18 @@ async def process_project(
                                 "основной цикл выполнит штатный последовательный fallback: %s",
                                 scene_index + 1, str(scene_prepare_exc)[:260],
                             )
+                            if image_warmup_jobs_remaining <= 0:
+                                count_for_grid_window = True
+                        finally:
+                            if count_for_grid_window:
+                                prepared_in_grid_window += 1
+                                if prepared_in_grid_window >= grid_window_size:
+                                    await _flush_grid_window("bounded_window")
+                                    prepared_in_grid_window = 0
 
-                    # Match the original grid packer's two passes: strict compatible
-                    # buckets first; only their CAST=NONE/no-reference/non-flashback
-                    # leftovers may be pooled together into mixed-location grids.
-                    for (cast_key, reference_key, location_scope), remainder in strict_grid_buckets.items():
-                        for image_job in remainder:
-                            if (
-                                str(cast_key).upper() == "NONE"
-                                and not reference_key
-                                and str(location_scope).upper() != "FLASHBACK"
-                            ):
-                                mixed_grid_candidates.append(image_job)
-                            else:
-                                await parallel_stream_queue.put(image_job)
-
-                    mixed_grid_candidates.sort(
-                        key=lambda item: image_order.get(str(item.get("key", "")), len(image_order))
-                    )
-                    complete_mixed_count = len(mixed_grid_candidates) // 4
-                    for batch_number in range(complete_mixed_count):
-                        group = mixed_grid_candidates[batch_number * 4:(batch_number + 1) * 4]
-                        await _enqueue_grid_group(group)
-                    for image_job in mixed_grid_candidates[complete_mixed_count * 4:]:
-                        await parallel_stream_queue.put(image_job)
+                    # Flush the last partial window. No image prompt is held until the
+                    # full project producer finishes unless it belongs to a completed 2x2.
+                    await _flush_grid_window("producer_complete")
 
                 except asyncio.CancelledError:
                     producer_aborted = True
