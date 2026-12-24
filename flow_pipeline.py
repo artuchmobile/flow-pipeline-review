@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.8.1-STREAMING-NONBLOCKING-QA-RENDER"
+PIPELINE_VERSION = "2026-12-24-V88.8.2-STREAMING-CHECKPOINT-SAFE-REVIEWS"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -31179,6 +31179,23 @@ async def process_project(
         # the worker. A single look-ahead task avoids flooding Gemini or its key pool.
         prompt_prefetch_tasks: dict[int, asyncio.Task[str]] = {}
 
+        async def _review_scene_image_with_cache(
+                review_record: dict[str, Any], review_path: Path, *, context: str,
+                cache_field: str = "content_safety_review",
+        ) -> dict[str, Any]:
+            # review_image_with_cache mutates its record to persist the review cache.
+            # Run it against a shallow snapshot, then copy only the completed cache
+            # result back on the event-loop thread after the await.
+            review_snapshot = dict(review_record)
+            review_result = await asyncio.to_thread(
+                review_image_with_cache, review_snapshot, review_path,
+                context=context, cache_field=cache_field,
+            )
+            if cache_field in review_snapshot:
+                review_record[cache_field] = review_snapshot[cache_field]
+            return review_result
+
+
         async def _prefetch_scene_prompt(scene_index: int) -> str:
             upcoming = state.data["main_clips"][scene_index]
             upcoming_start = float(upcoming["start"])
@@ -31914,8 +31931,8 @@ async def process_project(
 
             # Content-safety review must happen before reusing an already-rendered scene.
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                safety_review = await asyncio.to_thread(
-                    review_image_with_cache, record, image_path, context=record.get("text", "")
+                safety_review = await _review_scene_image_with_cache(
+                    record, image_path, context=str(record.get("text", "") or "")
                 )
                 review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                 if review_decision == "PASS":
@@ -32262,9 +32279,9 @@ async def process_project(
                     generation_failure_reason = str(exc)
 
                 if not generation_failed and ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                    safety_review = await asyncio.to_thread(
-                    review_image_with_cache, record, image_path, context=record.get("text", "")
-                )
+                    safety_review = await _review_scene_image_with_cache(
+                        record, image_path, context=str(record.get("text", "") or "")
+                    )
                     review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                     if review_decision == "REJECT":
                         rejected_hash = safety_review.get("sha256", sha256_file(image_path))
@@ -32314,8 +32331,8 @@ async def process_project(
                                 f"Scene {idx + 1}: safe replacement image was not generated; stopping before publication"
                             )
                         generated_issues = image_quality_issues(image_path, project_style)
-                        second_review = await asyncio.to_thread(
-                            review_image_with_cache, record, image_path,
+                        second_review = await _review_scene_image_with_cache(
+                            record, image_path,
                             context="Safe replacement scene; non-graphic documentary framing",
                         )
                         second_decision = str(second_review.get("decision", "REVIEW")).upper().strip()
