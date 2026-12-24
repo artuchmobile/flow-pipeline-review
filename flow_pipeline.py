@@ -31647,6 +31647,9 @@ async def process_project(
                                 base_prompt, analysis.get("location_bible", {}),
                                 str(scene_record.get("text", "")), scene_prompt_plan,
                             )
+                            # Persist the same normalized base prompt the original
+                            # ordered scene loop stores before references are selected.
+                            scene_record["prompt"] = base_prompt
                             generation_prompt = make_full_color_edge_to_edge_prompt(
                                 base_prompt,
                                 saved_quality_issues if quality_retry_count > 0 else None,
