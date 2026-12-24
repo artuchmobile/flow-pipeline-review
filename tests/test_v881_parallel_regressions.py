@@ -134,6 +134,19 @@ def test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out():
     assert choose("image", pending, {"video"}) == "video"
 
 
+def test_worker_waits_for_future_streamed_media_after_video_quota_runs_out():
+    wait = _helpers_namespace("should_wait_for_parallel_profile")["should_wait_for_parallel_profile"]
+    # Video queue still has work, but every video-capable profile has reached 10/10.
+    # The producer is still preparing image jobs, so workers must not retire.
+    assert wait({"video"}, set(), False, stream_open=True)
+    # If the producer has closed and no eligible profile is merely leased, fallback is safe.
+    assert not wait({"video"}, set(), False, stream_open=False)
+    # An eligible profile leased by another worker still requires the existing retry wait.
+    assert wait({"video"}, set(), True, stream_open=False)
+    # Any currently selectable queue should be consumed rather than waited on.
+    assert not wait({"image"}, {"image"}, False, stream_open=True)
+
+
 def test_worker_download_directories_are_zero_based_and_separate():
     download_ns = _helpers_namespace("flow_worker_index", "get_flow_worker_download_dir")
     download_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
@@ -318,6 +331,10 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
     assert "stream_queue: asyncio.Queue | None = None" in pool_text
     assert "stream_finished_event.is_set()" in pool_text
     assert "queue_changed_event.wait()" in pool_text
+    assert "stream_open=stream_queue is not None and not stream_finished_event.is_set()" in pool_text
+    assert "pending_after_clear" in pool_text
+    assert "available_after_clear" in pool_text
+    assert "busy_after_clear" in pool_text
     assert "for queued_job in submitted_jobs" in pool_text
 
     build_intro = ast.get_source_segment(SOURCE, _function("build_intro")) or ""
@@ -392,6 +409,7 @@ def main():
     test_clean_subprocess_import_with_local_gemini_keys_and_proxies()
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
+    test_worker_waits_for_future_streamed_media_after_video_quota_runs_out()
     test_worker_download_directories_are_zero_based_and_separate()
     test_playwright_download_staging_isolated_per_worker()
     test_playwright_download_zero_byte_fallback_and_broken_part_cleanup()
