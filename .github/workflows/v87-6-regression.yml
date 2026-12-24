@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+      - chatgpt/v88-latest-33865-flow-recovery-2026-12-23
     paths:
       - flow_pipeline.py
       - tests/test_v87_2_regressions.py
