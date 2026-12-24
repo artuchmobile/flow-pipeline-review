@@ -258,7 +258,7 @@ def test_gui_defaults_and_stage4_signature_include_hardsub_setting():
     assert 'saved_settings.get("burn_subtitles", False)' in SOURCE
     assert '"burn_subtitles": burn_subtitles_enabled' in SOURCE
     assert "burn_subtitles=%s" in SOURCE
-    assert "V88.3.2-BURN-SUBTITLES-WIRING-FIX" in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-24-V88.10.2-' in SOURCE
 
 
 
