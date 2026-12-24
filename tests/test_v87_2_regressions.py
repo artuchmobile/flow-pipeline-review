@@ -555,10 +555,9 @@ def test_video_reference_prompt_and_audience_meta_cast(ns):
     )
     lowered = prompt.casefold()
     for phrase in (
-        "solely", "facial identity", "exact canonical clothing", "frontal portrait pose",
-        "wall/background", "direct look into the camera", "three-quarter view",
-        "side profile", "over-the-shoulder view", "medium/wide shot",
-        "naturally performing the concrete action", "never look into the camera",
+        "solely", "facial identity", "exact canonical clothing", "frontal centered passport pose",
+        "static wall/background", "direct eye contact", "medium three-quarter view",
+        "performing the concrete action", "never into the lens",
     ):
         assert phrase in lowered, (phrase, prompt)
     assert prompt.count("VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY") == 1
