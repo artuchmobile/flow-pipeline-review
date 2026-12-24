@@ -115,6 +115,9 @@ def load_helpers():
         "visual_style_description": lambda *args, **kwargs: "",
         "visual_style_rules": lambda *args, **kwargs: "",
         "normalize_visual_style": lambda value: "realistic",
+        # The isolated intro-mastering helper now reads the task-local style
+        # through this accessor; tests keep a deterministic realistic default.
+        "_current_visual_style_id": lambda: "realistic",
         "FPS": 30,
         "FLOW_CLIP_SECONDS": 8.0,
         "ENABLE_DYNAMIC_HOOK_PACING": True,
