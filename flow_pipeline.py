@@ -27691,8 +27691,8 @@ def normalize_intro_clip_duration(
 class ParallelFlowWorkerPool:
     """1..4 independent browser workers that prefetch raw media only.
 
-    Image QA, mastering, timeline ordering, final stitching, audio mix, covers,
-    and the single-threaded MiDaS render remain sequential in the main pipeline.
+    Workers stream raw-media results to the main scene loop. QA and mastering run
+    in timeline order as each scene becomes ready; MiDaS renders asynchronously.
     """
 
     def __init__(self, manager: FlowAccountManager, playwright):
@@ -31539,6 +31539,23 @@ async def process_project(
                     ),
                     name=f"flow-streaming-media-{folder.name}",
                 )
+
+                def _release_unfinished_parallel_waiters(completed_task: asyncio.Task) -> None:
+                    try:
+                        task_error = completed_task.exception()
+                    except asyncio.CancelledError:
+                        task_error = RuntimeError("parallel media task was cancelled")
+                    if task_error is None:
+                        return
+                    for waiting_key, waiting_event in parallel_job_events.items():
+                        if waiting_event.is_set():
+                            continue
+                        parallel_job_results[waiting_key] = {
+                            "ok": False, "error": str(task_error)[:500], "worker": "pool",
+                        }
+                        waiting_event.set()
+
+                parallel_generation_task.add_done_callback(_release_unfinished_parallel_waiters)
                 log.info(
                     "[Streaming Flow] W1..W4 продолжают генерацию в фоне; основной цикл не ждёт завершения всего пакета."
                 )
@@ -33483,7 +33500,6 @@ async def process_project(
         log.exception(e)
         return False
     finally:
-        if parallax_lifecycle_active:    finally:
         if parallel_generation_task is not None and not parallel_generation_task.done():
             parallel_generation_task.cancel()
             try:
