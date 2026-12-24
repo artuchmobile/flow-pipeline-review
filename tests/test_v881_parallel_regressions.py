@@ -366,7 +366,7 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
 
 
 def main():
-    test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies()
+    test_clean_subprocess_import_with_local_gemini_keys_and_proxies()
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
     test_worker_download_directories_are_zero_based_and_separate()
