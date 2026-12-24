@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.9.0-PROJECT-FINALIZATION-OVERLAP"
+PIPELINE_VERSION = "2026-12-24-V88.10.0-STREAMING-PROMPT-TO-FLOW"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -27718,13 +27718,18 @@ class ParallelFlowWorkerPool:
     async def generate(
             self, jobs: list[dict[str, Any]], *, grid_manifest_path: Path | None = None,
             visual_style_id: str | None = None, on_job_result: Any | None = None,
+            stream_queue: asyncio.Queue | None = None, expected_job_count: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         configured_worker_count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS)
-        if not jobs:
+        if not jobs and stream_queue is None:
             return {}
-        # Do not launch idle staggered Chrome workers when a small queue has fewer
-        # pending items (especially intro: start min(workers, missing_intro)).
-        worker_count = min(configured_worker_count, len(jobs))
+        # A live producer may deliver scene jobs after the workers have started.
+        # Size the pool from the known upper bound, while ordinary callers retain
+        # the previous min(workers, already queued jobs) behaviour.
+        worker_budget = max(len(jobs), max(0, int(expected_job_count or 0)))
+        if worker_budget <= 0:
+            return {}
+        worker_count = min(configured_worker_count, worker_budget)
         worker_ids = flow_parallel_worker_ids(worker_count)
         # The sequential manager may have left one browser open during prompt/reference
         # preparation. Close only that controller before workers acquire exclusive leases.
@@ -27739,6 +27744,9 @@ class ParallelFlowWorkerPool:
         queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
         results: dict[str, dict[str, Any]] = {}
         published_job_keys: set[str] = set()
+        submitted_jobs: list[dict[str, Any]] = list(jobs)
+        queue_changed_event = asyncio.Event()
+        stream_finished_event = asyncio.Event()
 
         def publish_job_result(job_key: str, result: dict[str, Any]) -> None:
             key = str(job_key)
@@ -27793,12 +27801,56 @@ class ParallelFlowWorkerPool:
             item["key"] = job_key
             queues[kind].put_nowait(item)
 
+        stream_feed_task: asyncio.Task | None = None
+        if stream_queue is not None:
+            async def _feed_stream_jobs() -> None:
+                try:
+                    while True:
+                        incoming = await stream_queue.get()
+                        try:
+                            if incoming is None:
+                                break
+                            if not isinstance(incoming, dict):
+                                log.warning("[Parallel Flow] Игнорирую некорректное потоковое задание: %s", type(incoming).__name__)
+                                continue
+                            kind = str(incoming.get("kind", "")).casefold()
+                            job_key = str(incoming.get("key") or f"{kind}:stream:{len(submitted_jobs)}")
+                            if kind not in queues:
+                                publish_job_result(job_key, {
+                                    "ok": False, "worker": "pool", "kind": kind,
+                                    "error": f"unsupported_parallel_flow_job_kind:{kind}",
+                                })
+                                continue
+                            item = dict(incoming)
+                            item["key"] = job_key
+                            submitted_jobs.append(item)
+                            queues[kind].put_nowait(item)
+                            queue_changed_event.set()
+                        finally:
+                            stream_queue.task_done()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as stream_exc:
+                    log.exception("[Parallel Flow] Потоковая очередь завершилась с ошибкой: %s", stream_exc)
+                finally:
+                    stream_finished_event.set()
+                    queue_changed_event.set()
+
+            stream_feed_task = asyncio.create_task(
+                _feed_stream_jobs(), name="flow-stream-job-feeder",
+            )
+
         # Be defensive if a caller changes the setting after pool construction.
         for worker_id in worker_ids:
             if worker_id not in self.worker_managers:
                 self.worker_managers[worker_id] = self.root_manager.clone_for_worker(worker_id)
+        anticipated_video_jobs = queues["video"].qsize()
+        anticipated_image_jobs = (
+            max(0, worker_budget - anticipated_video_jobs)
+            if stream_queue is not None else queues["image"].qsize()
+        )
         preferences = assign_parallel_worker_preferences(
-            queues["video"].qsize(), queues["image"].qsize(), worker_count,
+            anticipated_video_jobs, anticipated_image_jobs, worker_count,
         )
         worker_span = "..".join((worker_ids[0], worker_ids[-1]))
         log.info(
@@ -27819,7 +27871,9 @@ class ParallelFlowWorkerPool:
             fallback_jobs = make_flow_grid_fallback_jobs(grid_record, original_by_key, reason=reason)
             for fallback_job in fallback_jobs:
                 queues["image"].put_nowait(fallback_job)
+                submitted_jobs.append(fallback_job)
             if fallback_jobs:
+                queue_changed_event.set()
                 log.warning(
                     "[Image Grid 2x2] Fallback 1x1 for %s scene(s) from %s: reason=%s; queued inside active W1..W4 pool.",
                     len(fallback_jobs), job.get("grid_id", "grid"), str(reason)[:180],
@@ -27842,7 +27896,15 @@ class ParallelFlowWorkerPool:
                 while True:
                     pending_kinds = {kind for kind, queue in queues.items() if not queue.empty()}
                     if not pending_kinds:
-                        break
+                        if stream_queue is None or stream_finished_event.is_set():
+                            break
+                        # Wait for the producer without polling. Clear then re-check
+                        # synchronously to avoid losing an enqueue notification.
+                        queue_changed_event.clear()
+                        if any(not queue.empty() for queue in queues.values()) or stream_finished_event.is_set():
+                            continue
+                        await queue_changed_event.wait()
+                        continue
                     available_kinds = {
                         kind for kind in pending_kinds
                         if worker_manager.worker_has_selectable_profile(kind)
@@ -27981,10 +28043,17 @@ class ParallelFlowWorkerPool:
                     worker_manager.release_profile_lease(profile)
                 FLOW_WORKER_CONTEXT.reset(context_token)
 
-        worker_outcomes = await asyncio.gather(*(
-            run_worker(worker_id, preference)
-            for worker_id, preference in zip(worker_ids, preferences)
-        ), return_exceptions=True)
+        try:
+            worker_outcomes = await asyncio.gather(*(
+                run_worker(worker_id, preference)
+                for worker_id, preference in zip(worker_ids, preferences)
+            ), return_exceptions=True)
+            if stream_feed_task is not None:
+                await stream_feed_task
+        finally:
+            if stream_feed_task is not None and not stream_feed_task.done():
+                stream_feed_task.cancel()
+                await asyncio.gather(stream_feed_task, return_exceptions=True)
         for worker_id, outcome in zip(worker_ids, worker_outcomes):
             if isinstance(outcome, BaseException):
                 log.error(
@@ -28020,7 +28089,7 @@ class ParallelFlowWorkerPool:
 
         # Grid source keys are not queue items themselves. Resolve any that were
         # not reported because of an unexpected worker exit or malformed manifest.
-        for queued_job in jobs:
+        for queued_job in submitted_jobs:
             if queued_job.get("is_grid_job"):
                 for source_job in queued_job.get("grid_source_jobs", []) or []:
                     source_key = str(source_job.get("key", "") or "")
@@ -30395,6 +30464,7 @@ async def process_project(
     parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
     parallax_render_temp_paths: set[Path] = set()
     parallel_generation_task: asyncio.Task | None = None
+    parallel_prompt_producer_task: asyncio.Task | None = None
 
     try:
         # 1. Audio
@@ -31280,7 +31350,25 @@ async def process_project(
         parallel_pool = getattr(manager, "parallel_worker_pool", None)
         if parallel_pool is not None:
             parallel_jobs: list[dict[str, Any]] = []
-            parallel_image_jobs: list[dict[str, Any]] = []
+            grid_manifest_path = state.work_dir / "grid_manifest.json"
+            image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
+            candidate_image_indices: list[int] = []
+
+            # Register all expected image waiters up front. The producer will prepare
+            # each prompt/reference set in order and publish its raw job immediately.
+            for scene_index in image_batch_indices:
+                scene_record = state.data["main_clips"][scene_index]
+                image_target = Path(str(scene_record.get("image_path") or (
+                    state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
+                )))
+                if scene_record.get("flow_policy_exhausted"):
+                    continue
+                needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
+                if is_valid_image(image_target) and not needs_image_regeneration:
+                    continue
+                candidate_image_indices.append(scene_index)
+                parallel_job_events[f"scene-image:{scene_index}"] = asyncio.Event()
+
             # Prepare only missing raw video files. Mastering remains in the existing
             # sequential video branch, after these source files have been downloaded.
             for scene_index in video_batch_indices:
@@ -31384,167 +31472,330 @@ async def process_project(
                     "prompt": video_prompt, "target_file": raw_video_target,
                     "reference_images": video_references, "setting_era_lock": setting_era_lock,
                 })
+                parallel_job_events[f"scene-video:{scene_index}"] = asyncio.Event()
 
-            # Prepare prompts and references serially, then let W1..W4 generate every
-            # missing/stale JPG, including QA retries already recorded in the checkpoint.
-            # QA validation and any further retry remain in the main scene loop.
-            for scene_index in image_batch_indices:
-                scene_record = state.data["main_clips"][scene_index]
-                image_target = Path(str(scene_record.get("image_path") or (
-                    state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
-                )))
-                needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
-                quality_retry_count = max(0, int(scene_record.get("quality_retry_count", 0) or 0))
-                saved_quality_issues_raw = scene_record.get("quality_issues", [])
-                saved_quality_issues = (
-                    [str(item).strip() for item in saved_quality_issues_raw if str(item).strip()]
-                    if isinstance(saved_quality_issues_raw, list) else []
-                )
-                if scene_record.get("flow_policy_exhausted"):
-                    # Policy-exhausted scenes use a dedicated no-people/no-reference cutaway
-                    # path below. Do not route them through the ordinary cast-aware prefetch.
-                    continue
-                if is_valid_image(image_target) and not needs_image_regeneration:
-                    continue
-                if quality_retry_count > 0:
+
+            async def _produce_parallel_image_jobs() -> None:
+                strict_grid_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                mixed_grid_candidates: list[dict[str, Any]] = []
+                grid_sequence = 0
+                producer_aborted = False
+                image_order = {
+                    str(f"scene-image:{scene_index}"): order
+                    for order, scene_index in enumerate(image_batch_indices)
+                }
+
+                async def _enqueue_grid_group(group: list[dict[str, Any]]) -> None:
+                    nonlocal grid_sequence
+                    grid_sequence += 1
+                    batch_work_dir = (
+                        state.work_dir / "_stream_grid_batches" / f"batch_{grid_sequence:04d}"
+                    )
+                    grid_jobs, _, _ = build_flow_image_grid_batches(
+                        group, batch_work_dir, enabled=True, visual_style_id=project_style,
+                    )
+                    if len(grid_jobs) != 1:
+                        # Defensive degradation: if the strict four-scene packer
+                        # refuses a batch, keep the same scenes as separate 1x1 jobs.
+                        for source_job in group:
+                            await parallel_stream_queue.put(source_job)
+                        return
+
+                    grid_job = grid_jobs[0]
+                    grid_id = f"stream_grid_{grid_sequence:04d}"
+                    raw_grid_path = state.work_dir / f"{grid_id}_raw.jpg"
+                    raw_grid_path.unlink(missing_ok=True)
+                    grid_record = grid_job.get("grid_manifest_record")
+                    if not isinstance(grid_record, dict):
+                        for source_job in group:
+                            await parallel_stream_queue.put(source_job)
+                        return
+
+                    grid_record["grid_id"] = grid_id
+                    grid_record["raw_grid_path"] = str(raw_grid_path)
+                    grid_job["key"] = f"image-grid:{grid_id}"
+                    grid_job["grid_id"] = grid_id
+                    grid_job["target_file"] = raw_grid_path
+                    grid_job["grid_manifest_record"] = copy.deepcopy(grid_record)
+                    grid_job["grid_slots"] = grid_record.get("slots", {})
+                    image_grid_manifest["grids"].append(copy.deepcopy(grid_record))
+                    atomic_write_json(grid_manifest_path, image_grid_manifest)
                     log.info(
-                        "[Parallel Flow] Scene %s queued for QA regeneration in W1..W4 "
-                        "(retry=%s/%s; issues=%s).",
-                        scene_index + 1, quality_retry_count, IMAGE_QUALITY_RETRIES,
-                        "; ".join(saved_quality_issues) if saved_quality_issues else "checkpoint retry",
+                        "[Streaming Flow] Подготовлена совместимая grid-группа %s: сцены %s; "
+                        "отправляю её в свободный W1..W4.",
+                        grid_id, ",".join(str(int(item.get("scene_index", -1)) + 1) for item in group),
                     )
-                scene_prompt_plan = (
-                    state.data.get("scene_plan", [""])[scene_index]
-                    if scene_index < len(state.data.get("scene_plan", [])) else ""
-                )
-                saved_prompt = str(scene_record.get("prompt", "") or "")
-                saved_prompt_lower = saved_prompt.casefold()
-                if any(marker in saved_prompt_lower for marker in (
-                    "video shot", "camera movement", "continuous realistic motion", "controlled camera movement"
-                )):
-                    scene_record["prompt"] = ""
-                else:
-                    cleaned_prompt = strip_character_identity_lock_sections(saved_prompt)
-                    if cleaned_prompt != saved_prompt:
-                        scene_record["prompt"] = cleaned_prompt
-                if not str(scene_record.get("prompt", "") or "").strip():
-                    scene_start = float(scene_record["start"])
-                    scene_end = float(scene_record["end"])
-                    before_text = get_text_for_timeslot(segments, max(0, scene_start - 40), scene_start)
-                    after_text = get_text_for_timeslot(segments, scene_end, min(audio_duration, scene_end + 40))
-                    scene_record["prompt"] = await asyncio.to_thread(
-                        generate_image_prompt,
-                        scene_index, str(scene_record.get("text", "")), before_text, after_text,
-                        scene_prompt_plan, chars, ctx,
-                        target_lang=project_lang, setting_era_lock=setting_era_lock,
-                        location_bible=analysis.get("location_bible", {}),
-                        character_bible=analysis.get("character_bible", {}),
+                    await parallel_stream_queue.put(grid_job)
+
+                try:
+                    for scene_index in candidate_image_indices:
+                        scene_record = state.data["main_clips"][scene_index]
+                        image_target = Path(str(scene_record.get("image_path") or (
+                            state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
+                        )))
+                        try:
+                            needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
+                            quality_retry_count = max(
+                                0, int(scene_record.get("quality_retry_count", 0) or 0)
+                            )
+                            saved_quality_issues_raw = scene_record.get("quality_issues", [])
+                            saved_quality_issues = (
+                                [str(item).strip() for item in saved_quality_issues_raw if str(item).strip()]
+                                if isinstance(saved_quality_issues_raw, list) else []
+                            )
+                            if scene_record.get("flow_policy_exhausted"):
+                                result_key = f"scene-image:{scene_index}"
+                                parallel_job_results[result_key] = {
+                                    "ok": False, "worker": "producer",
+                                    "error": "flow_policy_exhausted_uses_dedicated_cutaway_path",
+                                }
+                                parallel_job_events[result_key].set()
+                                continue
+                            if is_valid_image(image_target) and not needs_image_regeneration:
+                                result_key = f"scene-image:{scene_index}"
+                                parallel_job_results[result_key] = {
+                                    "ok": True, "path": str(image_target),
+                                    "worker": "cache", "kind": "image",
+                                }
+                                parallel_job_events[result_key].set()
+                                continue
+
+                            if quality_retry_count > 0:
+                                log.info(
+                                    "[Parallel Flow] Scene %s queued for QA regeneration in W1..W4 "
+                                    "(retry=%s/%s; issues=%s).",
+                                    scene_index + 1, quality_retry_count, IMAGE_QUALITY_RETRIES,
+                                    "; ".join(saved_quality_issues) if saved_quality_issues else "checkpoint retry",
+                                )
+                            scene_prompt_plan = (
+                                state.data.get("scene_plan", [""])[scene_index]
+                                if scene_index < len(state.data.get("scene_plan", [])) else ""
+                            )
+                            saved_prompt = str(scene_record.get("prompt", "") or "")
+                            saved_prompt_lower = saved_prompt.casefold()
+                            if any(marker in saved_prompt_lower for marker in (
+                                "video shot", "camera movement", "continuous realistic motion",
+                                "controlled camera movement",
+                            )):
+                                scene_record["prompt"] = ""
+                            else:
+                                cleaned_prompt = strip_character_identity_lock_sections(saved_prompt)
+                                if cleaned_prompt != saved_prompt:
+                                    scene_record["prompt"] = cleaned_prompt
+                            if not str(scene_record.get("prompt", "") or "").strip():
+                                scene_start = float(scene_record["start"])
+                                scene_end = float(scene_record["end"])
+                                before_text = get_text_for_timeslot(
+                                    segments, max(0, scene_start - 40), scene_start
+                                )
+                                after_text = get_text_for_timeslot(
+                                    segments, scene_end, min(audio_duration, scene_end + 40)
+                                )
+                                scene_record["prompt"] = await asyncio.to_thread(
+                                    generate_image_prompt,
+                                    scene_index, str(scene_record.get("text", "")),
+                                    before_text, after_text, scene_prompt_plan, chars, ctx,
+                                    target_lang=project_lang, setting_era_lock=setting_era_lock,
+                                    location_bible=analysis.get("location_bible", {}),
+                                    character_bible=analysis.get("character_bible", {}),
+                                )
+                                state.save()
+
+                            base_prompt = apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    apply_youtube_content_safety_rules(
+                                        str(scene_record["prompt"]), "image"
+                                    ),
+                                    str(scene_record.get("text", "")),
+                                ),
+                                ctx, str(scene_record.get("text", "")),
+                            )
+                            base_prompt = apply_location_prompt_lock(
+                                base_prompt, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            base_prompt = apply_story_world_continuity_anchor(
+                                base_prompt, ctx, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            generation_prompt = make_full_color_edge_to_edge_prompt(
+                                base_prompt,
+                                saved_quality_issues if quality_retry_count > 0 else None,
+                            )
+                            generation_prompt = apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    generation_prompt, str(scene_record.get("text", ""))
+                                ),
+                                ctx, str(scene_record.get("text", "")),
+                            )
+                            generation_prompt = apply_location_prompt_lock(
+                                generation_prompt, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            generation_prompt = apply_story_world_continuity_anchor(
+                                generation_prompt, ctx, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            cast_mode = _scene_cast_mode(scene_prompt_plan)
+                            protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
+                                str(scene_record.get("text", "")), cast_mode,
+                                analysis.get("character_bible", {}),
+                            )
+                            if protagonist_exclusion:
+                                generation_prompt = (
+                                    generation_prompt.rstrip() + "\n\n" + protagonist_exclusion
+                                ).strip()
+                            scene_references = references_for_scene(
+                                analysis.get("character_bible", {}),
+                                f"CAST={cast_mode}" if cast_mode else "",
+                                scene_record.get("prompt", ""),
+                                location_bible=analysis.get("location_bible", {}),
+                                scene_index=scene_index,
+                                scene_narration=str(scene_record.get("text", "")),
+                                scene_description="\n".join((
+                                    str(scene_record.get("scene_description", "") or scene_prompt_plan),
+                                    str(scene_record.get("prompt", "") or ""),
+                                )),
+                            )
+                            if cast_mode == "NONE":
+                                # CAST=NONE may still carry an animal-companion or location-only
+                                # etalon. Preserve its reference semantics and no-people guard.
+                                if scene_references:
+                                    generation_prompt = add_reference_usage_instruction(
+                                        generation_prompt, analysis.get("character_bible", {}),
+                                        scene_references,
+                                        shot_framing=scene_shot_framing(scene_prompt_plan),
+                                    )
+                                generation_prompt = apply_cast_none_no_people_guard(
+                                    generation_prompt, scene_prompt_plan,
+                                    str(scene_record.get("text", "")),
+                                )
+                                generation_prompt = _apply_populated_humans_prompt(
+                                    generation_prompt, str(scene_record.get("text", "")),
+                                    scene_prompt_plan, analysis.get("character_bible", {}),
+                                )
+                            else:
+                                generation_prompt = add_reference_usage_instruction(
+                                    generation_prompt, analysis.get("character_bible", {}),
+                                    scene_references,
+                                    shot_framing=scene_shot_framing(scene_prompt_plan),
+                                )
+                            generation_prompt = apply_scene_shot_framing_prompt(
+                                generation_prompt, scene_prompt_plan,
+                                reference_attached=bool(scene_references) and cast_mode != "NONE",
+                            )
+                            image_job = {
+                                "key": f"scene-image:{scene_index}", "kind": "image",
+                                "prompt": generation_prompt, "target_file": image_target,
+                                "reference_images": scene_references,
+                                "setting_era_lock": setting_era_lock,
+                                "scene_index": scene_index,
+                                "scene_text": str(scene_record.get("text", "") or ""),
+                                "scene_plan": str(scene_prompt_plan or ""),
+                                "scene_description": str(scene_record.get("scene_description", "") or ""),
+                                "cast_mode": cast_mode,
+                                "media_type": str(scene_record.get("media_type", "image")),
+                                "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
+                                "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
+                                "quality_retry_count": quality_retry_count,
+                                "quality_issues": list(saved_quality_issues),
+                            }
+
+                            if not ENABLE_IMAGE_GRID_2X2:
+                                await parallel_stream_queue.put(image_job)
+                                continue
+                            rejection_reason = _flow_image_grid_job_rejection_reason(image_job)
+                            if rejection_reason:
+                                log.info(
+                                    "[Streaming Flow] Scene %s отправляется как отдельное 1x1-задание (%s).",
+                                    scene_index + 1, rejection_reason,
+                                )
+                                await parallel_stream_queue.put(image_job)
+                                continue
+
+                            cast_key = str(
+                                image_job.get("cast_mode")
+                                or _scene_cast_mode(str(image_job.get("scene_plan", "")))
+                                or "NONE"
+                            ).upper()
+                            reference_key = _flow_grid_reference_key(
+                                image_job.get("reference_images", [])
+                            )
+                            location_scope = _flow_grid_job_location_scope(image_job)
+                            bucket_key = (cast_key, reference_key, location_scope)
+                            bucket = strict_grid_buckets.setdefault(bucket_key, [])
+                            bucket.append(image_job)
+                            if len(bucket) == 4:
+                                group = list(bucket)
+                                strict_grid_buckets[bucket_key] = []
+                                await _enqueue_grid_group(group)
+
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as scene_prepare_exc:
+                            result_key = f"scene-image:{scene_index}"
+                            parallel_job_results[result_key] = {
+                                "ok": False, "worker": "producer",
+                                "error": f"prompt_or_reference_preparation_failed: {str(scene_prepare_exc)[:420]}",
+                            }
+                            ready_event = parallel_job_events.get(result_key)
+                            if ready_event is not None:
+                                ready_event.set()
+                            log.warning(
+                                "[Streaming Flow] Scene %s: промпт/references не подготовлены; "
+                                "основной цикл выполнит штатный последовательный fallback: %s",
+                                scene_index + 1, str(scene_prepare_exc)[:260],
+                            )
+
+                    # Match the original grid packer's two passes: strict compatible
+                    # buckets first; only their CAST=NONE/no-reference/non-flashback
+                    # leftovers may be pooled together into mixed-location grids.
+                    for (cast_key, reference_key, location_scope), remainder in strict_grid_buckets.items():
+                        for image_job in remainder:
+                            if (
+                                str(cast_key).upper() == "NONE"
+                                and not reference_key
+                                and str(location_scope).upper() != "FLASHBACK"
+                            ):
+                                mixed_grid_candidates.append(image_job)
+                            else:
+                                await parallel_stream_queue.put(image_job)
+
+                    mixed_grid_candidates.sort(
+                        key=lambda item: image_order.get(str(item.get("key", "")), len(image_order))
                     )
-                    state.save()
-                base_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(
-                        apply_youtube_content_safety_rules(str(scene_record["prompt"]), "image"),
-                        str(scene_record.get("text", "")),
-                    ), ctx, str(scene_record.get("text", "")),
-                )
-                base_prompt = apply_location_prompt_lock(
-                    base_prompt, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                base_prompt = apply_story_world_continuity_anchor(
-                    base_prompt, ctx, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                generation_prompt = make_full_color_edge_to_edge_prompt(
-                    base_prompt, saved_quality_issues if quality_retry_count > 0 else None,
-                )
-                generation_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(generation_prompt, str(scene_record.get("text", ""))),
-                    ctx, str(scene_record.get("text", "")),
-                )
-                generation_prompt = apply_location_prompt_lock(
-                    generation_prompt, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                generation_prompt = apply_story_world_continuity_anchor(
-                    generation_prompt, ctx, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                cast_mode = _scene_cast_mode(scene_prompt_plan)
-                protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
-                    str(scene_record.get("text", "")), cast_mode, analysis.get("character_bible", {}),
-                )
-                if protagonist_exclusion:
-                    generation_prompt = (generation_prompt.rstrip() + "\n\n" + protagonist_exclusion).strip()
-                scene_references = references_for_scene(
-                    analysis.get("character_bible", {}),
-                    f"CAST={cast_mode}" if cast_mode else "",
-                    scene_record.get("prompt", ""),
-                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
-                    scene_narration=str(scene_record.get("text", "")),
-                    scene_description="\n".join((str(scene_record.get("scene_description", "") or scene_prompt_plan), str(scene_record.get("prompt", "") or ""))),
-                )
-                if cast_mode == "NONE":
-                    # CAST=NONE may still carry an animal-companion or location-only etalon.
-                    # Apply the matching reference semantics without weakening the no-people rule.
-                    if scene_references:
-                        generation_prompt = add_reference_usage_instruction(
-                            generation_prompt, analysis.get("character_bible", {}), scene_references,
-                            shot_framing=scene_shot_framing(scene_prompt_plan),
-                        )
-                    generation_prompt = apply_cast_none_no_people_guard(
-                        generation_prompt, scene_prompt_plan, str(scene_record.get("text", "")),
+                    complete_mixed_count = len(mixed_grid_candidates) // 4
+                    for batch_number in range(complete_mixed_count):
+                        group = mixed_grid_candidates[batch_number * 4:(batch_number + 1) * 4]
+                        await _enqueue_grid_group(group)
+                    for image_job in mixed_grid_candidates[complete_mixed_count * 4:]:
+                        await parallel_stream_queue.put(image_job)
+
+                except asyncio.CancelledError:
+                    producer_aborted = True
+                    raise
+                except Exception as producer_exc:
+                    producer_aborted = True
+                    log.exception(
+                        "[Streaming Flow] Ошибка производителя промптов проекта %s: %s",
+                        folder.name, producer_exc,
                     )
-                    generation_prompt = _apply_populated_humans_prompt(
-                        generation_prompt, str(scene_record.get("text", "")), scene_prompt_plan, analysis.get("character_bible", {}),
-                    )
-                else:
-                    generation_prompt = add_reference_usage_instruction(
-                        generation_prompt, analysis.get("character_bible", {}), scene_references,
-                        shot_framing=scene_shot_framing(scene_prompt_plan),
-                    )
-                generation_prompt = apply_scene_shot_framing_prompt(
-                    generation_prompt, scene_prompt_plan, reference_attached=bool(scene_references) and cast_mode != "NONE",
-                )
-                parallel_image_jobs.append({
-                    "key": f"scene-image:{scene_index}", "kind": "image",
-                    "prompt": generation_prompt, "target_file": image_target,
-                    "reference_images": scene_references, "setting_era_lock": setting_era_lock,
-                    "scene_index": scene_index, "scene_text": str(scene_record.get("text", "") or ""),
-                    "scene_plan": str(scene_prompt_plan or ""),
-                    "scene_description": str(scene_record.get("scene_description", "") or ""),
-                    "cast_mode": cast_mode, "media_type": str(scene_record.get("media_type", "image")),
-                    "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
-                    "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
-                    "quality_retry_count": quality_retry_count,
-                    "quality_issues": list(saved_quality_issues),
-                })
-            grid_jobs: list[dict[str, Any]] = []
-            image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
-            grid_manifest_path = state.work_dir / "grid_manifest.json"
-            original_image_jobs_by_key = {str(job["key"]): dict(job) for job in parallel_image_jobs}
-            if parallel_image_jobs:
-                grid_jobs, standalone_image_jobs, image_grid_manifest = build_flow_image_grid_batches(
-                    parallel_image_jobs, state.work_dir, enabled=bool(ENABLE_IMAGE_GRID_2X2),
-                    visual_style_id=project_style,
-                )
-                parallel_jobs.extend(grid_jobs)
-                parallel_jobs.extend(standalone_image_jobs)
-            if parallel_jobs:
-                log.info(
-                    "[Streaming Flow] Запускаю %s raw-заданий (%s grid 2x2 + %s обычных JPG/видео) в фоне; "
-                    "QA и обработка каждой сцены начнутся сразу после готовности её файла.",
-                    len(parallel_jobs), len(grid_jobs), len(standalone_image_jobs) if parallel_image_jobs else 0,
-                )
-                for job in parallel_image_jobs:
-                    job_key = str(job.get("key", "") or "")
-                    if job_key:
-                        parallel_job_events[job_key] = asyncio.Event()
-                for job in parallel_jobs:
-                    if str(job.get("kind", "")).casefold() == "video":
-                        job_key = str(job.get("key", "") or "")
-                        if job_key:
-                            parallel_job_events[job_key] = asyncio.Event()
+                finally:
+                    if producer_aborted:
+                        for scene_index in candidate_image_indices:
+                            result_key = f"scene-image:{scene_index}"
+                            ready_event = parallel_job_events.get(result_key)
+                            if ready_event is not None and not ready_event.is_set():
+                                parallel_job_results[result_key] = {
+                                    "ok": False, "worker": "producer",
+                                    "error": "image_prompt_producer_interrupted",
+                                }
+                                ready_event.set()
+                    parallel_stream_queue.put_nowait(None)
+
+            if parallel_jobs or candidate_image_indices:
+                parallel_stream_queue: asyncio.Queue = asyncio.Queue()
+                atomic_write_json(grid_manifest_path, image_grid_manifest)
 
                 def _on_parallel_job_result(job_key: str, result: dict[str, Any]) -> None:
                     key = str(job_key)
@@ -31557,6 +31808,8 @@ async def process_project(
                     parallel_pool.generate(
                         parallel_jobs, grid_manifest_path=grid_manifest_path,
                         visual_style_id=project_style, on_job_result=_on_parallel_job_result,
+                        stream_queue=parallel_stream_queue,
+                        expected_job_count=len(parallel_jobs) + len(candidate_image_indices),
                     ),
                     name=f"flow-streaming-media-{folder.name}",
                 )
@@ -31577,8 +31830,15 @@ async def process_project(
                         waiting_event.set()
 
                 parallel_generation_task.add_done_callback(_release_unfinished_parallel_waiters)
+                parallel_prompt_producer_task = asyncio.create_task(
+                    _produce_parallel_image_jobs(),
+                    name=f"flow-scene-prompt-producer-{folder.name}",
+                )
                 log.info(
-                    "[Streaming Flow] W1..W4 продолжают генерацию в фоне; основной цикл не ждёт завершения всего пакета."
+                    "[Streaming Flow] Потоковая подготовка включена: %s видео-заданий переданы сразу, "
+                    "%s image-сцен будут отправляться в W1..W4 по мере готовности промптов; "
+                    "QA/рендер остаются в исходном порядке сцен.",
+                    len(parallel_jobs), len(candidate_image_indices),
                 )
 
         # When a previous project is assembling its final delivery, let this project
@@ -32104,7 +32364,7 @@ async def process_project(
                 candidate for candidate in generation_order[generation_position:]
                 if str(state.data["main_clips"][candidate].get("media_type", "image")).casefold() == "image"
             ), None)
-            if next_idx is not None and next_idx not in prompt_prefetch_tasks:
+            if parallel_prompt_producer_task is None and next_idx is not None and next_idx not in prompt_prefetch_tasks:
                 next_record = state.data["main_clips"][next_idx]
                 next_saved_prompt = str(next_record.get("prompt", "") or "").strip()
                 next_lower = next_saved_prompt.casefold()
@@ -33569,6 +33829,17 @@ async def process_project(
         log.exception(e)
         return False
     finally:
+        if parallel_prompt_producer_task is not None and not parallel_prompt_producer_task.done():
+            parallel_prompt_producer_task.cancel()
+            try:
+                await parallel_prompt_producer_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as producer_cleanup_exc:
+                log.warning(
+                    "[Streaming Flow] Ошибка закрытия производителя промптов: %s",
+                    str(producer_cleanup_exc)[:240],
+                )
         if parallel_generation_task is not None and not parallel_generation_task.done():
             parallel_generation_task.cancel()
             try:
