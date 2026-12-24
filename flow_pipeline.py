@@ -31828,6 +31828,8 @@ async def process_project(
                             "ok": False, "error": str(task_error)[:500], "worker": "pool",
                         }
                         waiting_event.set()
+                    if parallel_prompt_producer_task is not None and not parallel_prompt_producer_task.done():
+                        parallel_prompt_producer_task.cancel()
 
                 parallel_generation_task.add_done_callback(_release_unfinished_parallel_waiters)
                 parallel_prompt_producer_task = asyncio.create_task(
@@ -32364,7 +32366,7 @@ async def process_project(
                 candidate for candidate in generation_order[generation_position:]
                 if str(state.data["main_clips"][candidate].get("media_type", "image")).casefold() == "image"
             ), None)
-            if parallel_prompt_producer_task is None and next_idx is not None and next_idx not in prompt_prefetch_tasks:
+            if (parallel_prompt_producer_task is None or parallel_prompt_producer_task.done()) and next_idx is not None and next_idx not in prompt_prefetch_tasks:
                 next_record = state.data["main_clips"][next_idx]
                 next_saved_prompt = str(next_record.get("prompt", "") or "").strip()
                 next_lower = next_saved_prompt.casefold()
