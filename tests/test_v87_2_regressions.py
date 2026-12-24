@@ -531,7 +531,11 @@ def test_quic_cli_flags_and_logs(ns):
     assert modes == ("disabled", "default", "disabled", "default")
     actual_flags = [ns["_chrome_quic_mode_arguments"](mode) for mode in modes]
     assert actual_flags == [("--disable-quic",), (), ("--disable-quic",), ()]
-    assert 'cmd.extend(_chrome_quic_mode_arguments(quic_mode))' in SOURCE
+    # Current Chrome recovery writes chrome://flags/#enable-quic into the
+    # profile Local State; it deliberately avoids command-line switches that
+    # would override the persisted UI flag selection.
+    assert "set_chrome_quic_flag_mode(user_data_dir, quic_mode)" in SOURCE
+    assert "which would mask the UI flag's real value" in SOURCE
     assert '_chrome_quic_mode_log_suffix(quic_mode)' in SOURCE
     assert "chrome://flags/#enable-quic = Enabled" in ns["_chrome_quic_mode_log_suffix"]("enabled")
     assert re.search(
