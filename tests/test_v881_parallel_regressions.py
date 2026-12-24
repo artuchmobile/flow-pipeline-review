@@ -331,7 +331,8 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
     assert "stream_queue: asyncio.Queue | None = None" in pool_text
     assert "stream_finished_event.is_set()" in pool_text
     assert "queue_changed_event.wait()" in pool_text
-    assert "stream_open=stream_queue is not None and not stream_finished_event.is_set()" in pool_text
+    assert "stream_open = stream_queue is not None and not stream_finished_event.is_set()" in pool_text
+    assert "stream_open=stream_open" in pool_text
     assert "pending_after_clear" in pool_text
     assert "available_after_clear" in pool_text
     assert "busy_after_clear" in pool_text
