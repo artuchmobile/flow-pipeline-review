@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.8.0-STREAMING-MEDIA-PIPELINE"
+PIPELINE_VERSION = "2026-12-24-V88.8.1-STREAMING-NONBLOCKING-QA-RENDER"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -27692,7 +27692,8 @@ class ParallelFlowWorkerPool:
     """1..4 independent browser workers that prefetch raw media only.
 
     Workers stream raw-media results to the main scene loop. QA and mastering run
-    in timeline order as each scene becomes ready; MiDaS renders asynchronously.
+    in timeline order as each scene becomes ready; blocking FFmpeg and safety-review
+    calls are offloaded so the asyncio browser workers remain responsive. MiDaS renders asynchronously.
     """
 
     def __init__(self, manager: FlowAccountManager, playwright):
@@ -31714,7 +31715,8 @@ async def process_project(
                 target_duration = float(record.get("duration", float(record["end"]) - float(record["start"])))
                 if is_valid_video(raw_video):
                     try:
-                        if master_main_video_insert(
+                        if await asyncio.to_thread(
+                            master_main_video_insert,
                             raw_video, output_path, target_duration,
                             narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
                             cast_mode=_scene_cast_mode(record.get("plan", "")),
@@ -31814,7 +31816,8 @@ async def process_project(
                         reference_images=video_references,
                         setting_era_lock=setting_era_lock,
                     )
-                    if not master_main_video_insert(
+                    if not await asyncio.to_thread(
+                        master_main_video_insert,
                         raw_video, output_path, target_duration,
                         narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
                         cast_mode=video_cast_mode,
@@ -31911,7 +31914,9 @@ async def process_project(
 
             # Content-safety review must happen before reusing an already-rendered scene.
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                safety_review = review_image_with_cache(record, image_path, context=record.get("text", ""))
+                safety_review = await asyncio.to_thread(
+                    review_image_with_cache, record, image_path, context=record.get("text", "")
+                )
                 review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                 if review_decision == "PASS":
                     record["content_safety_retry_count"] = 0
@@ -32257,7 +32262,9 @@ async def process_project(
                     generation_failure_reason = str(exc)
 
                 if not generation_failed and ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                    safety_review = review_image_with_cache(record, image_path, context=record.get("text", ""))
+                    safety_review = await asyncio.to_thread(
+                    review_image_with_cache, record, image_path, context=record.get("text", "")
+                )
                     review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                     if review_decision == "REJECT":
                         rejected_hash = safety_review.get("sha256", sha256_file(image_path))
@@ -32307,8 +32314,10 @@ async def process_project(
                                 f"Scene {idx + 1}: safe replacement image was not generated; stopping before publication"
                             )
                         generated_issues = image_quality_issues(image_path, project_style)
-                        second_review = review_image_with_cache(record, image_path,
-                                                                context="Safe replacement scene; non-graphic documentary framing")
+                        second_review = await asyncio.to_thread(
+                            review_image_with_cache, record, image_path,
+                            context="Safe replacement scene; non-graphic documentary framing",
+                        )
                         second_decision = str(second_review.get("decision", "REVIEW")).upper().strip()
                         if second_decision == "REJECT":
                             second_hash = second_review.get("sha256", sha256_file(image_path))
@@ -32504,7 +32513,8 @@ async def process_project(
             speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
             frames = max(1, int(round(float(record["duration"]) * FPS)))
             generate_vpy_script(image_path, work_vpy, frames, zoom_dir, pan_dir, speed_factor)
-            rendered_ok = render_slide(
+            rendered_ok = await asyncio.to_thread(
+                render_slide,
                 work_vpy, output_path, float(record["duration"]), fps=FPS, fade_out_dur=0.0,
             )
             if not rendered_ok:
@@ -32512,7 +32522,9 @@ async def process_project(
                     "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
                     idx + 1,
                 )
-                rendered_ok = image_to_clip(image_path, output_path, float(record["duration"]))
+                rendered_ok = await asyncio.to_thread(
+                    image_to_clip, image_path, output_path, float(record["duration"])
+                )
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
 
             if not rendered_ok:
