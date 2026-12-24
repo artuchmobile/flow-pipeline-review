@@ -20,6 +20,10 @@ FUNCTIONS = {
     "build_setting_era_lock",
     "apply_setting_era_prompt_lock",
     "_scene_cast_mode",
+    "_scene_plan_parts",
+    "normalize_location_scope",
+    "infer_location_scope",
+    "normalize_shot_framing",
     "_scene_plan_marker_value",
     "_strip_scene_plan_metadata",
     "_scene_has_crowd_markers",
@@ -50,6 +54,8 @@ ASSIGNMENTS = {
     "MINOR_FULL_CLOTHING_RULE",
     "ANIMAL_SIMILE_VISUAL_LOCK",
     "SUBJECT_GROUNDING_CONTINUITY_RULES",
+    "LOCATION_SCOPE_VALUES",
+    "SHOT_FRAMING_VALUES",
 }
 
 
