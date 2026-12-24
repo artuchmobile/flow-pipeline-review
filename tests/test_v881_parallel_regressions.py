@@ -81,7 +81,6 @@ pipeline.log.info("[Import Regression] log filter survived missing worker contex
 print("V88.1 clean subprocess import with Gemini key/proxy files: PASS")
 """
         env = os.environ.copy()
-        env["GROQ_KEYS_FILE"] = str(groq_keys)
         prior_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(app_dir) + (os.pathsep + prior_pythonpath if prior_pythonpath else "")
         result = subprocess.run(
