@@ -778,7 +778,8 @@ def test_v874_prompt_sanitizer_midas_and_gemini(ns):
         assert forbidden not in lowered, (forbidden, cleaned)
     assert "one single continuous unified camera frame" in lowered
     assert "[Prompt Sanitizer]" in SOURCE
-    assert "_sanitize_flow_prompt_composition(prompt)" in SOURCE
+    assert "prompt = _sanitize_flow_prompt_composition(" in SOURCE
+    assert "allow_grid=(kind == \"image\" and FLOW_IMAGE_GRID_2X2_MARKER in str(prompt or \"\"))" in SOURCE
     assert "NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage" in SOURCE
 
     none_prompt = "CAST=NONE | soil surface and subsurface ant tunnels\nNO FACE\nSURFACE\nNEGATIVE PROMPT: no people, no faces"
