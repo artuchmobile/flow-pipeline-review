@@ -34267,6 +34267,12 @@ async def run_pipeline(
     try:
         async with async_playwright() as playwright:
             manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)
+            # At most one project may assemble its final video at a time. The next
+            # project may start only after the previous one has entered this finalization
+            # section; its Flow generation can then overlap the previous FFmpeg delivery.
+            manager.project_finalization_lock = asyncio.Lock()
+            background_finalizations: list[tuple[Path, asyncio.Task]] = []
+
             for folder in project_folders:
                 # Persist before any work. If Ctrl+C/terminal close happens, next launch
                 # puts this same project first instead of restarting at a fresh folder.
@@ -34276,42 +34282,108 @@ async def run_pipeline(
                 print("=" * 72)
 
                 while True:
-                    ok = await process_project(
-                        folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id,
-                        burn_subtitles=bool(burn_subtitles),
+                    finalization_started = asyncio.Event()
+                    project_task = asyncio.create_task(
+                        process_project(
+                            folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id,
+                            burn_subtitles=bool(burn_subtitles),
+                            finalization_started_event=finalization_started,
+                        ),
+                        name=f"flow-project-{folder.name}",
                     )
-                    print_account_status(manager)
+                    finalization_event_task = asyncio.create_task(
+                        finalization_started.wait(),
+                        name=f"flow-finalization-started-{folder.name}",
+                    )
+                    await asyncio.wait(
+                        {project_task, finalization_event_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
 
-                    if ok:
-                        log.info("✅ %s: DONE", folder.name)
-                        clear_active_project(folder)
-                        break
+                    # A project may finish immediately from a complete checkpoint, or
+                    # stop before montage. Handle that synchronously with the existing
+                    # retry/quota behavior.
+                    if project_task.done():
+                        finalization_event_task.cancel()
+                        try:
+                            await finalization_event_task
+                        except asyncio.CancelledError:
+                            pass
+                        try:
+                            ok = project_task.result()
+                        except Exception as project_exc:
+                            log.error("[Project] %s завершился с исключением: %s", folder.name, project_exc)
+                            ok = False
+                        print_account_status(manager)
 
-                    if manager.last_project_stop_reason == "flow_quota":
-                        # Quota is a profile-level pause, not a reason to abandon this
-                        # project. Wait for Flow itself to clear at least one browser,
-                        # then re-enter this same folder from its checkpoint.
-                        quota_kind = manager.last_quota_kind or "image"
-                        recovered = await manager.wait_for_quota_reset(playwright, quota_kind)
-                        if recovered:
-                            log.info(
-                                "🔁 [Flow Quota Wait] Доступен профиль после перепроверки лимита; "
-                                "возобновляю ТОТ ЖЕ проект: %s",
+                        if ok:
+                            log.info("✅ %s: DONE", folder.name)
+                            clear_active_project(folder)
+                            break
+
+                        if manager.last_project_stop_reason == "flow_quota":
+                            # Quota is a profile-level pause, not a reason to abandon this
+                            # project. Wait for Flow itself to clear at least one browser,
+                            # then re-enter this same folder from its checkpoint.
+                            quota_kind = manager.last_quota_kind or "image"
+                            recovered = await manager.wait_for_quota_reset(playwright, quota_kind)
+                            if recovered:
+                                log.info(
+                                    "🔁 [Flow Quota Wait] Доступен профиль после перепроверки лимита; "
+                                    "возобновляю ТОТ ЖЕ проект: %s",
+                                    folder.name,
+                                )
+                                continue
+                            log.error(
+                                "[Flow Quota Wait] Не осталось профилей для %s. Проект не помечен DONE и не переключается на другой.",
                                 folder.name,
                             )
-                            continue
-                        log.error(
-                            "[Flow Quota Wait] Не осталось профилей для %s. Проект не помечен DONE и не переключается на другой.",
+                            break
+
+                        log.warning(
+                            "⏸️ %s: проект остановлен по другой причине; checkpoint сохранён. "
+                            "Перейду к следующему проекту, но квота Flow сама по себе не вызывает такой переход.",
                             folder.name,
                         )
                         break
 
-                    log.warning(
-                        "⏸️ %s: проект остановлен по другой причине; checkpoint сохранён. "
-                        "Перейду к следующему проекту, но квота Flow сама по себе не вызывает такой переход.",
+                    # Event is set only after the project owns the finalization lock.
+                    # Its Flow pool and scene/Parallax lifecycle have already drained,
+                    # so the shared W1..W4 pool is free for the next project.
+                    finalization_event_task.cancel()
+                    try:
+                        await finalization_event_task
+                    except asyncio.CancelledError:
+                        pass
+                    background_finalizations.append((folder, project_task))
+                    log.info(
+                        "⚡ [Project Overlap] %s перешёл к финальной сборке; начинаю следующий проект "
+                        "без ожидания завершения MP4. Одновременно: максимум один финализатор + один проект генерации.",
                         folder.name,
                     )
                     break
+
+            # Do not close Playwright or the shared manager until every queued final
+            # delivery has completed and each checkpoint has reached a terminal state.
+            for finished_folder, finished_task in background_finalizations:
+                try:
+                    finished_ok = await finished_task
+                except Exception as final_exc:
+                    log.error(
+                        "[Project Overlap] Ошибка фоновой финализации %s: %s",
+                        finished_folder.name, final_exc,
+                    )
+                    finished_ok = False
+                print_account_status(manager)
+                if finished_ok:
+                    log.info("✅ [Project Overlap] %s: DONE", finished_folder.name)
+                    clear_active_project(finished_folder)
+                else:
+                    log.warning(
+                        "⚠️ [Project Overlap] Финализация %s завершилась без DONE. "
+                        "Чекпоинт оставлен для безопасного продолжения при следующем запуске.",
+                        finished_folder.name,
+                    )
     finally:
         if manager.active_controller is not None:
             try:
