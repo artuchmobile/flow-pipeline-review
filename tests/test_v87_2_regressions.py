@@ -61,6 +61,9 @@ FUNCTIONS = {
     "_strip_prompt_boilerplate",
     "_mask_negative_human_phrases",
     "_find_positive_living_match",
+    "_scene_plan_marker_value",
+    "normalize_shot_framing",
+    "scene_shot_framing",
 }
 ASSIGNMENTS = {
     "_EMPTY_BIBLE_HOST_MARKER_PATTERN",
@@ -72,6 +75,7 @@ ASSIGNMENTS = {
     "_DANGLING_FILENAME_WORDS",
     "FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER",
     "SHOT_FRAMING_INSTRUCTIONS",
+    "SHOT_FRAMING_VALUES",
 }
 
 
