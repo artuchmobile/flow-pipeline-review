@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.8.2-STREAMING-CHECKPOINT-SAFE-REVIEWS"
+PIPELINE_VERSION = "2026-12-24-V88.9.0-PROJECT-FINALIZATION-OVERLAP"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -1150,12 +1150,23 @@ def normalize_visual_style(style_id: str | None) -> str:
     return value if value in VISUAL_STYLE_OPTIONS else "realistic"
 
 
+_ACTIVE_VISUAL_STYLE_CONTEXT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "flow_active_visual_style_id", default=None
+)
+
+
+def _current_visual_style_id() -> str:
+    """Return the project style for this task, with legacy session fallback."""
+    contextual_style = _ACTIVE_VISUAL_STYLE_CONTEXT.get()
+    return normalize_visual_style(contextual_style if contextual_style is not None else _current_visual_style_id())
+
+
 def visual_style_label(style_id: str | None = None) -> str:
-    return VISUAL_STYLE_OPTIONS[normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)]
+    return VISUAL_STYLE_OPTIONS[normalize_visual_style(style_id or _current_visual_style_id())]
 
 
 def visual_style_description(media_kind: str = "image", style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         core = (
             "richly coloured classical hand-painted oil-painting illustration on canvas, visible confident brushstrokes, "
@@ -1193,7 +1204,7 @@ def visual_style_description(media_kind: str = "image", style_id: str | None = N
 
 
 def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         motion = " For video, gently animate the painted scene without changing its style." if media_kind == "video" else " Keep this as one still illustration, not a sequence or collage."
         return (
@@ -1312,7 +1323,7 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
         rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
         "\n\n", base, flags=re.IGNORECASE | re.DOTALL,
     ).strip()
-    style = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(_current_visual_style_id())
     is_video = media_kind == "video"
 
     # Replace common *positive* stale photorealism cues before adding the lock.
@@ -1409,7 +1420,7 @@ def append_selected_visual_style(prompt: str, media_kind: str = "image") -> str:
 
 
 def style_format_requirements(style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         return """MANDATORY FINAL IMAGE FORMAT — the selected painterly style takes priority over conflicting earlier wording:
 - Full-colour, richly pigmented hand-painted oil illustration with visible brushstrokes and subtle canvas/impasto texture; not a photograph or 3D render.
@@ -2643,7 +2654,7 @@ def make_safe_regeneration_prompt(
 
     subject = "; and ".join(subjects)
     style_desc = visual_style_description("video" if media_kind == "video" else "image")
-    active_style = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    active_style = normalize_visual_style(_current_visual_style_id())
     lighting_desc = ("painterly directional light, rich colour pigments, tactile brushwork"
                      if active_style == "colorful_painterly"
                      else (
@@ -2759,7 +2770,7 @@ def rewrite_flow_prompt_after_policy_refusal(
 ) -> str:
     """Ask Gemini to make a genuinely safer prompt, not to circumvent Flow's safeguards."""
     original_core = _flow_prompt_core(original_prompt)
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
     refusal_excerpt = re.sub(r"\s+", " ", str(refusal_text or "")).strip()[-1400:]
     is_third_party_refusal = bool(detect_new_flow_third_party_refusal(refusal_excerpt))
     third_party_guidance = """
@@ -6292,7 +6303,7 @@ def location_reference_filename(location: dict[str, Any]) -> str:
     payload = {key: location.get(key, "") for key in
                ("id", "name", "aliases", "architecture", "materials", "lighting", "palette",
                 "environment_details", "location_lock", "reference_prompt", "country")}
-    payload["visual_style_id"] = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    payload["visual_style_id"] = normalize_visual_style(_current_visual_style_id())
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     stem = safe_name(str(location.get("id") or location.get("name") or "LOCATION"), "LOCATION", 64)
     return f"{stem}_{digest[:8]}.jpg"
@@ -8768,7 +8779,7 @@ def master_main_video_insert(
     contrast = random.uniform(*COLOR_CONTRAST_JITTER)
     brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
         split_after_speed = float(hook_plan["split_seconds"]) * pts_factor
         vf = build_hook_punchin_video_filter(
@@ -14790,8 +14801,8 @@ def build_flow_grid_2x2_prompt(
     """Build the strict four-slot prompt used for one Flow image generation request."""
     if len(scene_jobs) != 4:
         raise ValueError("A 2x2 image grid requires exactly four scene jobs")
-    style_name = visual_style_label(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("image", visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(visual_style_id or _current_visual_style_id())
+    style_description = visual_style_description("image", visual_style_id or _current_visual_style_id())
     headings = (
         "TOP-LEFT PANEL", "TOP-RIGHT PANEL", "BOTTOM-LEFT PANEL", "BOTTOM-RIGHT PANEL",
     )
@@ -20256,8 +20267,8 @@ def rewrite_flow_prompt_after_audio_failure(
     """
     raw = str(original_prompt or "").strip()
     core = _flow_prompt_core(raw).strip() or raw[:5000]
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("video", ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
+    style_description = visual_style_description("video", _current_visual_style_id())
     failure_excerpt = re.sub(r"\s+", " ", str(failure_text or "audio generation failed")).strip()[-700:]
 
     request = f"""You are simplifying a Google Flow video prompt after its audio-generation subsystem failed.
@@ -20358,8 +20369,8 @@ def rewrite_flow_prompt_after_technical_failure(
     if policy_pos >= 0:
         raw = raw[:policy_pos].rstrip()
     core = _flow_prompt_core(raw).strip() or raw[:5000]
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("video", ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
+    style_description = visual_style_description("video", _current_visual_style_id())
     request = f"""You are simplifying a Google Flow video prompt after a technical generation failure.
 This is NOT a content-policy bypass request. Keep the harmless narrative purpose, era, setting,
 visible characters and their identity, and the selected visual style: {style_name}.
@@ -21034,8 +21045,8 @@ async def ensure_character_reference_images(
             )
         }
         # Preserve legacy realistic reference filenames; only painterly references need a style-specific variant.
-        if ACTIVE_VISUAL_STYLE_ID != "realistic":
-            identity_payload["visual_style_id"] = ACTIVE_VISUAL_STYLE_ID
+        if _current_visual_style_id() != "realistic":
+            identity_payload["visual_style_id"] = _current_visual_style_id()
         identity_hash = hashlib.sha256(
             json.dumps(identity_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -21872,7 +21883,7 @@ def render_slide(
             if not vpy_path.exists():
                 return False
             temp_out = output_path.with_suffix('.temp.mp4')
-            grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(
+            grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(
                 *FILM_GRAIN_STRENGTH)
             contrast = round(random.uniform(*COLOR_CONTRAST_JITTER), 3)
             brightness = round(random.uniform(*COLOR_BRIGHTNESS_JITTER), 3)
@@ -21958,7 +21969,7 @@ def image_to_clip(image_path: Path, output_path: Path, duration: float) -> bool:
     contrast = random.uniform(*COLOR_CONTRAST_JITTER)
     brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
 
     # Upscale to 4K before zoompan so the 12-15% crop movement is sampled down
     # to FHD smoothly, rather than exposing source-pixel stepping on small JPGs.
@@ -22870,7 +22881,7 @@ def _render_parallax_slide_impl(
 
     # Keep the existing visual character controls, but combine them with the
     # relative displacement of foreground and background from the depth map.
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
     contrast = round(random.uniform(*COLOR_CONTRAST_JITTER), 3)
     brightness = round(random.uniform(*COLOR_BRIGHTNESS_JITTER), 3)
     saturation = round(random.uniform(*COLOR_SATURATION_JITTER), 3)
@@ -26846,7 +26857,7 @@ def build_unified_look_filter(
     """Return one subtle style-aware finishing filter, deliberately placed before ASS subtitles."""
     if not ENABLE_UNIFIED_LOOK_PASS:
         return ""
-    style = normalize_visual_style(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(visual_style_id or _current_visual_style_id())
     if style in {"comic_explainer", "cartoon_2d"}:
         return "eq=contrast=1.015:saturation=1.0"
     if style != "realistic":
@@ -27599,7 +27610,7 @@ def normalize_intro_clip_duration(
     crop = random.uniform(0.950, 0.962)
     contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
         *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
         split_after_speed = float(hook_plan["split_seconds"]) * speed_factor
         vf = build_hook_punchin_video_filter(
@@ -30087,7 +30098,10 @@ async def process_project(
         playwright,
         selected_visual_style: str = "realistic",
         burn_subtitles: bool = False,
+        finalization_started_event: asyncio.Event | None = None,
 ) -> bool:
+    finalization_lock = getattr(manager, "project_finalization_lock", None)
+    finalization_lock_acquired = False
     manager.last_project_stop_reason = None
     log.info("[TTS Voice] Project=%s | channel=%s | voice=%s", folder.name, channel_name,
              get_channel_tts_voice(channel_name))
@@ -30152,6 +30166,7 @@ async def process_project(
         state.data["visual_style_id"] = project_style
         state.save()
     ACTIVE_VISUAL_STYLE_ID = project_style
+    project_visual_style_token = _ACTIVE_VISUAL_STYLE_CONTEXT.set(project_style)
     log.info("🎨 [Visual Style] %s (%s)", visual_style_label(project_style), project_style)
 
     # Remove only the obsolete failure/pending flags from the old edit_square UI.
@@ -32506,8 +32521,9 @@ async def process_project(
                     cut_in_focus_x=float(cutin_plan.get("focus_x", 0.62)),
                     cut_in_focus_y=float(cutin_plan.get("focus_y", 0.43)),
                 )
+                render_context = contextvars.copy_context()
                 future = parallax_executor.submit(
-                    _render_scene_parallax_task, task, parallax_cancel_event
+                    render_context.run, _render_scene_parallax_task, task, parallax_cancel_event
                 )
                 parallax_render_tasks[idx] = task
                 parallax_render_futures[idx] = future
@@ -32732,7 +32748,16 @@ async def process_project(
             log.info(
                 "🔄 [Переходы] Версия переходов изменилась: перестраиваю только общий монтаж, движение готовых слайдов не меняю.")
 
+        if finalization_lock is not None:
+            await finalization_lock.acquire()
+            finalization_lock_acquired = True
         state.set_stage("montage")
+        if finalization_started_event is not None:
+            finalization_started_event.set()
+        log.info(
+            "[Project Overlap] %s: все сцены и Parallax готовы; началась финальная сборка. "
+            "Следующий проект может генерировать Flow-медиа параллельно.", folder.name,
+        )
         all_parts: list[tuple[Path, float | None]] = []
 
         if state.data["intro"]["done"]:
@@ -33562,6 +33587,11 @@ async def process_project(
             _DEPTH_DEVICE = None
             force_cuda_cleanup("после прерванного фонового рендера MiDaS 2.5D")
             parallax_lifecycle_active = False
+        if project_visual_style_token is not None:
+            _ACTIVE_VISUAL_STYLE_CONTEXT.reset(project_visual_style_token)
+        if finalization_lock_acquired and finalization_lock is not None:
+            finalization_lock.release()
+            finalization_lock_acquired = False
 
 
 # ============================================================================
