@@ -109,9 +109,14 @@ def assign_parallel_worker_preferences(
 
 def should_wait_for_parallel_profile(
         pending_kinds: set[str], available_kinds: set[str], temporarily_busy: bool,
+        *, stream_open: bool = False,
 ) -> bool:
-    """Wait only while another worker holds an otherwise eligible profile; otherwise degrade gracefully."""
-    return bool(pending_kinds) and not bool(available_kinds) and bool(temporarily_busy)
+    """Keep workers alive when a live producer may still enqueue a selectable media kind."""
+    return (
+        bool(pending_kinds)
+        and not bool(available_kinds)
+        and (bool(temporarily_busy) or bool(stream_open))
+    )
 
 
 
@@ -168,7 +173,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.10.3-LOW-LATENCY-STREAM-WINDOW"
+PIPELINE_VERSION = "2026-12-24-V88.10.4-STREAM-WORKER-LIVENESS"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -27919,13 +27924,46 @@ class ParallelFlowWorkerPool:
                             )
                             for kind in pending_kinds
                         )
-                        if should_wait_for_parallel_profile(pending_kinds, available_kinds, temporarily_busy):
-                            await asyncio.sleep(0.20)
+                        stream_open = stream_queue is not None and not stream_finished_event.is_set()
+                        if should_wait_for_parallel_profile(
+                            pending_kinds, available_kinds, temporarily_busy,
+                            stream_open=stream_open,
+                        ):
+                            if temporarily_busy:
+                                await asyncio.sleep(0.20)
+                            else:
+                                # A live producer may currently have only video jobs queued
+                                # while every video-capable profile is at 10/10. Image jobs
+                                # are prepared and streamed later; retiring W1..W4 here
+                                # strands those future jobs in sequential fallback.
+                                # Wait for the feeder's next enqueue or its final sentinel.
+                                queue_changed_event.clear()
+                                if stream_finished_event.is_set():
+                                    continue
+                                pending_after_clear = {
+                                    kind for kind, queue in queues.items() if not queue.empty()
+                                }
+                                available_after_clear = {
+                                    kind for kind in pending_after_clear
+                                    if worker_manager.worker_has_selectable_profile(kind)
+                                }
+                                if available_after_clear:
+                                    continue
+                                busy_after_clear = any(
+                                    worker_manager.worker_has_selectable_profile(
+                                        kind, include_other_worker_leases=True,
+                                    )
+                                    for kind in pending_after_clear
+                                )
+                                if busy_after_clear:
+                                    await asyncio.sleep(0.20)
+                                else:
+                                    await queue_changed_event.wait()
                             continue
                         log.warning(
                             "[Parallel Flow] %s graceful stop: no selectable profile for pending queues=%s; "
-                            "remaining jobs return to sequential fallback.",
-                            worker_id, ",".join(sorted(pending_kinds)),
+                            "stream_open=%s; remaining jobs return to sequential fallback.",
+                            worker_id, ",".join(sorted(pending_kinds)), stream_open,
                         )
                         break
                     try:
