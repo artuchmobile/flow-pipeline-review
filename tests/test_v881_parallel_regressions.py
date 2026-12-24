@@ -166,7 +166,10 @@ class _FakePlaywrightDownload:
 
 
 def _download_helper_namespace(worker_root: Path):
-    namespace = _helpers_namespace("get_flow_worker_download_dir", "_save_playwright_download")
+    namespace = _helpers_namespace(
+        "flow_worker_index", "get_flow_worker_download_dir", "_save_playwright_download",
+    )
+    namespace["FLOW_MAX_PARALLEL_WORKERS"] = 4
     base_get_dir = namespace["get_flow_worker_download_dir"]
     namespace["get_flow_worker_download_dir"] = lambda worker_id: base_get_dir(worker_id, worker_root)
 
