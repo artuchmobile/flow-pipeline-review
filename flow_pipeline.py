@@ -168,7 +168,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.7-QUIC-RECOVERY-LEASE-LOCK-RATE-LIMIT-JITTER"
+PIPELINE_VERSION = "2026-12-24-V88.7.8-PARALLEL-QA-REGENERATION"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -31228,23 +31228,34 @@ async def process_project(
                     "reference_images": video_references, "setting_era_lock": setting_era_lock,
                 })
 
-            # Prepare prompts and references serially, then let W1..W4 generate only
-            # missing JPG source media. Image QA/content-safety checks remain below.
+            # Prepare prompts and references serially, then let W1..W4 generate every
+            # missing/stale JPG, including QA retries already recorded in the checkpoint.
+            # QA validation and any further retry remain in the main scene loop.
             for scene_index in image_batch_indices:
                 scene_record = state.data["main_clips"][scene_index]
                 image_target = Path(str(scene_record.get("image_path") or (
                     state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
                 )))
                 needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
-                if (
-                    (is_valid_image(image_target) and not needs_image_regeneration)
-                    or int(scene_record.get("quality_retry_count", 0) or 0) > 0
-                ):
-                    # A valid legacy JPG is not sufficient when the checkpoint explicitly
-                    # marks it stale. Queue that replacement in W1..W4 instead of silently
-                    # sending it through the later sequential image-generation path.
-                    # Keep an in-progress QA retry on the exact serial prompt path.
+                quality_retry_count = max(0, int(scene_record.get("quality_retry_count", 0) or 0))
+                saved_quality_issues_raw = scene_record.get("quality_issues", [])
+                saved_quality_issues = (
+                    [str(item).strip() for item in saved_quality_issues_raw if str(item).strip()]
+                    if isinstance(saved_quality_issues_raw, list) else []
+                )
+                if scene_record.get("flow_policy_exhausted"):
+                    # Policy-exhausted scenes use a dedicated no-people/no-reference cutaway
+                    # path below. Do not route them through the ordinary cast-aware prefetch.
                     continue
+                if is_valid_image(image_target) and not needs_image_regeneration:
+                    continue
+                if quality_retry_count > 0:
+                    log.info(
+                        "[Parallel Flow] Scene %s queued for QA regeneration in W1..W4 "
+                        "(retry=%s/%s; issues=%s).",
+                        scene_index + 1, quality_retry_count, IMAGE_QUALITY_RETRIES,
+                        "; ".join(saved_quality_issues) if saved_quality_issues else "checkpoint retry",
+                    )
                 scene_prompt_plan = (
                     state.data.get("scene_plan", [""])[scene_index]
                     if scene_index < len(state.data.get("scene_plan", [])) else ""
@@ -31287,7 +31298,9 @@ async def process_project(
                     base_prompt, ctx, analysis.get("location_bible", {}),
                     str(scene_record.get("text", "")), scene_prompt_plan,
                 )
-                generation_prompt = make_full_color_edge_to_edge_prompt(base_prompt)
+                generation_prompt = make_full_color_edge_to_edge_prompt(
+                    base_prompt, saved_quality_issues if quality_retry_count > 0 else None,
+                )
                 generation_prompt = apply_setting_text_language_rule(
                     enforce_story_literal_visual_rules(generation_prompt, str(scene_record.get("text", ""))),
                     ctx, str(scene_record.get("text", "")),
@@ -31346,6 +31359,8 @@ async def process_project(
                     "cast_mode": cast_mode, "media_type": str(scene_record.get("media_type", "image")),
                     "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
                     "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
+                    "quality_retry_count": quality_retry_count,
+                    "quality_issues": list(saved_quality_issues),
                 })
             grid_jobs: list[dict[str, Any]] = []
             image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
