@@ -135,7 +135,9 @@ def test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out():
 
 
 def test_worker_download_directories_are_zero_based_and_separate():
-    make_dir = _helpers_namespace("get_flow_worker_download_dir")["get_flow_worker_download_dir"]
+    download_ns = _helpers_namespace("flow_worker_index", "get_flow_worker_download_dir")
+    download_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
+    make_dir = download_ns["get_flow_worker_download_dir"]
     with tempfile.TemporaryDirectory(prefix="v881-downloads-") as temp_dir:
         root = Path(temp_dir)
         w1 = make_dir("W1", root)
