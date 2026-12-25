@@ -109,9 +109,14 @@ def assign_parallel_worker_preferences(
 
 def should_wait_for_parallel_profile(
         pending_kinds: set[str], available_kinds: set[str], temporarily_busy: bool,
+        *, stream_open: bool = False,
 ) -> bool:
-    """Wait only while another worker holds an otherwise eligible profile; otherwise degrade gracefully."""
-    return bool(pending_kinds) and not bool(available_kinds) and bool(temporarily_busy)
+    """Keep workers alive when a live producer may still enqueue a selectable media kind."""
+    return (
+        bool(pending_kinds)
+        and not bool(available_kinds)
+        and (bool(temporarily_busy) or bool(stream_open))
+    )
 
 
 
@@ -155,7 +160,7 @@ def _flow_upload_button_matches(
     # upload-related accessible/visible label and a known upload icon are required.
     return has_upload_wording and has_upload_icon
 
-# Historical base marker: PIPELINE_VERSION = "2026-12-09-V88.2.1-LOCATION-WORDSYNC-MINOR-CLOTHING-SIMILE-GUARD"
+# Historical base marker: PIPELINE_VERSION = "2026-12-24-V88.9.0-PROJECT-FINALIZATION-OVERLAP"
 # Earlier validation baseline: PIPELINE_VERSION = "2026-12-08-V88.2-LOCATION-BIBLE-TTS-CHAPTERS-SETTING-TEXT-CTR-AB"
 # V88.2.2 regression boundary: location etalons are sparse continuity hints, never shot templates.
 # Regression tests cover location-only prompts, six-shot throttling, and CAST=NONE animal references.
@@ -168,7 +173,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-23-V88.7.2-QUIC-FIRST-LOCALSTATE-CONSENT-POLICY"
+PIPELINE_VERSION = "2026-12-25-V88.10.5-WHISPER-ASS-EXPORT"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -309,8 +314,8 @@ FLOW_QUIC_TOGGLE_MAX_ATTEMPTS = 2
 FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS = 1.5
 
 
-def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
-    """Return Default/Disabled alternation starting with the opposite of the active mode."""
+def _flow_quic_modes_after_current(active_mode: str, attempts: int | None = None) -> tuple[str, ...]:
+    """Return Default/Disabled alternation starting opposite the active mode."""
     cycle = ("default", "disabled")
     active = str(active_mode or "default").strip().casefold()
     # Older builds may have left --enable-quic active. Treat it as Default for
@@ -318,9 +323,10 @@ def _flow_quic_modes_after_current(active_mode: str) -> tuple[str, ...]:
     if active not in cycle:
         active = "default"
     start = (cycle.index(active) + 1) % len(cycle)
+    attempt_count = FLOW_QUIC_TOGGLE_MAX_ATTEMPTS if attempts is None else max(0, int(attempts))
     return tuple(
         cycle[(start + offset) % len(cycle)]
-        for offset in range(max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS)))
+        for offset in range(attempt_count)
     )
 def _chrome_quic_mode_arguments(quic_mode: str) -> tuple[str, ...]:
     """Return the one explicit Chrome QUIC switch for a requested recovery mode."""
@@ -612,7 +618,12 @@ YOUTUBE_SCRIPT_SIMILARITY_WARNING_THRESHOLD = 0.82
 ENABLE_FINAL_VIDEO_SAFETY_REVIEW = False
 FLOW_DOWNLOAD_TIMEOUT = 180
 FLOW_UPSCALE_DOWNLOAD_TIMEOUT = 100  # images and videos: wait 100s for upscale, then fall back to native/original
-FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # wait after Flow cookie/session reset before retrying a throttled request
+FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS = 10.0  # minimum wait after Flow cookie/session reset before retrying a throttled request
+FLOW_RATE_LIMIT_RECOVERY_JITTER_SECONDS = (0.8, 3.0)  # de-synchronize parallel workers; not a human-behavior simulation
+FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
+FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
+FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
+FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
@@ -1144,12 +1155,23 @@ def normalize_visual_style(style_id: str | None) -> str:
     return value if value in VISUAL_STYLE_OPTIONS else "realistic"
 
 
+_ACTIVE_VISUAL_STYLE_CONTEXT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "flow_active_visual_style_id", default=None
+)
+
+
+def _current_visual_style_id() -> str:
+    """Return the project style for this task, with legacy session fallback."""
+    contextual_style = _ACTIVE_VISUAL_STYLE_CONTEXT.get()
+    return normalize_visual_style(contextual_style if contextual_style is not None else ACTIVE_VISUAL_STYLE_ID)
+
+
 def visual_style_label(style_id: str | None = None) -> str:
-    return VISUAL_STYLE_OPTIONS[normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)]
+    return VISUAL_STYLE_OPTIONS[normalize_visual_style(style_id or _current_visual_style_id())]
 
 
 def visual_style_description(media_kind: str = "image", style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         core = (
             "richly coloured classical hand-painted oil-painting illustration on canvas, visible confident brushstrokes, "
@@ -1187,7 +1209,7 @@ def visual_style_description(media_kind: str = "image", style_id: str | None = N
 
 
 def visual_style_rules(media_kind: str = "image", style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         motion = " For video, gently animate the painted scene without changing its style." if media_kind == "video" else " Keep this as one still illustration, not a sequence or collage."
         return (
@@ -1306,7 +1328,7 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
         rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
         "\n\n", base, flags=re.IGNORECASE | re.DOTALL,
     ).strip()
-    style = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(_current_visual_style_id())
     is_video = media_kind == "video"
 
     # Replace common *positive* stale photorealism cues before adding the lock.
@@ -1403,7 +1425,7 @@ def append_selected_visual_style(prompt: str, media_kind: str = "image") -> str:
 
 
 def style_format_requirements(style_id: str | None = None) -> str:
-    style = normalize_visual_style(style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
         return """MANDATORY FINAL IMAGE FORMAT — the selected painterly style takes priority over conflicting earlier wording:
 - Full-colour, richly pigmented hand-painted oil illustration with visible brushstrokes and subtle canvas/impasto texture; not a photograph or 3D render.
@@ -2637,7 +2659,7 @@ def make_safe_regeneration_prompt(
 
     subject = "; and ".join(subjects)
     style_desc = visual_style_description("video" if media_kind == "video" else "image")
-    active_style = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    active_style = normalize_visual_style(_current_visual_style_id())
     lighting_desc = ("painterly directional light, rich colour pigments, tactile brushwork"
                      if active_style == "colorful_painterly"
                      else (
@@ -2753,7 +2775,7 @@ def rewrite_flow_prompt_after_policy_refusal(
 ) -> str:
     """Ask Gemini to make a genuinely safer prompt, not to circumvent Flow's safeguards."""
     original_core = _flow_prompt_core(original_prompt)
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
     refusal_excerpt = re.sub(r"\s+", " ", str(refusal_text or "")).strip()[-1400:]
     is_third_party_refusal = bool(detect_new_flow_third_party_refusal(refusal_excerpt))
     third_party_guidance = """
@@ -5549,6 +5571,9 @@ def transcribe_audio(
             highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
             primary_color="FFFFFF",
             timing_offset=0.0,
+            # Preserve Whisper's mixed word/no-word segments; stable_whisper's
+            # default min_dur merge can raise ValueError when merging them.
+            min_dur=0.0,
         )
 
         for segment in result.segments:
@@ -5581,6 +5606,9 @@ def transcribe_audio(
                 highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
                 primary_color="FFFFFF",
                 timing_offset=0.0,
+                # Preserve Whisper's mixed word/no-word segments; stable_whisper's
+                # default min_dur merge can raise ValueError when merging them.
+                min_dur=0.0,
             )
         segments_json.write_text(
             json.dumps(segment_data, ensure_ascii=False, indent=2),
@@ -6286,7 +6314,7 @@ def location_reference_filename(location: dict[str, Any]) -> str:
     payload = {key: location.get(key, "") for key in
                ("id", "name", "aliases", "architecture", "materials", "lighting", "palette",
                 "environment_details", "location_lock", "reference_prompt", "country")}
-    payload["visual_style_id"] = normalize_visual_style(ACTIVE_VISUAL_STYLE_ID)
+    payload["visual_style_id"] = normalize_visual_style(_current_visual_style_id())
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     stem = safe_name(str(location.get("id") or location.get("name") or "LOCATION"), "LOCATION", 64)
     return f"{stem}_{digest[:8]}.jpg"
@@ -8762,7 +8790,7 @@ def master_main_video_insert(
     contrast = random.uniform(*COLOR_CONTRAST_JITTER)
     brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
         split_after_speed = float(hook_plan["split_seconds"]) * pts_factor
         vf = build_hook_punchin_video_filter(
@@ -11142,6 +11170,18 @@ class FlowQuicRecoveryRetry(FlowTechnicalError):
     """One QUIC toggle/restart succeeded; resend the same prompt and references."""
 
 
+class FlowRateLimitRecoveryRetry(FlowTechnicalError):
+    """Flow-only cookies/session were refreshed; resend the same prompt in this browser."""
+
+
+class FlowRateLimitQuicRecoveryRetry(FlowTechnicalError):
+    """A rate-limit fallback QUIC/Chrome recovery round succeeded; resend the same prompt."""
+
+
+class FlowRateLimitRecoveryExhausted(FlowTechnicalError):
+    """Four cookie/session and four QUIC recovery rounds failed; rotate browser/profile."""
+
+
 class FlowAudioGenerationError(FlowTechnicalError):
     """Flow's audio synthesis failed while no usable video result was produced."""
 
@@ -11840,6 +11880,7 @@ FLOW_RATE_LIMIT_MARKERS = (
     "requests are happening too quickly",
     "you are asking too fast",
     "youre asking too fast",
+    "asking too fast",
     "please slow down and try again",
     "you are going too fast",
     "youre going too fast",
@@ -14771,8 +14812,8 @@ def build_flow_grid_2x2_prompt(
     """Build the strict four-slot prompt used for one Flow image generation request."""
     if len(scene_jobs) != 4:
         raise ValueError("A 2x2 image grid requires exactly four scene jobs")
-    style_name = visual_style_label(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("image", visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(visual_style_id or _current_visual_style_id())
+    style_description = visual_style_description("image", visual_style_id or _current_visual_style_id())
     headings = (
         "TOP-LEFT PANEL", "TOP-RIGHT PANEL", "BOTTOM-LEFT PANEL", "BOTTOM-RIGHT PANEL",
     )
@@ -15483,9 +15524,10 @@ class FlowController:
         self.profile = None
         self.worker_id = str(FLOW_WORKER_CONTEXT.get() or "").upper() or None
         self._last_prompt_attempts = 0
-        # At most one Flow-only cookie cleanup/reload per media target (generic error OR rate limit).
-        # If the same card returns, let the normal retry/profile failover handle it.
+        # Keep generic/QUIC recovery separate from the bounded Flow rate-limit cookie-recovery counter.
         self._flow_generic_error_recovery_used = False
+        self._flow_rate_limit_recoveries_used = 0
+        self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_quic_toggle_attempts_used = 0
         self._flow_quic_extra_attempt_limit = 0
         self._flow_quic_extra_attempts_granted = 0
@@ -15733,7 +15775,9 @@ class FlowController:
         await self.check_for_block_or_quota()
         move_profile_window_to_target(port, self.worker_id)
 
-    async def disconnect(self, close_chrome: bool = False) -> int:
+    async def disconnect(
+            self, close_chrome: bool = False, *, release_profile_lease: bool = True,
+    ) -> int:
         profile = self.profile
         browser = self.browser
         stopped_processes = 0
@@ -15758,8 +15802,13 @@ class FlowController:
                 self.account_manager._invalidate_chrome_snapshot_cache()
             return stopped_processes
         finally:
-            if profile is not None:
+            if profile is not None and release_profile_lease:
                 self.account_manager.release_profile_lease(profile)
+            elif profile is not None:
+                log.info(
+                    "[Flow Profile Lease] Сохраняю lease профиля %s за worker %s на время перезапуска Chrome/QUIC.",
+                    profile.get("name", "unknown"), self.worker_id or "sequential",
+                )
 
     async def _try_auto_approve_flow_credit_prompt(self, page=None) -> bool:
         """Approve an explicit Flow credit confirmation, preferring project-wide approval."""
@@ -16464,7 +16513,12 @@ class FlowController:
 
         # Important: do NOT clear Flow cookies before the QUIC restart. The tested
         # procedure first changes transport settings and opens the project page.
-        stopped_processes = await self.disconnect(close_chrome=True)
+        # Keep this worker's profile/CDP lease for the entire Chrome restart window.
+        # disconnect() normally releases it, which lets a sibling worker open the same
+        # user-data-dir while this controller is still restoring the project URL.
+        stopped_processes = await self.disconnect(
+            close_chrome=True, release_profile_lease=False,
+        )
         await asyncio.sleep(max(0.0, float(FLOW_QUIC_RESTART_LOCK_WAIT_SECONDS)))
 
         try:
@@ -16568,44 +16622,133 @@ class FlowController:
         is_rate_limit = "rate limit" in str(marker).casefold() or cooldown_seconds > 0
         profile_name = str((self.profile or {}).get("name", "unknown"))
 
-        # Flow request throttling is not the QUIC/HTTP2 generic failure path. Keep its
-        # dedicated Flow-cookie reset and optional VPN rotation behavior unchanged.
+        # Rate-limit recovery is deliberately staged and independent of generic-error handling:
+        # four Flow-only cookie/session refreshes first, then four full Chrome QUIC recovery rounds.
         if is_rate_limit:
-            if self._flow_generic_error_recovery_used:
-                await asyncio.to_thread(rotate_adguard_windows_vpn, f"repeat {marker}")
-                raise FlowGenerationFailedError(
-                    f"Flow снова показал '{marker}', хотя cookie/session recovery уже выполнялось для этого задания."
+            rate_limit_max = max(1, int(FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET))
+            rate_limit_used = max(0, int(getattr(self, "_flow_rate_limit_recoveries_used", 0) or 0))
+
+            # Stage 1: clear only Flow cookies, reload Flow, and explicitly create a fresh Agent session.
+            if rate_limit_used < rate_limit_max:
+                rate_limit_attempt = rate_limit_used + 1
+                self._flow_rate_limit_recoveries_used = rate_limit_attempt
+                log.warning(
+                    "[Flow Rate Limit Recovery] Ограничение запросов для %s: cookie/session recovery %s/%s; "
+                    "очищаю только Flow cookies, перезагружаю страницу и создаю новую Agent-сессию.",
+                    profile_name, rate_limit_attempt, rate_limit_max,
                 )
-            self._flow_generic_error_recovery_used = True
+                try:
+                    await self._clear_flow_scoped_cookies()
+                except Exception as exc:
+                    log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
+                if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY and rate_limit_attempt == 1:
+                    log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
+                    await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
+                else:
+                    log.info(
+                        "[Flow Rate Limit Recovery] Раунд %s/%s без VPN-ротации: обновляю только Flow cookies/session.",
+                        rate_limit_attempt, rate_limit_max,
+                    )
+                reload_timeout_ms = min(
+                    int(FLOW_PAGE_NAVIGATION_TIMEOUT_MS), int(FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS),
+                )
+                log.info(
+                    "[Flow Rate Limit Recovery] Перезагружаю Flow; тайм-аут %s секунд.",
+                    max(1, reload_timeout_ms // 1000),
+                )
+                try:
+                    await self.page.reload(wait_until="commit", timeout=reload_timeout_ms)
+                except Exception as exc:
+                    if self.page is None or self.page.is_closed():
+                        raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
+                    log.warning("[Flow Rate Limit Recovery] reload вернул %s: %s", type(exc).__name__, str(exc)[:160])
+                await asyncio.sleep(1.5)
+                consent_dismissed = await self._dismiss_flow_cookie_consent(
+                    "immediately after Flow rate-limit cookie cleanup/reload"
+                )
+                if consent_dismissed:
+                    await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
+                await self.ensure_mode("Video" if kind == "video" else "Image")
+                await self._dismiss_flow_cookie_consent("after Flow editor became ready")
+                await self.check_for_block_or_quota()
+                session_started = await self.start_new_agent_session()
+                if not session_started:
+                    log.warning(
+                        "[Flow Rate Limit Recovery] Не удалось подтвердить History → Create new session для %s; "
+                        "следующий QUIC fallback всё равно повторит полный сброс сессии.",
+                        profile_name,
+                    )
+                if cooldown_seconds > 0:
+                    jitter_min, jitter_max = FLOW_RATE_LIMIT_RECOVERY_JITTER_SECONDS
+                    jitter = random.uniform(
+                        max(0.0, float(jitter_min)), max(float(jitter_min), float(jitter_max)),
+                    )
+                    effective_pause = float(cooldown_seconds) + jitter
+                    log.info(
+                        "[Flow Rate Limit] Выдерживаю паузу %.1fs (база %.1fs + рассинхронизация %.1fs) перед повторной отправкой.",
+                        effective_pause, float(cooldown_seconds), jitter,
+                    )
+                    await asyncio.sleep(effective_pause)
+                return
+
+            # Stage 2: the cookie/session-only stage did not clear the rate limit.
+            # Reuse the manually tested full QUIC restart flow, but give rate limits
+            # their own four-round budget and alternate Disabled <-> Default each time.
+            rate_limit_quic_max = max(1, int(FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS))
+            rate_limit_quic_used = max(
+                0, int(getattr(self, "_flow_rate_limit_quic_recoveries_used", 0) or 0)
+            )
+            if rate_limit_quic_used >= rate_limit_quic_max:
+                log.error(
+                    "[Flow Rate Limit Recovery] Профиль %s: исчерпаны оба этапа — %s cookie/session и "
+                    "%s QUIC recovery-раунда; передаю задачу в failover для замены браузера/профиля.",
+                    profile_name, rate_limit_max, rate_limit_quic_max,
+                )
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate limit persisted after {rate_limit_max} cookie/session and "
+                    f"{rate_limit_quic_max} QUIC recovery rounds on {profile_name}."
+                )
+            if not ENABLE_FLOW_QUIC_TOGGLE_RECOVERY or not AUTO_LAUNCH_CHROME:
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate limit persisted after {rate_limit_max} cookie/session rounds on {profile_name}; "
+                    "the QUIC/Chrome restart fallback is disabled or Chrome auto-launch is unavailable."
+                )
+
+            rate_limit_quic_attempt = rate_limit_quic_used + 1
+            if rate_limit_quic_used == 0:
+                self._flow_quic_recovery_modes_for_target = _flow_quic_modes_after_current(
+                    self._flow_quic_mode_active, rate_limit_quic_max,
+                )
+            self._flow_rate_limit_quic_recoveries_used = rate_limit_quic_attempt
+            recovery_modes = tuple(
+                getattr(self, "_flow_quic_recovery_modes_for_target", ())
+            )
+            selected_mode = (
+                recovery_modes[rate_limit_quic_attempt - 1]
+                if rate_limit_quic_attempt <= len(recovery_modes) else "unknown"
+            )
             log.warning(
-                "[Flow Rate Limit Recovery] Новое ограничение запросов для %s: очищаю только Flow cookies, "
-                "перезагружаю страницу и создаю новую Agent-сессию.", profile_name,
+                "[Flow Rate Limit QUIC Recovery] Профиль %s: после %s/%s cookie/session циклов "
+                "запускаю полный QUIC recovery %s/%s, режим=%s%s.",
+                profile_name, rate_limit_used, rate_limit_max,
+                rate_limit_quic_attempt, rate_limit_quic_max, selected_mode.upper(),
+                _chrome_quic_mode_log_suffix(selected_mode)
+                if selected_mode in {"default", "disabled", "enabled"} else "",
             )
             try:
-                await self._clear_flow_scoped_cookies()
+                await self._recover_with_quic_toggle(kind, rate_limit_quic_attempt)
+            except (FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError):
+                raise
             except Exception as exc:
-                log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
-            await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
-            try:
-                await self.page.reload(wait_until="commit", timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS)
-            except Exception as exc:
-                if self.page is None or self.page.is_closed():
-                    raise FlowTechnicalError("Flow rate-limit recovery: вкладка закрылась при reload.") from exc
-                log.warning("[Flow Rate Limit Recovery] reload вернул %s: %s", type(exc).__name__, str(exc)[:160])
-            await asyncio.sleep(1.5)
-            consent_dismissed = await self._dismiss_flow_cookie_consent(
-                "immediately after Flow rate-limit cookie cleanup/reload"
+                raise FlowRateLimitRecoveryExhausted(
+                    f"Flow rate-limit QUIC recovery {rate_limit_quic_attempt}/{rate_limit_quic_max} "
+                    f"failed for {profile_name}: {exc}"
+                ) from exc
+
+            raise FlowRateLimitQuicRecoveryRetry(
+                f"Rate-limit QUIC recovery {rate_limit_quic_attempt}/{rate_limit_quic_max} completed; "
+                "resend the same prompt and references."
             )
-            if consent_dismissed:
-                await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS)
-            await self.ensure_mode("Video" if kind == "video" else "Image")
-            await self._dismiss_flow_cookie_consent("after Flow editor became ready")
-            await self.check_for_block_or_quota()
-            await self.start_new_agent_session()
-            if cooldown_seconds > 0:
-                log.info("[Flow Rate Limit] Выдерживаю паузу %.0fs перед повторной отправкой.", cooldown_seconds)
-                await asyncio.sleep(cooldown_seconds)
-            return
 
         if not should_use_flow_quic_toggle_recovery(marker):
             raise FlowGenerationFailedError(
@@ -16697,10 +16840,12 @@ class FlowController:
                     f"rate limit: {rate_limit_marker}",
                     cooldown_seconds=FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS,
                 )
-                raise FlowTechnicalError(
-                    "Flow показал ограничение частоты запросов. Cookies flow.google.com очищены, "
-                    "страница перезагружена, History → Create new session выполнено; "
-                    f"выдержана пауза {FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS:.0f}s. Повторяю текущий prompt."
+                raise FlowRateLimitRecoveryRetry(
+                    "Flow показал ограничение частоты запросов. Flow cookies очищены, страница перезагружена, "
+                    "History → Create new session выполнено; "
+                    f"выдержана пауза {FLOW_RATE_LIMIT_RECOVERY_PAUSE_SECONDS:.0f}s. "
+                    f"Повторяю тот же prompt после recovery {self._flow_rate_limit_recoveries_used}/"
+                    f"{FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET}."
                 )
 
         # New Flow builds render a dark error card in the left gallery while the Agent
@@ -19200,9 +19345,11 @@ class FlowController:
         self._last_policy_reference_drop = False
         self._last_policy_celebrity_seen = False
         video_wrong_media_retry_used = False
-        # One cookie-clear/reload/History-session recovery is allowed for this media target.
-        # It covers both generic Flow errors and the new localized request-rate warning.
+        # Generic/QUIC recovery and localized request-rate recovery have independent budgets.
+        # Rate limits get four cookie/session rounds first, then four full QUIC/Chrome rounds.
         self._flow_generic_error_recovery_used = False
+        self._flow_rate_limit_recoveries_used = 0
+        self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_instant_generic_error_detected = False
         self._flow_last_enter_at = None
 
@@ -19554,6 +19701,44 @@ class FlowController:
                 await asyncio.sleep(0.8)
                 continue
 
+            except FlowRateLimitRecoveryRetry as e:
+                last_error = e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow Rate Limit Recovery] Профиль %s: recovery %s/%s выполнен; "
+                    "разрешаю дополнительную отправку того же prompt без смены браузера "
+                    "(технический бюджет %s, всего отправок %s).",
+                    (self.profile or {}).get("name", "unknown"),
+                    self._flow_rate_limit_recoveries_used, FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                    standard_attempt_limit, prompt_submission_limit,
+                )
+                await asyncio.sleep(0.8)
+                continue
+            except FlowRateLimitQuicRecoveryRetry as e:
+                last_error = e
+                standard_attempt_limit += 1
+                prompt_submission_limit += 1
+                log.warning(
+                    "[Flow Rate Limit QUIC Recovery] Профиль %s: QUIC recovery %s/%s выполнен; "
+                    "повторяю тот же prompt и references в перезапущенном Chrome (всего отправок %s).",
+                    (self.profile or {}).get("name", "unknown"),
+                    self._flow_rate_limit_quic_recoveries_used, FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS,
+                    prompt_submission_limit,
+                )
+                await asyncio.sleep(0.8)
+                continue
+            except FlowRateLimitRecoveryExhausted as e:
+                last_error = e
+                log.error(
+                    "[Flow Rate Limit Recovery] %s: исчерпаны %s cookie/session + %s QUIC recovery-раундов; "
+                    "прекращаю повторы в этом Chrome и перехожу к замене профиля. Причина: %s",
+                    (self.profile or {}).get("name", "unknown"),
+                    FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET,
+                    FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS,
+                    str(e)[:220],
+                )
+                break
             except FlowQuicRecoveryRetry as e:
                 last_error = e
                 if standard_attempt_limit - base_standard_attempt_limit >= self._flow_quic_extra_attempt_limit:
@@ -20093,8 +20278,8 @@ def rewrite_flow_prompt_after_audio_failure(
     """
     raw = str(original_prompt or "").strip()
     core = _flow_prompt_core(raw).strip() or raw[:5000]
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("video", ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
+    style_description = visual_style_description("video", _current_visual_style_id())
     failure_excerpt = re.sub(r"\s+", " ", str(failure_text or "audio generation failed")).strip()[-700:]
 
     request = f"""You are simplifying a Google Flow video prompt after its audio-generation subsystem failed.
@@ -20195,8 +20380,8 @@ def rewrite_flow_prompt_after_technical_failure(
     if policy_pos >= 0:
         raw = raw[:policy_pos].rstrip()
     core = _flow_prompt_core(raw).strip() or raw[:5000]
-    style_name = visual_style_label(ACTIVE_VISUAL_STYLE_ID)
-    style_description = visual_style_description("video", ACTIVE_VISUAL_STYLE_ID)
+    style_name = visual_style_label(_current_visual_style_id())
+    style_description = visual_style_description("video", _current_visual_style_id())
     request = f"""You are simplifying a Google Flow video prompt after a technical generation failure.
 This is NOT a content-policy bypass request. Keep the harmless narrative purpose, era, setting,
 visible characters and their identity, and the selected visual style: {style_name}.
@@ -20871,8 +21056,8 @@ async def ensure_character_reference_images(
             )
         }
         # Preserve legacy realistic reference filenames; only painterly references need a style-specific variant.
-        if ACTIVE_VISUAL_STYLE_ID != "realistic":
-            identity_payload["visual_style_id"] = ACTIVE_VISUAL_STYLE_ID
+        if _current_visual_style_id() != "realistic":
+            identity_payload["visual_style_id"] = _current_visual_style_id()
         identity_hash = hashlib.sha256(
             json.dumps(identity_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -21709,7 +21894,7 @@ def render_slide(
             if not vpy_path.exists():
                 return False
             temp_out = output_path.with_suffix('.temp.mp4')
-            grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(
+            grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(
                 *FILM_GRAIN_STRENGTH)
             contrast = round(random.uniform(*COLOR_CONTRAST_JITTER), 3)
             brightness = round(random.uniform(*COLOR_BRIGHTNESS_JITTER), 3)
@@ -21795,7 +21980,7 @@ def image_to_clip(image_path: Path, output_path: Path, duration: float) -> bool:
     contrast = random.uniform(*COLOR_CONTRAST_JITTER)
     brightness = random.uniform(*COLOR_BRIGHTNESS_JITTER)
     saturation = random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
 
     # Upscale to 4K before zoompan so the 12-15% crop movement is sampled down
     # to FHD smoothly, rather than exposing source-pixel stepping on small JPGs.
@@ -22707,7 +22892,7 @@ def _render_parallax_slide_impl(
 
     # Keep the existing visual character controls, but combine them with the
     # relative displacement of foreground and background from the depth map.
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(*FILM_GRAIN_STRENGTH)
     contrast = round(random.uniform(*COLOR_CONTRAST_JITTER), 3)
     brightness = round(random.uniform(*COLOR_BRIGHTNESS_JITTER), 3)
     saturation = round(random.uniform(*COLOR_SATURATION_JITTER), 3)
@@ -26683,7 +26868,7 @@ def build_unified_look_filter(
     """Return one subtle style-aware finishing filter, deliberately placed before ASS subtitles."""
     if not ENABLE_UNIFIED_LOOK_PASS:
         return ""
-    style = normalize_visual_style(visual_style_id or ACTIVE_VISUAL_STYLE_ID)
+    style = normalize_visual_style(visual_style_id or _current_visual_style_id())
     if style in {"comic_explainer", "cartoon_2d"}:
         return "eq=contrast=1.015:saturation=1.0"
     if style != "realistic":
@@ -27436,7 +27621,7 @@ def normalize_intro_clip_duration(
     crop = random.uniform(0.950, 0.962)
     contrast, brightness, saturation = random.uniform(*COLOR_CONTRAST_JITTER), random.uniform(
         *COLOR_BRIGHTNESS_JITTER), random.uniform(*COLOR_SATURATION_JITTER)
-    grain = 1 if ACTIVE_VISUAL_STYLE_ID in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
+    grain = 1 if _current_visual_style_id() in {"comic_explainer", "cartoon_2d"} else random.randint(2, 3)
     if hook_plan.get("enabled"):
         split_after_speed = float(hook_plan["split_seconds"]) * speed_factor
         vf = build_hook_punchin_video_filter(
@@ -27528,8 +27713,9 @@ def normalize_intro_clip_duration(
 class ParallelFlowWorkerPool:
     """1..4 independent browser workers that prefetch raw media only.
 
-    Image QA, mastering, timeline ordering, final stitching, audio mix, covers,
-    and the single-threaded MiDaS render remain sequential in the main pipeline.
+    Workers stream raw-media results to the main scene loop. QA and mastering run
+    in timeline order as each scene becomes ready; blocking FFmpeg and safety-review
+    calls are offloaded so the asyncio browser workers remain responsive. MiDaS renders asynchronously.
     """
 
     def __init__(self, manager: FlowAccountManager, playwright):
@@ -27542,14 +27728,19 @@ class ParallelFlowWorkerPool:
 
     async def generate(
             self, jobs: list[dict[str, Any]], *, grid_manifest_path: Path | None = None,
-            visual_style_id: str | None = None,
+            visual_style_id: str | None = None, on_job_result: Any | None = None,
+            stream_queue: asyncio.Queue | None = None, expected_job_count: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         configured_worker_count = normalize_parallel_workers(FLOW_PARALLEL_WORKERS)
-        if not jobs:
+        if not jobs and stream_queue is None:
             return {}
-        # Do not launch idle staggered Chrome workers when a small queue has fewer
-        # pending items (especially intro: start min(workers, missing_intro)).
-        worker_count = min(configured_worker_count, len(jobs))
+        # A live producer may deliver scene jobs after the workers have started.
+        # Size the pool from the known upper bound, while ordinary callers retain
+        # the previous min(workers, already queued jobs) behaviour.
+        worker_budget = max(len(jobs), max(0, int(expected_job_count or 0)))
+        if worker_budget <= 0:
+            return {}
+        worker_count = min(configured_worker_count, worker_budget)
         worker_ids = flow_parallel_worker_ids(worker_count)
         # The sequential manager may have left one browser open during prompt/reference
         # preparation. Close only that controller before workers acquire exclusive leases.
@@ -27563,6 +27754,55 @@ class ParallelFlowWorkerPool:
 
         queues = {"video": asyncio.Queue(), "image": asyncio.Queue()}
         results: dict[str, dict[str, Any]] = {}
+        published_job_keys: set[str] = set()
+        submitted_jobs: list[dict[str, Any]] = list(jobs)
+        queue_changed_event = asyncio.Event()
+        stream_finished_event = asyncio.Event()
+
+        def publish_job_result(job_key: str, result: dict[str, Any]) -> None:
+            key = str(job_key)
+            if key in published_job_keys:
+                return
+            payload = dict(result or {})
+            results[key] = payload
+            published_job_keys.add(key)
+            if callable(on_job_result):
+                try:
+                    on_job_result(key, payload)
+                except Exception as callback_exc:
+                    log.warning(
+                        "[Parallel Flow] Не удалось передать событие готовности %s: %s",
+                        key, str(callback_exc)[:180],
+                    )
+
+        def publish_grid_source_results(
+                grid_job: dict[str, Any], *, saved_source_keys: set[str] | None = None,
+                fallback_jobs: list[dict[str, Any]] | None = None, reason: str = "grid_recovery",
+        ) -> None:
+            saved_keys = set(saved_source_keys or set())
+            fallback_keys = set()
+            for fallback_job in fallback_jobs or []:
+                fallback_key = str(fallback_job.get("key", ""))
+                suffix = ":grid-fallback"
+                fallback_keys.add(fallback_key[:-len(suffix)] if fallback_key.endswith(suffix) else fallback_key)
+            source_jobs = grid_job.get("grid_source_jobs", [])
+            for source_job in source_jobs if isinstance(source_jobs, list) else []:
+                if not isinstance(source_job, dict):
+                    continue
+                source_key = str(source_job.get("key", "") or "")
+                if not source_key or source_key in published_job_keys or source_key in fallback_keys:
+                    continue
+                target_path = Path(str(source_job.get("target_file", "")))
+                if source_key in saved_keys and is_valid_image(target_path):
+                    publish_job_result(source_key, {
+                        "ok": True, "path": str(target_path), "worker": "grid", "kind": "image",
+                    })
+                else:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(target_path), "worker": "grid", "kind": "image",
+                        "error": str(reason or "grid_slot_not_saved")[:500],
+                    })
+
         for position, job in enumerate(jobs):
             kind = str(job.get("kind", "")).casefold()
             if kind not in queues:
@@ -27572,12 +27812,56 @@ class ParallelFlowWorkerPool:
             item["key"] = job_key
             queues[kind].put_nowait(item)
 
+        stream_feed_task: asyncio.Task | None = None
+        if stream_queue is not None:
+            async def _feed_stream_jobs() -> None:
+                try:
+                    while True:
+                        incoming = await stream_queue.get()
+                        try:
+                            if incoming is None:
+                                break
+                            if not isinstance(incoming, dict):
+                                log.warning("[Parallel Flow] Игнорирую некорректное потоковое задание: %s", type(incoming).__name__)
+                                continue
+                            kind = str(incoming.get("kind", "")).casefold()
+                            job_key = str(incoming.get("key") or f"{kind}:stream:{len(submitted_jobs)}")
+                            if kind not in queues:
+                                publish_job_result(job_key, {
+                                    "ok": False, "worker": "pool", "kind": kind,
+                                    "error": f"unsupported_parallel_flow_job_kind:{kind}",
+                                })
+                                continue
+                            item = dict(incoming)
+                            item["key"] = job_key
+                            submitted_jobs.append(item)
+                            queues[kind].put_nowait(item)
+                            queue_changed_event.set()
+                        finally:
+                            stream_queue.task_done()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as stream_exc:
+                    log.exception("[Parallel Flow] Потоковая очередь завершилась с ошибкой: %s", stream_exc)
+                finally:
+                    stream_finished_event.set()
+                    queue_changed_event.set()
+
+            stream_feed_task = asyncio.create_task(
+                _feed_stream_jobs(), name="flow-stream-job-feeder",
+            )
+
         # Be defensive if a caller changes the setting after pool construction.
         for worker_id in worker_ids:
             if worker_id not in self.worker_managers:
                 self.worker_managers[worker_id] = self.root_manager.clone_for_worker(worker_id)
+        anticipated_video_jobs = queues["video"].qsize()
+        anticipated_image_jobs = (
+            max(0, worker_budget - anticipated_video_jobs)
+            if stream_queue is not None else queues["image"].qsize()
+        )
         preferences = assign_parallel_worker_preferences(
-            queues["video"].qsize(), queues["image"].qsize(), worker_count,
+            anticipated_video_jobs, anticipated_image_jobs, worker_count,
         )
         worker_span = "..".join((worker_ids[0], worker_ids[-1]))
         log.info(
@@ -27598,7 +27882,9 @@ class ParallelFlowWorkerPool:
             fallback_jobs = make_flow_grid_fallback_jobs(grid_record, original_by_key, reason=reason)
             for fallback_job in fallback_jobs:
                 queues["image"].put_nowait(fallback_job)
+                submitted_jobs.append(fallback_job)
             if fallback_jobs:
+                queue_changed_event.set()
                 log.warning(
                     "[Image Grid 2x2] Fallback 1x1 for %s scene(s) from %s: reason=%s; queued inside active W1..W4 pool.",
                     len(fallback_jobs), job.get("grid_id", "grid"), str(reason)[:180],
@@ -27621,7 +27907,15 @@ class ParallelFlowWorkerPool:
                 while True:
                     pending_kinds = {kind for kind, queue in queues.items() if not queue.empty()}
                     if not pending_kinds:
-                        break
+                        if stream_queue is None or stream_finished_event.is_set():
+                            break
+                        # Wait for the producer without polling. Clear then re-check
+                        # synchronously to avoid losing an enqueue notification.
+                        queue_changed_event.clear()
+                        if any(not queue.empty() for queue in queues.values()) or stream_finished_event.is_set():
+                            continue
+                        await queue_changed_event.wait()
+                        continue
                     available_kinds = {
                         kind for kind in pending_kinds
                         if worker_manager.worker_has_selectable_profile(kind)
@@ -27636,13 +27930,46 @@ class ParallelFlowWorkerPool:
                             )
                             for kind in pending_kinds
                         )
-                        if should_wait_for_parallel_profile(pending_kinds, available_kinds, temporarily_busy):
-                            await asyncio.sleep(0.20)
+                        stream_open = stream_queue is not None and not stream_finished_event.is_set()
+                        if should_wait_for_parallel_profile(
+                            pending_kinds, available_kinds, temporarily_busy,
+                            stream_open=stream_open,
+                        ):
+                            if temporarily_busy:
+                                await asyncio.sleep(0.20)
+                            else:
+                                # A live producer may currently have only video jobs queued
+                                # while every video-capable profile is at 10/10. Image jobs
+                                # are prepared and streamed later; retiring W1..W4 here
+                                # strands those future jobs in sequential fallback.
+                                # Wait for the feeder's next enqueue or its final sentinel.
+                                queue_changed_event.clear()
+                                if stream_finished_event.is_set():
+                                    continue
+                                pending_after_clear = {
+                                    kind for kind, queue in queues.items() if not queue.empty()
+                                }
+                                available_after_clear = {
+                                    kind for kind in pending_after_clear
+                                    if worker_manager.worker_has_selectable_profile(kind)
+                                }
+                                if available_after_clear:
+                                    continue
+                                busy_after_clear = any(
+                                    worker_manager.worker_has_selectable_profile(
+                                        kind, include_other_worker_leases=True,
+                                    )
+                                    for kind in pending_after_clear
+                                )
+                                if busy_after_clear:
+                                    await asyncio.sleep(0.20)
+                                else:
+                                    await queue_changed_event.wait()
                             continue
                         log.warning(
                             "[Parallel Flow] %s graceful stop: no selectable profile for pending queues=%s; "
-                            "remaining jobs return to sequential fallback.",
-                            worker_id, ",".join(sorted(pending_kinds)),
+                            "stream_open=%s; remaining jobs return to sequential fallback.",
+                            worker_id, ",".join(sorted(pending_kinds)), stream_open,
                         )
                         break
                     try:
@@ -27691,8 +28018,25 @@ class ParallelFlowWorkerPool:
                                     len(saved_slots), worker_id,
                                 )
                             reason = str(split_result.get("reason") or "partial_grid_validation")
-                            enqueue_grid_fallbacks(job, reason)
-                        results[job["key"]] = result_record
+                            saved_slot_names = {str(value).upper() for value in saved_slots}
+                            saved_source_keys: set[str] = set()
+                            for slot_name in saved_slot_names:
+                                slot_record = (grid_record.get("slots") or {}).get(slot_name, {})
+                                source_key = str(slot_record.get("job_id", "") or "")
+                                target_path = Path(str(slot_record.get("target_path", "")))
+                                if source_key and is_valid_image(target_path):
+                                    saved_source_keys.add(source_key)
+                            fallback_jobs = enqueue_grid_fallbacks(job, reason)
+                            publish_grid_source_results(
+                                job, saved_source_keys=saved_source_keys,
+                                fallback_jobs=fallback_jobs, reason=reason,
+                            )
+                        publish_job_result(job["key"], result_record)
+                        if job.get("from_grid_fallback"):
+                            fallback_key = str(job.get("key", ""))
+                            suffix = ":grid-fallback"
+                            if fallback_key.endswith(suffix):
+                                publish_job_result(fallback_key[:-len(suffix)], result_record)
                     except Exception as exc:
                         error_text = str(exc)[:1200]
                         results[job["key"]] = {
@@ -27709,7 +28053,17 @@ class ParallelFlowWorkerPool:
                                     slot_updates={slot: {"status": "fallback_1x1", "reason": grid_reason}
                                                   for slot in FLOW_IMAGE_GRID_2X2_SLOTS},
                                 )
-                                enqueue_grid_fallbacks(job, grid_reason)
+                                fallback_jobs = enqueue_grid_fallbacks(job, grid_reason)
+                                publish_grid_source_results(
+                                    job, saved_source_keys=set(),
+                                    fallback_jobs=fallback_jobs, reason=grid_reason,
+                                )
+                        publish_job_result(job["key"], results[job["key"]])
+                        if job.get("from_grid_fallback"):
+                            fallback_key = str(job.get("key", ""))
+                            suffix = ":grid-fallback"
+                            if fallback_key.endswith(suffix):
+                                publish_job_result(fallback_key[:-len(suffix)], results[job["key"]])
                         log.warning(
                             "[Parallel Flow] %s job=%s (%s) failed; sequential pipeline may retry: %s",
                             worker_id, job["key"], selected_kind, str(exc)[:260],
@@ -27733,10 +28087,76 @@ class ParallelFlowWorkerPool:
                     worker_manager.release_profile_lease(profile)
                 FLOW_WORKER_CONTEXT.reset(context_token)
 
-        await asyncio.gather(*(
-            run_worker(worker_id, preference)
-            for worker_id, preference in zip(worker_ids, preferences)
-        ))
+        try:
+            worker_outcomes = await asyncio.gather(*(
+                run_worker(worker_id, preference)
+                for worker_id, preference in zip(worker_ids, preferences)
+            ), return_exceptions=True)
+            if stream_feed_task is not None:
+                await stream_feed_task
+        finally:
+            if stream_feed_task is not None and not stream_feed_task.done():
+                stream_feed_task.cancel()
+                await asyncio.gather(stream_feed_task, return_exceptions=True)
+        for worker_id, outcome in zip(worker_ids, worker_outcomes):
+            if isinstance(outcome, BaseException):
+                log.error(
+                    "[Parallel Flow] %s worker завершился с ошибкой вне отдельного задания: %s",
+                    worker_id, str(outcome)[:300],
+                )
+
+        # A worker may stop gracefully when no unleased profile remains. Resolve
+        # every queued item so a streaming consumer never waits forever for an event.
+        for queue in queues.values():
+            while not queue.empty():
+                try:
+                    pending_job = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                queue.task_done()
+                pending_key = str(pending_job.get("key", ""))
+                reason = "no_parallel_profile_available"
+                failed_record = {
+                    "ok": False, "path": str(pending_job.get("target_file", "")),
+                    "worker": "pool", "kind": str(pending_job.get("kind", "")),
+                    "error": reason,
+                }
+                if pending_job.get("is_grid_job"):
+                    publish_grid_source_results(
+                        pending_job, saved_source_keys=set(), fallback_jobs=[], reason=reason,
+                    )
+                publish_job_result(pending_key, failed_record)
+                if pending_job.get("from_grid_fallback"):
+                    suffix = ":grid-fallback"
+                    if pending_key.endswith(suffix):
+                        publish_job_result(pending_key[:-len(suffix)], failed_record)
+
+        # Grid source keys are not queue items themselves. Resolve any that were
+        # not reported because of an unexpected worker exit or malformed manifest.
+        for queued_job in submitted_jobs:
+            if queued_job.get("is_grid_job"):
+                for source_job in queued_job.get("grid_source_jobs", []) or []:
+                    source_key = str(source_job.get("key", "") or "")
+                    if source_key and source_key not in published_job_keys:
+                        target_path = Path(str(source_job.get("target_file", "")))
+                        publish_job_result(source_key, {
+                            "ok": False, "path": str(target_path), "worker": "pool",
+                            "kind": "image", "error": "parallel_job_not_completed",
+                        })
+            elif queued_job.get("kind") == "image" and not queued_job.get("from_grid_fallback"):
+                source_key = str(queued_job.get("key", "") or "")
+                if source_key and source_key not in published_job_keys:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(queued_job.get("target_file", "")),
+                        "worker": "pool", "kind": "image", "error": "parallel_job_not_completed",
+                    })
+            elif queued_job.get("kind") == "video":
+                source_key = str(queued_job.get("key", "") or "")
+                if source_key and source_key not in published_job_keys:
+                    publish_job_result(source_key, {
+                        "ok": False, "path": str(queued_job.get("target_file", "")),
+                        "worker": "pool", "kind": "video", "error": "parallel_job_not_completed",
+                    })
         return results
 
 
@@ -29791,7 +30211,10 @@ async def process_project(
         playwright,
         selected_visual_style: str = "realistic",
         burn_subtitles: bool = False,
+        finalization_started_event: asyncio.Event | None = None,
 ) -> bool:
+    finalization_lock = getattr(manager, "project_finalization_lock", None)
+    finalization_lock_acquired = False
     manager.last_project_stop_reason = None
     log.info("[TTS Voice] Project=%s | channel=%s | voice=%s", folder.name, channel_name,
              get_channel_tts_voice(channel_name))
@@ -29856,6 +30279,7 @@ async def process_project(
         state.data["visual_style_id"] = project_style
         state.save()
     ACTIVE_VISUAL_STYLE_ID = project_style
+    project_visual_style_token = _ACTIVE_VISUAL_STYLE_CONTEXT.set(project_style)
     log.info("🎨 [Visual Style] %s (%s)", visual_style_label(project_style), project_style)
 
     # Remove only the obsolete failure/pending flags from the old edit_square UI.
@@ -30083,6 +30507,8 @@ async def process_project(
     parallax_render_futures: dict[int, Any] = {}
     parallax_render_tasks: dict[int, ParallaxRenderTask] = {}
     parallax_render_temp_paths: set[Path] = set()
+    parallel_generation_task: asyncio.Task | None = None
+    parallel_prompt_producer_task: asyncio.Task | None = None
 
     try:
         # 1. Audio
@@ -30863,24 +31289,29 @@ async def process_project(
                 "[Character Reference] Контроль случайного скачивания включён для %s локальных эталонов.",
                 len(known_character_reference_images),
             )
-        parallax_available = initialize_parallax_backend()
-        if parallax_available:
-            parallax_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="MiDaS-Parallax"
-            )
-            parallax_lifecycle_active = True
-        active_render_version = (
-            PARALLAX_RENDER_VERSION if parallax_available
-            else PARALLAX_FALLBACK_RENDER_VERSION
-        )
-        scene_render_changed = False
-
         # One-scene look-ahead: generate the next missing scene prompt in a worker
         # thread while Flow is waiting for the current image (and, if needed, while
         # the current still is rendered). This does not generate images in parallel,
         # does not reorder scenes, and does not write the shared project state from
         # the worker. A single look-ahead task avoids flooding Gemini or its key pool.
         prompt_prefetch_tasks: dict[int, asyncio.Task[str]] = {}
+
+        async def _review_scene_image_with_cache(
+                review_record: dict[str, Any], review_path: Path, *, context: str,
+                cache_field: str = "content_safety_review",
+        ) -> dict[str, Any]:
+            # review_image_with_cache mutates its record to persist the review cache.
+            # Run it against a shallow snapshot, then copy only the completed cache
+            # result back on the event-loop thread after the await.
+            review_snapshot = dict(review_record)
+            review_result = await asyncio.to_thread(
+                review_image_with_cache, review_snapshot, review_path,
+                context=context, cache_field=cache_field,
+            )
+            if cache_field in review_snapshot:
+                review_record[cache_field] = review_snapshot[cache_field]
+            return review_result
+
 
         async def _prefetch_scene_prompt(scene_index: int) -> str:
             upcoming = state.data["main_clips"][scene_index]
@@ -30957,10 +31388,31 @@ async def process_project(
             len(video_batch_indices), len(image_batch_indices), len(state.data["main_clips"]),
         )
         parallel_prefetched_images: set[int] = set()
+        parallel_job_events: dict[str, asyncio.Event] = {}
+        parallel_job_results: dict[str, dict[str, Any]] = {}
+        parallel_results: dict[str, dict[str, Any]] = {}
         parallel_pool = getattr(manager, "parallel_worker_pool", None)
         if parallel_pool is not None:
             parallel_jobs: list[dict[str, Any]] = []
-            parallel_image_jobs: list[dict[str, Any]] = []
+            grid_manifest_path = state.work_dir / "grid_manifest.json"
+            image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
+            candidate_image_indices: list[int] = []
+
+            # Register all expected image waiters up front. The producer will prepare
+            # each prompt/reference set in order and publish its raw job immediately.
+            for scene_index in image_batch_indices:
+                scene_record = state.data["main_clips"][scene_index]
+                image_target = Path(str(scene_record.get("image_path") or (
+                    state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
+                )))
+                if scene_record.get("flow_policy_exhausted"):
+                    continue
+                needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
+                if is_valid_image(image_target) and not needs_image_regeneration:
+                    continue
+                candidate_image_indices.append(scene_index)
+                parallel_job_events[f"scene-image:{scene_index}"] = asyncio.Event()
+
             # Prepare only missing raw video files. Mastering remains in the existing
             # sequential video branch, after these source files have been downloaded.
             for scene_index in video_batch_indices:
@@ -31064,200 +31516,504 @@ async def process_project(
                     "prompt": video_prompt, "target_file": raw_video_target,
                     "reference_images": video_references, "setting_era_lock": setting_era_lock,
                 })
+                parallel_job_events[f"scene-video:{scene_index}"] = asyncio.Event()
 
-            # Prepare prompts and references serially, then let W1..W4 generate only
-            # missing JPG source media. Image QA/content-safety checks remain below.
-            for scene_index in image_batch_indices:
-                scene_record = state.data["main_clips"][scene_index]
-                image_target = Path(str(scene_record.get("image_path") or (
-                    state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
-                )))
-                if is_valid_image(image_target) or int(scene_record.get("quality_retry_count", 0) or 0) > 0:
-                    # Keep an in-progress QA retry on the exact serial prompt path.
-                    continue
-                scene_prompt_plan = (
-                    state.data.get("scene_plan", [""])[scene_index]
-                    if scene_index < len(state.data.get("scene_plan", [])) else ""
-                )
-                saved_prompt = str(scene_record.get("prompt", "") or "")
-                saved_prompt_lower = saved_prompt.casefold()
-                if any(marker in saved_prompt_lower for marker in (
-                    "video shot", "camera movement", "continuous realistic motion", "controlled camera movement"
-                )):
-                    scene_record["prompt"] = ""
-                else:
-                    cleaned_prompt = strip_character_identity_lock_sections(saved_prompt)
-                    if cleaned_prompt != saved_prompt:
-                        scene_record["prompt"] = cleaned_prompt
-                if not str(scene_record.get("prompt", "") or "").strip():
-                    scene_start = float(scene_record["start"])
-                    scene_end = float(scene_record["end"])
-                    before_text = get_text_for_timeslot(segments, max(0, scene_start - 40), scene_start)
-                    after_text = get_text_for_timeslot(segments, scene_end, min(audio_duration, scene_end + 40))
-                    scene_record["prompt"] = await asyncio.to_thread(
-                        generate_image_prompt,
-                        scene_index, str(scene_record.get("text", "")), before_text, after_text,
-                        scene_prompt_plan, chars, ctx,
-                        target_lang=project_lang, setting_era_lock=setting_era_lock,
-                        location_bible=analysis.get("location_bible", {}),
-                        character_bible=analysis.get("character_bible", {}),
-                    )
-                    state.save()
-                base_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(
-                        apply_youtube_content_safety_rules(str(scene_record["prompt"]), "image"),
-                        str(scene_record.get("text", "")),
-                    ), ctx, str(scene_record.get("text", "")),
-                )
-                base_prompt = apply_location_prompt_lock(
-                    base_prompt, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                base_prompt = apply_story_world_continuity_anchor(
-                    base_prompt, ctx, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                generation_prompt = make_full_color_edge_to_edge_prompt(base_prompt)
-                generation_prompt = apply_setting_text_language_rule(
-                    enforce_story_literal_visual_rules(generation_prompt, str(scene_record.get("text", ""))),
-                    ctx, str(scene_record.get("text", "")),
-                )
-                generation_prompt = apply_location_prompt_lock(
-                    generation_prompt, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                generation_prompt = apply_story_world_continuity_anchor(
-                    generation_prompt, ctx, analysis.get("location_bible", {}),
-                    str(scene_record.get("text", "")), scene_prompt_plan,
-                )
-                cast_mode = _scene_cast_mode(scene_prompt_plan)
-                protagonist_exclusion = protagonist_exclusion_instruction_for_scene(
-                    str(scene_record.get("text", "")), cast_mode, analysis.get("character_bible", {}),
-                )
-                if protagonist_exclusion:
-                    generation_prompt = (generation_prompt.rstrip() + "\n\n" + protagonist_exclusion).strip()
-                scene_references = references_for_scene(
-                    analysis.get("character_bible", {}),
-                    f"CAST={cast_mode}" if cast_mode else "",
-                    scene_record.get("prompt", ""),
-                    location_bible=analysis.get("location_bible", {}), scene_index=scene_index,
-                    scene_narration=str(scene_record.get("text", "")),
-                    scene_description="\n".join((str(scene_record.get("scene_description", "") or scene_prompt_plan), str(scene_record.get("prompt", "") or ""))),
-                )
-                if cast_mode == "NONE":
-                    # CAST=NONE may still carry an animal-companion or location-only etalon.
-                    # Apply the matching reference semantics without weakening the no-people rule.
-                    if scene_references:
-                        generation_prompt = add_reference_usage_instruction(
-                            generation_prompt, analysis.get("character_bible", {}), scene_references,
-                            shot_framing=scene_shot_framing(scene_prompt_plan),
-                        )
-                    generation_prompt = apply_cast_none_no_people_guard(
-                        generation_prompt, scene_prompt_plan, str(scene_record.get("text", "")),
-                    )
-                    generation_prompt = _apply_populated_humans_prompt(
-                        generation_prompt, str(scene_record.get("text", "")), scene_prompt_plan, analysis.get("character_bible", {}),
-                    )
-                else:
-                    generation_prompt = add_reference_usage_instruction(
-                        generation_prompt, analysis.get("character_bible", {}), scene_references,
-                        shot_framing=scene_shot_framing(scene_prompt_plan),
-                    )
-                generation_prompt = apply_scene_shot_framing_prompt(
-                    generation_prompt, scene_prompt_plan, reference_attached=bool(scene_references) and cast_mode != "NONE",
-                )
-                parallel_image_jobs.append({
-                    "key": f"scene-image:{scene_index}", "kind": "image",
-                    "prompt": generation_prompt, "target_file": image_target,
-                    "reference_images": scene_references, "setting_era_lock": setting_era_lock,
-                    "scene_index": scene_index, "scene_text": str(scene_record.get("text", "") or ""),
-                    "scene_plan": str(scene_prompt_plan or ""),
-                    "scene_description": str(scene_record.get("scene_description", "") or ""),
-                    "cast_mode": cast_mode, "media_type": str(scene_record.get("media_type", "image")),
-                    "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
-                    "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
-                })
-            grid_jobs: list[dict[str, Any]] = []
-            image_grid_manifest: dict[str, Any] = {"version": 1, "grids": []}
-            grid_manifest_path = state.work_dir / "grid_manifest.json"
-            original_image_jobs_by_key = {str(job["key"]): dict(job) for job in parallel_image_jobs}
-            if parallel_image_jobs:
-                grid_jobs, standalone_image_jobs, image_grid_manifest = build_flow_image_grid_batches(
-                    parallel_image_jobs, state.work_dir, enabled=bool(ENABLE_IMAGE_GRID_2X2),
-                    visual_style_id=project_style,
-                )
-                parallel_jobs.extend(grid_jobs)
-                parallel_jobs.extend(standalone_image_jobs)
-            if parallel_jobs:
-                log.info(
-                    "[Parallel Flow] Основной этап: сырая генерация %s заданий (%s grid 2x2 + %s обычных JPG/видео); "
-                    "QA, мастеринг, MiDaS и итоговая склейка остаются последовательными.",
-                    len(parallel_jobs), len(grid_jobs), len(standalone_image_jobs) if parallel_image_jobs else 0,
-                )
-                parallel_results = await parallel_pool.generate(
-                    parallel_jobs, grid_manifest_path=grid_manifest_path,
-                    visual_style_id=project_style,
-                )
 
-                # Grid splitting and all grid-to-1x1 recovery now happen inside the
-                # worker immediately after the raw JPEG download. This is only a final
-                # manifest/file reconciliation; it must never launch another pool.
-                try:
-                    disk_manifest = json.loads(grid_manifest_path.read_text(encoding="utf-8")) if grid_manifest_path.is_file() else image_grid_manifest
-                except Exception as manifest_exc:
-                    log.warning("[Image Grid 2x2] Финальная сверка манифеста не удалась: %s", manifest_exc)
-                    disk_manifest = image_grid_manifest
-                for grid_record in disk_manifest.get("grids", []) if isinstance(disk_manifest, dict) else []:
-                    grid_id = str(grid_record.get("grid_id", ""))
-                    grid_result = parallel_results.get(f"image-grid:{grid_id}", {})
-                    split_result = grid_result.get("split_result", {}) if isinstance(grid_result, dict) else {}
-                    if split_result.get("saved_slots"):
-                        seam = split_result.get("seam") or {}
-                        size = split_result.get("size") or (0, 0)
-                        log.debug(
-                            "[Image Grid 2x2] Reconciled %s: saved=%s/4, source=%sx%s, seam=(%s,%s)",
-                            grid_id, len(split_result.get("saved_slots", [])), size[0], size[1],
-                            seam.get("center_x", "?"), seam.get("center_y", "?"),
-                        )
-                    updates: dict[str, dict[str, Any]] = {}
-                    for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
-                        slot_record = grid_record.get("slots", {}).get(slot, {})
-                        scene_index = int(slot_record.get("scene_index", -1))
-                        target_path = Path(str(slot_record.get("target_path", "")))
-                        if scene_index < 0:
-                            continue
-                        if is_valid_image(target_path):
-                            parallel_prefetched_images.add(scene_index)
-                            if str(slot_record.get("status", "")) != "saved":
-                                updates[slot] = {
-                                    "status": "saved", "saved_path": str(target_path),
-                                    "reconciled": True,
-                                }
-                        elif str(slot_record.get("status", "")) == "saved":
-                            updates[slot] = {
-                                "status": "fallback_1x1", "reason": "reconciliation_missing_tile",
-                            }
-                            log.warning(
-                                "[Image Grid 2x2] %s/%s marked saved but file is missing; sequential 1x1 stage will recover scene %s.",
-                                grid_id, slot, scene_index + 1,
+            async def _produce_parallel_image_jobs() -> None:
+                strict_grid_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                grid_sequence = 0
+                producer_aborted = False
+                # Start the first available Flow windows without waiting for a full 2x2
+                # grid. Later scenes still use compatible 2x2 batches when they fill
+                # within a bounded four-scene preparation window.
+                image_warmup_jobs_remaining = (
+                    min(
+                        normalize_parallel_workers(FLOW_PARALLEL_WORKERS),
+                        len(candidate_image_indices),
+                    )
+                    if ENABLE_IMAGE_GRID_2X2 else 0
+                )
+                grid_window_size = 4
+                prepared_in_grid_window = 0
+                image_order = {
+                    str(f"scene-image:{scene_index}"): order
+                    for order, scene_index in enumerate(image_batch_indices)
+                }
+
+                async def _enqueue_grid_group(group: list[dict[str, Any]]) -> None:
+                    nonlocal grid_sequence
+                    grid_sequence += 1
+                    batch_work_dir = (
+                        state.work_dir / "_stream_grid_batches" / f"batch_{grid_sequence:04d}"
+                    )
+                    grid_jobs, _, _ = build_flow_image_grid_batches(
+                        group, batch_work_dir, enabled=True, visual_style_id=project_style,
+                    )
+                    if len(grid_jobs) != 1:
+                        # Defensive degradation: if the strict four-scene packer
+                        # refuses a batch, keep the same scenes as separate 1x1 jobs.
+                        for source_job in group:
+                            await parallel_stream_queue.put(source_job)
+                        return
+
+                    grid_job = grid_jobs[0]
+                    grid_id = f"stream_grid_{grid_sequence:04d}"
+                    raw_grid_path = state.work_dir / f"{grid_id}_raw.jpg"
+                    raw_grid_path.unlink(missing_ok=True)
+                    grid_record = grid_job.get("grid_manifest_record")
+                    if not isinstance(grid_record, dict):
+                        for source_job in group:
+                            await parallel_stream_queue.put(source_job)
+                        return
+
+                    grid_record["grid_id"] = grid_id
+                    grid_record["raw_grid_path"] = str(raw_grid_path)
+                    grid_job["key"] = f"image-grid:{grid_id}"
+                    grid_job["grid_id"] = grid_id
+                    grid_job["target_file"] = raw_grid_path
+                    grid_job["grid_manifest_record"] = copy.deepcopy(grid_record)
+                    grid_job["grid_slots"] = grid_record.get("slots", {})
+                    # Merge the new grid against the latest on-disk manifest under
+                    # the same lock used by worker status updates. This prevents a
+                    # later producer append from restoring stale "planned" statuses.
+                    with FLOW_IMAGE_GRID_MANIFEST_LOCK:
+                        try:
+                            current_manifest = (
+                                json.loads(grid_manifest_path.read_text(encoding="utf-8"))
+                                if grid_manifest_path.is_file() else {"version": 1, "grids": []}
                             )
-                    if updates:
-                        _flow_update_grid_manifest(
-                            grid_manifest_path, grid_id,
-                            status="partial" if any(v.get("status") == "saved" for v in grid_record.get("slots", {}).values()) else "fallback_1x1",
-                            slot_updates=updates,
+                        except Exception:
+                            current_manifest = {"version": 1, "grids": []}
+                        if not isinstance(current_manifest, dict):
+                            current_manifest = {"version": 1, "grids": []}
+                        current_grids = current_manifest.get("grids", [])
+                        if not isinstance(current_grids, list):
+                            current_grids = []
+                        current_grids.append(copy.deepcopy(grid_record))
+                        current_manifest["version"] = 1
+                        current_manifest["grids"] = current_grids
+                        atomic_write_json(grid_manifest_path, current_manifest)
+                        image_grid_manifest.clear()
+                        image_grid_manifest.update(current_manifest)
+                    log.info(
+                        "[Streaming Flow] Подготовлена совместимая grid-группа %s: сцены %s; "
+                        "отправляю её в свободный W1..W4.",
+                        grid_id, ",".join(str(int(item.get("scene_index", -1)) + 1) for item in group),
+                    )
+                    await parallel_stream_queue.put(grid_job)
+
+                async def _flush_grid_window(reason: str) -> None:
+                    """Publish partial compatible buckets instead of holding them to project end."""
+                    mixed_grid_candidates: list[dict[str, Any]] = []
+                    flushed_single_count = 0
+                    for (cast_key, reference_key, location_scope), remainder in list(strict_grid_buckets.items()):
+                        pending_jobs = list(remainder)
+                        if not pending_jobs:
+                            continue
+                        if (
+                            str(cast_key).upper() == "NONE"
+                            and not reference_key
+                            and str(location_scope).upper() != "FLASHBACK"
+                        ):
+                            mixed_grid_candidates.extend(pending_jobs)
+                        else:
+                            for source_job in pending_jobs:
+                                await parallel_stream_queue.put(source_job)
+                            flushed_single_count += len(pending_jobs)
+                    strict_grid_buckets.clear()
+
+                    mixed_grid_candidates.sort(
+                        key=lambda item: image_order.get(str(item.get("key", "")), len(image_order))
+                    )
+                    complete_mixed_count = len(mixed_grid_candidates) // 4
+                    for batch_number in range(complete_mixed_count):
+                        group = mixed_grid_candidates[batch_number * 4:(batch_number + 1) * 4]
+                        await _enqueue_grid_group(group)
+                    mixed_remainder = mixed_grid_candidates[complete_mixed_count * 4:]
+                    for image_job in mixed_remainder:
+                        await parallel_stream_queue.put(image_job)
+                    flushed_single_count += len(mixed_remainder)
+
+                    if flushed_single_count:
+                        log.info(
+                            "[Streaming Flow] Окно подготовки закрыто (%s): %s неполных/несовместимых сцен "
+                            "отправлены как 1x1, не ожидая окончания всего проекта.",
+                            reason, flushed_single_count,
                         )
 
-                for scene_index in image_batch_indices:
-                    image_record = state.data["main_clips"][scene_index]
-                    image_path_for_result = Path(str(image_record.get("image_path", "")))
-                    result = parallel_results.get(f"scene-image:{scene_index}", {})
-                    fallback_result = parallel_results.get(f"scene-image:{scene_index}:grid-fallback", {})
-                    if ((result.get("ok") or fallback_result.get("ok")) and is_valid_image(image_path_for_result)):
-                        parallel_prefetched_images.add(scene_index)
+                if ENABLE_IMAGE_GRID_2X2:
+                    log.info(
+                        "[Streaming Flow] Быстрый старт: первые %s image-сцен отправляются в W1..W4 "
+                        "сразу как 1x1; далее окно совместимых grid-групп — не более %s подготовленных сцен.",
+                        image_warmup_jobs_remaining, grid_window_size,
+                    )
+                else:
+                    log.info(
+                        "[Streaming Flow] Image grid отключён: каждая сцена отправляется в W1..W4 "
+                        "как 1x1 сразу после готовности prompt/references."
+                    )
+
+                try:
+                    for scene_index in candidate_image_indices:
+                        count_for_grid_window = False
+                        scene_record = state.data["main_clips"][scene_index]
+                        image_target = Path(str(scene_record.get("image_path") or (
+                            state.media_dir / f"scene_{scene_index + 1:04d}.jpg"
+                        )))
+                        try:
+                            needs_image_regeneration = bool(scene_record.get("needs_regeneration"))
+                            quality_retry_count = max(
+                                0, int(scene_record.get("quality_retry_count", 0) or 0)
+                            )
+                            saved_quality_issues_raw = scene_record.get("quality_issues", [])
+                            saved_quality_issues = (
+                                [str(item).strip() for item in saved_quality_issues_raw if str(item).strip()]
+                                if isinstance(saved_quality_issues_raw, list) else []
+                            )
+                            if scene_record.get("flow_policy_exhausted"):
+                                result_key = f"scene-image:{scene_index}"
+                                parallel_job_results[result_key] = {
+                                    "ok": False, "worker": "producer",
+                                    "error": "flow_policy_exhausted_uses_dedicated_cutaway_path",
+                                }
+                                parallel_job_events[result_key].set()
+                                continue
+                            if is_valid_image(image_target) and not needs_image_regeneration:
+                                result_key = f"scene-image:{scene_index}"
+                                parallel_job_results[result_key] = {
+                                    "ok": True, "path": str(image_target),
+                                    "worker": "cache", "kind": "image",
+                                }
+                                parallel_job_events[result_key].set()
+                                continue
+
+                            if quality_retry_count > 0:
+                                log.info(
+                                    "[Parallel Flow] Scene %s queued for QA regeneration in W1..W4 "
+                                    "(retry=%s/%s; issues=%s).",
+                                    scene_index + 1, quality_retry_count, IMAGE_QUALITY_RETRIES,
+                                    "; ".join(saved_quality_issues) if saved_quality_issues else "checkpoint retry",
+                                )
+                            scene_prompt_plan = (
+                                state.data.get("scene_plan", [""])[scene_index]
+                                if scene_index < len(state.data.get("scene_plan", [])) else ""
+                            )
+                            # Match the original ordered main-loop preparation: upgrade the
+                            # storyboard's CAST/populated-human details before prompt and
+                            # reference selection, then persist the same plan fields QA reads.
+                            scene_prompt_plan = _upgrade_scene_plan_for_populated_humans(
+                                scene_prompt_plan, str(scene_record.get("text", "")),
+                                str(scene_record.get("scene_description", "") or scene_prompt_plan),
+                                analysis.get("character_bible", {}), scene_index + 1,
+                            )
+                            if scene_index < len(state.data.get("scene_plan", [])):
+                                state.data["scene_plan"][scene_index] = scene_prompt_plan
+                            scene_record["plan"] = scene_prompt_plan
+                            raw_scene_description = str(scene_prompt_plan or "")
+                            if "|" in raw_scene_description:
+                                raw_scene_description = raw_scene_description.split("|", 1)[1].strip()
+                            scene_record["scene_description"] = _scene_subject_text(raw_scene_description)
+                            saved_prompt = str(scene_record.get("prompt", "") or "")
+                            saved_prompt_lower = saved_prompt.casefold()
+                            if any(marker in saved_prompt_lower for marker in (
+                                "video shot", "camera movement", "continuous realistic motion",
+                                "controlled camera movement",
+                            )):
+                                scene_record["prompt"] = ""
+                            else:
+                                cleaned_prompt = strip_character_identity_lock_sections(saved_prompt)
+                                if cleaned_prompt != saved_prompt:
+                                    scene_record["prompt"] = cleaned_prompt
+                            if not str(scene_record.get("prompt", "") or "").strip():
+                                scene_start = float(scene_record["start"])
+                                scene_end = float(scene_record["end"])
+                                before_text = get_text_for_timeslot(
+                                    segments, max(0, scene_start - 40), scene_start
+                                )
+                                after_text = get_text_for_timeslot(
+                                    segments, scene_end, min(audio_duration, scene_end + 40)
+                                )
+                                scene_record["prompt"] = await asyncio.to_thread(
+                                    generate_image_prompt,
+                                    scene_index, str(scene_record.get("text", "")),
+                                    before_text, after_text, scene_prompt_plan, chars, ctx,
+                                    target_lang=project_lang, setting_era_lock=setting_era_lock,
+                                )
+                                state.save()
+
+                            base_prompt = apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    apply_youtube_content_safety_rules(
+                                        str(scene_record["prompt"]), "image"
+                                    ),
+                                    str(scene_record.get("text", "")),
+                                ),
+                                ctx, str(scene_record.get("text", "")),
+                            )
+                            base_prompt = apply_location_prompt_lock(
+                                base_prompt, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            # Persist the same normalized base prompt the original
+                            # ordered scene loop stores before references are selected.
+                            scene_record["prompt"] = base_prompt
+                            generation_prompt = make_full_color_edge_to_edge_prompt(
+                                base_prompt,
+                                saved_quality_issues if quality_retry_count > 0 else None,
+                            )
+                            generation_prompt = apply_setting_text_language_rule(
+                                enforce_story_literal_visual_rules(
+                                    generation_prompt, str(scene_record.get("text", ""))
+                                ),
+                                ctx, str(scene_record.get("text", "")),
+                            )
+                            generation_prompt = apply_location_prompt_lock(
+                                generation_prompt, analysis.get("location_bible", {}),
+                                str(scene_record.get("text", "")), scene_prompt_plan,
+                            )
+                            cast_mode = _scene_cast_mode(scene_prompt_plan)
+                            scene_references = [] if scene_record.get("flow_policy_no_character_references") else references_for_scene(
+                                analysis.get("character_bible", {}),
+                                f"CAST={cast_mode}" if cast_mode else "",
+                                scene_record.get("prompt", ""),
+                                location_bible=analysis.get("location_bible", {}),
+                                scene_index=scene_index,
+                                scene_narration=str(scene_record.get("text", "")),
+                                scene_description=str(
+                                    scene_record.get("scene_description", "") or scene_prompt_plan
+                                ),
+                            )
+                            if cast_mode == "NONE":
+                                # CAST=NONE may still carry an animal-companion or location-only
+                                # etalon. Preserve its reference semantics and no-people guard.
+                                if scene_references:
+                                    generation_prompt = add_reference_usage_instruction(
+                                        generation_prompt, analysis.get("character_bible", {}),
+                                        scene_references,
+                                        shot_framing=scene_shot_framing(scene_prompt_plan),
+                                    )
+                                generation_prompt = apply_cast_none_no_people_guard(
+                                    generation_prompt, scene_prompt_plan,
+                                    str(scene_record.get("text", "")),
+                                )
+                            else:
+                                generation_prompt = add_reference_usage_instruction(
+                                    generation_prompt, analysis.get("character_bible", {}),
+                                    scene_references,
+                                    shot_framing=scene_shot_framing(scene_prompt_plan),
+                                )
+                            generation_prompt = apply_scene_shot_framing_prompt(
+                                generation_prompt, scene_prompt_plan,
+                                reference_attached=bool(scene_references) and cast_mode != "NONE",
+                            )
+                            image_job = {
+                                "key": f"scene-image:{scene_index}", "kind": "image",
+                                "prompt": generation_prompt, "target_file": image_target,
+                                "reference_images": scene_references,
+                                "setting_era_lock": setting_era_lock,
+                                "scene_index": scene_index,
+                                "scene_text": str(scene_record.get("text", "") or ""),
+                                "scene_plan": str(scene_prompt_plan or ""),
+                                "scene_description": str(scene_record.get("scene_description", "") or ""),
+                                "cast_mode": cast_mode,
+                                "media_type": str(scene_record.get("media_type", "image")),
+                                "scene_prompt_core": str(scene_record.get("prompt", "") or ""),
+                                "visual_prompt": str(scene_record.get("visual_prompt", "") or ""),
+                                "quality_retry_count": quality_retry_count,
+                                "quality_issues": list(saved_quality_issues),
+                            }
+
+                            if not ENABLE_IMAGE_GRID_2X2:
+                                await parallel_stream_queue.put(image_job)
+                                continue
+                            rejection_reason = _flow_image_grid_job_rejection_reason(image_job)
+                            if rejection_reason:
+                                log.info(
+                                    "[Streaming Flow] Scene %s отправляется как отдельное 1x1-задание (%s).",
+                                    scene_index + 1, rejection_reason,
+                                )
+                                await parallel_stream_queue.put(image_job)
+                                if image_warmup_jobs_remaining > 0:
+                                    image_warmup_jobs_remaining -= 1
+                                else:
+                                    count_for_grid_window = True
+                                continue
+
+                            # Give the workers their first raw scenes immediately. The
+                            # producer continues preparing later prompts/references while
+                            # these independent 1x1 jobs are already running in Flow.
+                            if image_warmup_jobs_remaining > 0:
+                                log.info(
+                                    "[Streaming Flow] Scene %s: отправляю первую волну 1x1 "
+                                    "сразу после готовности prompt/references (%s warmup slots remain after this).",
+                                    scene_index + 1, image_warmup_jobs_remaining - 1,
+                                )
+                                await parallel_stream_queue.put(image_job)
+                                image_warmup_jobs_remaining -= 1
+                                continue
+
+                            cast_key = str(
+                                image_job.get("cast_mode")
+                                or _scene_cast_mode(str(image_job.get("scene_plan", "")))
+                                or "NONE"
+                            ).upper()
+                            reference_key = _flow_grid_reference_key(
+                                image_job.get("reference_images", [])
+                            )
+                            location_scope = _flow_grid_job_location_scope(image_job)
+                            bucket_key = (cast_key, reference_key, location_scope)
+                            bucket = strict_grid_buckets.setdefault(bucket_key, [])
+                            bucket.append(image_job)
+                            if len(bucket) == 4:
+                                group = list(bucket)
+                                strict_grid_buckets[bucket_key] = []
+                                await _enqueue_grid_group(group)
+                            count_for_grid_window = True
+
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as scene_prepare_exc:
+                            result_key = f"scene-image:{scene_index}"
+                            parallel_job_results[result_key] = {
+                                "ok": False, "worker": "producer",
+                                "error": f"prompt_or_reference_preparation_failed: {str(scene_prepare_exc)[:420]}",
+                            }
+                            ready_event = parallel_job_events.get(result_key)
+                            if ready_event is not None:
+                                ready_event.set()
+                            log.warning(
+                                "[Streaming Flow] Scene %s: промпт/references не подготовлены; "
+                                "основной цикл выполнит штатный последовательный fallback: %s",
+                                scene_index + 1, str(scene_prepare_exc)[:260],
+                            )
+                            if image_warmup_jobs_remaining <= 0:
+                                count_for_grid_window = True
+                        finally:
+                            if count_for_grid_window:
+                                prepared_in_grid_window += 1
+                                if prepared_in_grid_window >= grid_window_size:
+                                    await _flush_grid_window("bounded_window")
+                                    prepared_in_grid_window = 0
+
+                    # Flush the last partial window. No image prompt is held until the
+                    # full project producer finishes unless it belongs to a completed 2x2.
+                    await _flush_grid_window("producer_complete")
+
+                except asyncio.CancelledError:
+                    producer_aborted = True
+                    raise
+                except Exception as producer_exc:
+                    producer_aborted = True
+                    log.exception(
+                        "[Streaming Flow] Ошибка производителя промптов проекта %s: %s",
+                        folder.name, producer_exc,
+                    )
+                finally:
+                    if producer_aborted:
+                        for scene_index in candidate_image_indices:
+                            result_key = f"scene-image:{scene_index}"
+                            ready_event = parallel_job_events.get(result_key)
+                            if ready_event is not None and not ready_event.is_set():
+                                parallel_job_results[result_key] = {
+                                    "ok": False, "worker": "producer",
+                                    "error": "image_prompt_producer_interrupted",
+                                }
+                                ready_event.set()
+                    parallel_stream_queue.put_nowait(None)
+
+            if parallel_jobs or candidate_image_indices:
+                parallel_stream_queue: asyncio.Queue = asyncio.Queue()
+                atomic_write_json(grid_manifest_path, image_grid_manifest)
+
+                def _on_parallel_job_result(job_key: str, result: dict[str, Any]) -> None:
+                    key = str(job_key)
+                    parallel_job_results[key] = dict(result or {})
+                    ready_event = parallel_job_events.get(key)
+                    if ready_event is not None:
+                        ready_event.set()
+
+                parallel_generation_task = asyncio.create_task(
+                    parallel_pool.generate(
+                        parallel_jobs, grid_manifest_path=grid_manifest_path,
+                        visual_style_id=project_style, on_job_result=_on_parallel_job_result,
+                        stream_queue=parallel_stream_queue,
+                        expected_job_count=len(parallel_jobs) + len(candidate_image_indices),
+                    ),
+                    name=f"flow-streaming-media-{folder.name}",
+                )
+
+                def _release_unfinished_parallel_waiters(completed_task: asyncio.Task) -> None:
+                    try:
+                        task_error = completed_task.exception()
+                    except asyncio.CancelledError:
+                        task_error = RuntimeError("parallel media task was cancelled")
+                    if task_error is None:
+                        return
+                    for waiting_key, waiting_event in parallel_job_events.items():
+                        if waiting_event.is_set():
+                            continue
+                        parallel_job_results[waiting_key] = {
+                            "ok": False, "error": str(task_error)[:500], "worker": "pool",
+                        }
+                        waiting_event.set()
+                    if parallel_prompt_producer_task is not None and not parallel_prompt_producer_task.done():
+                        parallel_prompt_producer_task.cancel()
+
+                parallel_generation_task.add_done_callback(_release_unfinished_parallel_waiters)
+                parallel_prompt_producer_task = asyncio.create_task(
+                    _produce_parallel_image_jobs(),
+                    name=f"flow-scene-prompt-producer-{folder.name}",
+                )
                 log.info(
-                    "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
-                    sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + sum(1 for key in parallel_results if str(key).endswith(":grid-fallback")),
+                    "[Streaming Flow] Потоковая подготовка включена: %s видео-заданий переданы сразу, "
+                    "%s image-сцен будут отправляться в W1..W4 по мере готовности промптов; "
+                    "QA/рендер остаются в исходном порядке сцен.",
+                    len(parallel_jobs), len(candidate_image_indices),
+                )
+
+        # When a previous project is assembling its final delivery, let this project
+        # keep generating raw Flow media in W1..W4, but serialize scene rendering/QA,
+        # Parallax and FFmpeg work to avoid competing for GPU/NVENC resources.
+        if finalization_lock is not None:
+            await finalization_lock.acquire()
+            finalization_lock_acquired = True
+            log.info(
+                "[Project Overlap] %s: raw Flow generation may run while the prior video "
+                "finalizes; scene rendering waits for the shared render/finalization lock.",
+                folder.name,
+            )
+
+        parallax_available = initialize_parallax_backend()
+        if parallax_available:
+            parallax_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="MiDaS-Parallax"
+            )
+            parallax_lifecycle_active = True
+        active_render_version = (
+            PARALLAX_RENDER_VERSION if parallax_available
+            else PARALLAX_FALLBACK_RENDER_VERSION
+        )
+        scene_render_changed = False
+
+        async def _finish_parallel_generation_before_fallback(reason: str) -> None:
+            if parallel_generation_task is None:
+                return
+            if not parallel_generation_task.done():
+                log.info(
+                    "[Streaming Flow] Ожидаю завершения W1..W4 перед последовательным fallback (%s), "
+                    "чтобы не запускать дополнительный браузер параллельно пулу.",
+                    reason,
+                )
+            try:
+                completed_results = await parallel_generation_task
+                if isinstance(completed_results, dict):
+                    parallel_results.update(completed_results)
+            except asyncio.CancelledError:
+                raise
+            except Exception as pool_exc:
+                log.warning(
+                    "[Streaming Flow] Пул завершился с ошибкой; штатный sequential fallback сохранён: %s",
+                    str(pool_exc)[:300],
                 )
 
         while generation_position < len(generation_order):
@@ -31271,6 +32027,31 @@ async def process_project(
             idx = generation_order[generation_position]
             generation_position += 1
             record = state.data["main_clips"][idx]
+            if parallel_pool is not None:
+                parallel_kind = (
+                    "video" if str(record.get("media_type", "image")).casefold() == "video" else "image"
+                )
+                parallel_key = f"scene-{parallel_kind}:{idx}"
+                ready_event = parallel_job_events.get(parallel_key)
+                if ready_event is not None:
+                    await ready_event.wait()
+                    job_result = parallel_job_results.get(parallel_key, {})
+                    if (
+                        parallel_kind == "image" and job_result.get("ok")
+                        and is_valid_image(Path(str(record.get("image_path", ""))))
+                    ):
+                        parallel_prefetched_images.add(idx)
+                        log.info(
+                            "[Streaming Flow] Scene %s: JPG готов; запускаю QA/рендер, пока W1..W4 продолжают следующие задания.",
+                            idx + 1,
+                        )
+                    elif not job_result.get("ok"):
+                        log.warning(
+                            "[Streaming Flow] Scene %s: параллельное %s-задание не готово (%s); "
+                            "сохранён штатный sequential fallback.",
+                            idx + 1, parallel_kind, str(job_result.get("error", "unknown error"))[:220],
+                        )
+
             previous_image_for_scene = last_scene_image_path
             output_path = Path(str(record.get("output_path") or (
                 state.media_dir / f"scene_{idx + 1:04d}.mp4"
@@ -31368,7 +32149,8 @@ async def process_project(
                 target_duration = float(record.get("duration", float(record["end"]) - float(record["start"])))
                 if is_valid_video(raw_video):
                     try:
-                        if master_main_video_insert(
+                        if await asyncio.to_thread(
+                            master_main_video_insert,
                             raw_video, output_path, target_duration,
                             narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
                             cast_mode=_scene_cast_mode(record.get("plan", "")),
@@ -31460,12 +32242,16 @@ async def process_project(
                     video_prompt = enforce_single_shot_multi_reference_prompt(
                         video_prompt, len(video_references),
                     )
+                    await _finish_parallel_generation_before_fallback(
+                        f"video scene {idx + 1} main-manager fallback"
+                    )
                     await generate_flow_with_failover(
                         manager, playwright, "video", video_prompt, raw_video,
                         reference_images=video_references,
                         setting_era_lock=setting_era_lock,
                     )
-                    if not master_main_video_insert(
+                    if not await asyncio.to_thread(
+                        master_main_video_insert,
                         raw_video, output_path, target_duration,
                         narration_segments=segments, clip_start=float(record.get("start", 0.0) or 0.0),
                         cast_mode=video_cast_mode,
@@ -31562,7 +32348,9 @@ async def process_project(
 
             # Content-safety review must happen before reusing an already-rendered scene.
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                safety_review = review_image_with_cache(record, image_path, context=record.get("text", ""))
+                safety_review = await _review_scene_image_with_cache(
+                    record, image_path, context=str(record.get("text", "") or "")
+                )
                 review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                 if review_decision == "PASS":
                     record["content_safety_retry_count"] = 0
@@ -31706,7 +32494,7 @@ async def process_project(
                 candidate for candidate in generation_order[generation_position:]
                 if str(state.data["main_clips"][candidate].get("media_type", "image")).casefold() == "image"
             ), None)
-            if next_idx is not None and next_idx not in prompt_prefetch_tasks:
+            if (parallel_prompt_producer_task is None or parallel_prompt_producer_task.done()) and next_idx is not None and next_idx not in prompt_prefetch_tasks:
                 next_record = state.data["main_clips"][next_idx]
                 next_saved_prompt = str(next_record.get("prompt", "") or "").strip()
                 next_lower = next_saved_prompt.casefold()
@@ -31831,6 +32619,9 @@ async def process_project(
                     if prefetched_ok:
                         log.info("[Parallel Flow] Scene %s uses prefetched JPG; QA stays in sequential loop.", idx + 1)
                     else:
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} main-manager fallback"
+                        )
                         await generate_flow_with_failover(
                             manager,
                             playwright,
@@ -31873,6 +32664,9 @@ async def process_project(
                             strict_prompt, scene_plan_for_effect,
                             reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
                         )
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} QA retry"
+                        )
                         await generate_flow_with_failover(
                             manager,
                             playwright,
@@ -31902,7 +32696,9 @@ async def process_project(
                     generation_failure_reason = str(exc)
 
                 if not generation_failed and ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW and is_valid_image(image_path):
-                    safety_review = review_image_with_cache(record, image_path, context=record.get("text", ""))
+                    safety_review = await _review_scene_image_with_cache(
+                        record, image_path, context=str(record.get("text", "") or "")
+                    )
                     review_decision = str(safety_review.get("decision", "REVIEW")).upper().strip()
                     if review_decision == "REJECT":
                         rejected_hash = safety_review.get("sha256", sha256_file(image_path))
@@ -31937,6 +32733,9 @@ async def process_project(
                             safe_retry_generation_prompt, scene_plan_for_effect,
                             reference_attached=bool(scene_reference_images) and cast_mode != "NONE",
                         )
+                        await _finish_parallel_generation_before_fallback(
+                            f"image scene {idx + 1} content-safety replacement"
+                        )
                         await generate_flow_with_failover(
                             manager, playwright, "image",
                             safe_retry_generation_prompt,
@@ -31949,8 +32748,10 @@ async def process_project(
                                 f"Scene {idx + 1}: safe replacement image was not generated; stopping before publication"
                             )
                         generated_issues = image_quality_issues(image_path, project_style)
-                        second_review = review_image_with_cache(record, image_path,
-                                                                context="Safe replacement scene; non-graphic documentary framing")
+                        second_review = await _review_scene_image_with_cache(
+                            record, image_path,
+                            context="Safe replacement scene; non-graphic documentary framing",
+                        )
                         second_decision = str(second_review.get("decision", "REVIEW")).upper().strip()
                         if second_decision == "REJECT":
                             second_hash = second_review.get("sha256", sha256_file(image_path))
@@ -32122,8 +32923,9 @@ async def process_project(
                     cut_in_focus_x=float(cutin_plan.get("focus_x", 0.62)),
                     cut_in_focus_y=float(cutin_plan.get("focus_y", 0.43)),
                 )
+                render_context = contextvars.copy_context()
                 future = parallax_executor.submit(
-                    _render_scene_parallax_task, task, parallax_cancel_event
+                    render_context.run, _render_scene_parallax_task, task, parallax_cancel_event
                 )
                 parallax_render_tasks[idx] = task
                 parallax_render_futures[idx] = future
@@ -32146,7 +32948,8 @@ async def process_project(
             speed_factor = random.uniform(*ZOOM_SPEED_FACTOR_RANGE)
             frames = max(1, int(round(float(record["duration"]) * FPS)))
             generate_vpy_script(image_path, work_vpy, frames, zoom_dir, pan_dir, speed_factor)
-            rendered_ok = render_slide(
+            rendered_ok = await asyncio.to_thread(
+                render_slide,
                 work_vpy, output_path, float(record["duration"]), fps=FPS, fade_out_dur=0.0,
             )
             if not rendered_ok:
@@ -32154,7 +32957,9 @@ async def process_project(
                     "⚠️ [Монтаж] Ken Burns renderer недоступен — используем простой FFmpeg fallback для Scene %s",
                     idx + 1,
                 )
-                rendered_ok = image_to_clip(image_path, output_path, float(record["duration"]))
+                rendered_ok = await asyncio.to_thread(
+                    image_to_clip, image_path, output_path, float(record["duration"])
+                )
             render_mode = PARALLAX_FALLBACK_RENDER_VERSION
 
             if not rendered_ok:
@@ -32167,6 +32972,70 @@ async def process_project(
             record["render_effect_version"] = render_mode
             scene_render_changed = True
             state.save()
+
+        await _finish_parallel_generation_before_fallback("all scene jobs consumed")
+        if parallel_generation_task is not None:
+            # Grid splitting and all grid-to-1x1 recovery now happen inside the
+            # worker immediately after the raw JPEG download. This is only a final
+            # manifest/file reconciliation; it must never launch another pool.
+            try:
+                disk_manifest = json.loads(grid_manifest_path.read_text(encoding="utf-8")) if grid_manifest_path.is_file() else image_grid_manifest
+            except Exception as manifest_exc:
+                log.warning("[Image Grid 2x2] Финальная сверка манифеста не удалась: %s", manifest_exc)
+                disk_manifest = image_grid_manifest
+            for grid_record in disk_manifest.get("grids", []) if isinstance(disk_manifest, dict) else []:
+                grid_id = str(grid_record.get("grid_id", ""))
+                grid_result = parallel_results.get(f"image-grid:{grid_id}", {})
+                split_result = grid_result.get("split_result", {}) if isinstance(grid_result, dict) else {}
+                if split_result.get("saved_slots"):
+                    seam = split_result.get("seam") or {}
+                    size = split_result.get("size") or (0, 0)
+                    log.debug(
+                        "[Image Grid 2x2] Reconciled %s: saved=%s/4, source=%sx%s, seam=(%s,%s)",
+                        grid_id, len(split_result.get("saved_slots", [])), size[0], size[1],
+                        seam.get("center_x", "?"), seam.get("center_y", "?"),
+                    )
+                updates: dict[str, dict[str, Any]] = {}
+                for slot in FLOW_IMAGE_GRID_2X2_SLOTS:
+                    slot_record = grid_record.get("slots", {}).get(slot, {})
+                    scene_index = int(slot_record.get("scene_index", -1))
+                    target_path = Path(str(slot_record.get("target_path", "")))
+                    if scene_index < 0:
+                        continue
+                    if is_valid_image(target_path):
+                        parallel_prefetched_images.add(scene_index)
+                        if str(slot_record.get("status", "")) != "saved":
+                            updates[slot] = {
+                                "status": "saved", "saved_path": str(target_path),
+                                "reconciled": True,
+                            }
+                    elif str(slot_record.get("status", "")) == "saved":
+                        updates[slot] = {
+                            "status": "fallback_1x1", "reason": "reconciliation_missing_tile",
+                        }
+                        log.warning(
+                            "[Image Grid 2x2] %s/%s marked saved but file is missing; sequential 1x1 stage will recover scene %s.",
+                            grid_id, slot, scene_index + 1,
+                        )
+                if updates:
+                    _flow_update_grid_manifest(
+                        grid_manifest_path, grid_id,
+                        status="partial" if any(v.get("status") == "saved" for v in grid_record.get("slots", {}).values()) else "fallback_1x1",
+                        slot_updates=updates,
+                    )
+
+            for scene_index in image_batch_indices:
+                image_record = state.data["main_clips"][scene_index]
+                image_path_for_result = Path(str(image_record.get("image_path", "")))
+                result = parallel_results.get(f"scene-image:{scene_index}", {})
+                fallback_result = parallel_results.get(f"scene-image:{scene_index}:grid-fallback", {})
+                if ((result.get("ok") or fallback_result.get("ok")) and is_valid_image(image_path_for_result)):
+                    parallel_prefetched_images.add(scene_index)
+            log.info(
+                "[Parallel Flow] Raw media готово: %s/%s файлов; sequential stage продолжает обработку в штатном порядке.",
+                sum(1 for item in parallel_results.values() if item.get("ok")), len(parallel_jobs) + sum(1 for key in parallel_results if str(key).endswith(":grid-fallback")),
+            )
+
 
         # Barrier: every queued slide must be published before all_parts/concat is built.
         if parallax_executor is not None:
@@ -32281,7 +33150,19 @@ async def process_project(
             log.info(
                 "🔄 [Переходы] Версия переходов изменилась: перестраиваю только общий монтаж, движение готовых слайдов не меняю.")
 
+        if finalization_lock is not None:
+            if finalization_lock_acquired:
+                finalization_lock.release()
+                finalization_lock_acquired = False
+            await finalization_lock.acquire()
+            finalization_lock_acquired = True
         state.set_stage("montage")
+        if finalization_started_event is not None:
+            finalization_started_event.set()
+        log.info(
+            "[Project Overlap] %s: все сцены и Parallax готовы; началась финальная сборка. "
+            "Следующий проект может генерировать Flow-медиа параллельно.", folder.name,
+        )
         all_parts: list[tuple[Path, float | None]] = []
 
         if state.data["intro"]["done"]:
@@ -33078,6 +33959,28 @@ async def process_project(
         log.exception(e)
         return False
     finally:
+        if parallel_prompt_producer_task is not None and not parallel_prompt_producer_task.done():
+            parallel_prompt_producer_task.cancel()
+            try:
+                await parallel_prompt_producer_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as producer_cleanup_exc:
+                log.warning(
+                    "[Streaming Flow] Ошибка закрытия производителя промптов: %s",
+                    str(producer_cleanup_exc)[:240],
+                )
+        if parallel_generation_task is not None and not parallel_generation_task.done():
+            parallel_generation_task.cancel()
+            try:
+                await parallel_generation_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as pool_cleanup_exc:
+                log.warning(
+                    "[Streaming Flow] Ошибка закрытия фонового пула при выходе из проекта: %s",
+                    str(pool_cleanup_exc)[:240],
+                )
         if parallax_lifecycle_active:
             # Ctrl+C / exception: stop accepting queued work, signal the active
             # frame loop, wait for the single worker to exit, and remove temp files.
@@ -33100,6 +34003,11 @@ async def process_project(
             _DEPTH_DEVICE = None
             force_cuda_cleanup("после прерванного фонового рендера MiDaS 2.5D")
             parallax_lifecycle_active = False
+        if project_visual_style_token is not None:
+            _ACTIVE_VISUAL_STYLE_CONTEXT.reset(project_visual_style_token)
+        if finalization_lock_acquired and finalization_lock is not None:
+            finalization_lock.release()
+            finalization_lock_acquired = False
 
 
 # ============================================================================
@@ -33321,7 +34229,7 @@ def run_gui(
     combo_parallel_workers.pack()
     ttk.Label(
         root,
-        text="1–4 отдельных окна Flow для параллельной загрузки raw-медиа; QA, мастеринг, MiDaS и монтаж остаются последовательными",
+        text="1–4 окна Flow: потоковая генерация raw-медиа; QA и MiDaS начинают обработку готовых сцен до завершения остальных заданий",
         justify="center", wraplength=560,
     ).pack(pady=(2, 4))
 
@@ -33775,6 +34683,12 @@ async def run_pipeline(
     try:
         async with async_playwright() as playwright:
             manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)
+            # At most one project may assemble its final video at a time. The next
+            # project may start only after the previous one has entered this finalization
+            # section; its Flow generation can then overlap the previous FFmpeg delivery.
+            manager.project_finalization_lock = asyncio.Lock()
+            background_finalizations: list[tuple[Path, asyncio.Task]] = []
+
             for folder in project_folders:
                 # Persist before any work. If Ctrl+C/terminal close happens, next launch
                 # puts this same project first instead of restarting at a fresh folder.
@@ -33784,42 +34698,108 @@ async def run_pipeline(
                 print("=" * 72)
 
                 while True:
-                    ok = await process_project(
-                        folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id,
-                        burn_subtitles=bool(burn_subtitles),
+                    finalization_started = asyncio.Event()
+                    project_task = asyncio.create_task(
+                        process_project(
+                            folder, channel_name, project_lang, intro_enabled, manager, playwright, visual_style_id,
+                            burn_subtitles=bool(burn_subtitles),
+                            finalization_started_event=finalization_started,
+                        ),
+                        name=f"flow-project-{folder.name}",
                     )
-                    print_account_status(manager)
+                    finalization_event_task = asyncio.create_task(
+                        finalization_started.wait(),
+                        name=f"flow-finalization-started-{folder.name}",
+                    )
+                    await asyncio.wait(
+                        {project_task, finalization_event_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
 
-                    if ok:
-                        log.info("✅ %s: DONE", folder.name)
-                        clear_active_project(folder)
-                        break
+                    # A project may finish immediately from a complete checkpoint, or
+                    # stop before montage. Handle that synchronously with the existing
+                    # retry/quota behavior.
+                    if project_task.done():
+                        finalization_event_task.cancel()
+                        try:
+                            await finalization_event_task
+                        except asyncio.CancelledError:
+                            pass
+                        try:
+                            ok = project_task.result()
+                        except Exception as project_exc:
+                            log.error("[Project] %s завершился с исключением: %s", folder.name, project_exc)
+                            ok = False
+                        print_account_status(manager)
 
-                    if manager.last_project_stop_reason == "flow_quota":
-                        # Quota is a profile-level pause, not a reason to abandon this
-                        # project. Wait for Flow itself to clear at least one browser,
-                        # then re-enter this same folder from its checkpoint.
-                        quota_kind = manager.last_quota_kind or "image"
-                        recovered = await manager.wait_for_quota_reset(playwright, quota_kind)
-                        if recovered:
-                            log.info(
-                                "🔁 [Flow Quota Wait] Доступен профиль после перепроверки лимита; "
-                                "возобновляю ТОТ ЖЕ проект: %s",
+                        if ok:
+                            log.info("✅ %s: DONE", folder.name)
+                            clear_active_project(folder)
+                            break
+
+                        if manager.last_project_stop_reason == "flow_quota":
+                            # Quota is a profile-level pause, not a reason to abandon this
+                            # project. Wait for Flow itself to clear at least one browser,
+                            # then re-enter this same folder from its checkpoint.
+                            quota_kind = manager.last_quota_kind or "image"
+                            recovered = await manager.wait_for_quota_reset(playwright, quota_kind)
+                            if recovered:
+                                log.info(
+                                    "🔁 [Flow Quota Wait] Доступен профиль после перепроверки лимита; "
+                                    "возобновляю ТОТ ЖЕ проект: %s",
+                                    folder.name,
+                                )
+                                continue
+                            log.error(
+                                "[Flow Quota Wait] Не осталось профилей для %s. Проект не помечен DONE и не переключается на другой.",
                                 folder.name,
                             )
-                            continue
-                        log.error(
-                            "[Flow Quota Wait] Не осталось профилей для %s. Проект не помечен DONE и не переключается на другой.",
+                            break
+
+                        log.warning(
+                            "⏸️ %s: проект остановлен по другой причине; checkpoint сохранён. "
+                            "Перейду к следующему проекту, но квота Flow сама по себе не вызывает такой переход.",
                             folder.name,
                         )
                         break
 
-                    log.warning(
-                        "⏸️ %s: проект остановлен по другой причине; checkpoint сохранён. "
-                        "Перейду к следующему проекту, но квота Flow сама по себе не вызывает такой переход.",
+                    # Event is set only after the project owns the finalization lock.
+                    # Its Flow pool and scene/Parallax lifecycle have already drained,
+                    # so the shared W1..W4 pool is free for the next project.
+                    finalization_event_task.cancel()
+                    try:
+                        await finalization_event_task
+                    except asyncio.CancelledError:
+                        pass
+                    background_finalizations.append((folder, project_task))
+                    log.info(
+                        "⚡ [Project Overlap] %s перешёл к финальной сборке; начинаю следующий проект "
+                        "без ожидания завершения MP4. Одновременно: максимум один финализатор + один проект генерации.",
                         folder.name,
                     )
                     break
+
+            # Do not close Playwright or the shared manager until every queued final
+            # delivery has completed and each checkpoint has reached a terminal state.
+            for finished_folder, finished_task in background_finalizations:
+                try:
+                    finished_ok = await finished_task
+                except Exception as final_exc:
+                    log.error(
+                        "[Project Overlap] Ошибка фоновой финализации %s: %s",
+                        finished_folder.name, final_exc,
+                    )
+                    finished_ok = False
+                print_account_status(manager)
+                if finished_ok:
+                    log.info("✅ [Project Overlap] %s: DONE", finished_folder.name)
+                    clear_active_project(finished_folder)
+                else:
+                    log.warning(
+                        "⚠️ [Project Overlap] Финализация %s завершилась без DONE. "
+                        "Чекпоинт оставлен для безопасного продолжения при следующем запуске.",
+                        finished_folder.name,
+                    )
     finally:
         if manager.active_controller is not None:
             try:

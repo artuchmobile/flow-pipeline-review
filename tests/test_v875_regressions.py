@@ -20,6 +20,14 @@ FUNCTIONS = {
     "build_setting_era_lock",
     "apply_setting_era_prompt_lock",
     "_scene_cast_mode",
+    "_scene_plan_parts",
+    "normalize_location_scope",
+    "infer_location_scope",
+    "normalize_shot_framing",
+    "_scene_plan_marker_value",
+    "_strip_scene_plan_metadata",
+    "_scene_has_crowd_markers",
+    "scene_crowd_bg",
     "_strip_midas_service_and_negative_clauses",
     "_strip_prompt_boilerplate",
     "_mask_negative_human_phrases",
@@ -45,6 +53,9 @@ ASSIGNMENTS = {
     "_LIVING_HUMAN_NEGATIVE_PHRASE_PATTERN",
     "MINOR_FULL_CLOTHING_RULE",
     "ANIMAL_SIMILE_VISUAL_LOCK",
+    "SUBJECT_GROUNDING_CONTINUITY_RULES",
+    "LOCATION_SCOPE_VALUES",
+    "SHOT_FRAMING_VALUES",
 }
 
 
@@ -91,7 +102,7 @@ def load_helpers():
         "ANIMAL_SIMILE_VISUAL_LOCK": "ANIMAL-SIMILE NON-MATERIALIZATION: comparisons are light and shadow only.",
         "FLOW_FINAL_STYLE_LOCK_START": "[[FLOW_STYLE_LOCK_START]]",
         "FLOW_FINAL_STYLE_LOCK_END": "[[FLOW_STYLE_LOCK_END]]",
-        "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 4,
+        "FLOW_QUIC_TOGGLE_MAX_ATTEMPTS": 2,
         "visual_style_description": visual_style_description,
         "visual_style_rules": visual_style_rules,
         "universal_visual_guardrails": lambda *_args, **_kwargs: (
@@ -108,6 +119,12 @@ def load_helpers():
         "apply_visible_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
         "apply_setting_text_language_rule": lambda prompt, *_args, **_kwargs: prompt,
         "apply_location_prompt_lock": lambda prompt, *_args, **_kwargs: prompt,
+        # These unrelated scene-level locks are mocked here; this regression
+        # specifically verifies the setting-era and anti-metaphor prompt path.
+        "apply_story_world_continuity_anchor": lambda prompt, *_args, **_kwargs: prompt,
+        "protagonist_exclusion_instruction_for_scene": lambda *_args, **_kwargs: "",
+        "_apply_populated_humans_prompt": lambda prompt, *_args, **_kwargs: prompt,
+        "apply_scene_shot_framing_prompt": lambda prompt, *_args, **_kwargs: prompt,
         "enforce_story_literal_visual_rules": lambda prompt, *_args, **_kwargs: prompt,
         "apply_youtube_content_safety_rules": lambda prompt, *_args, **_kwargs: prompt,
         "append_relevant_character_locks": lambda prompt, *_args, **_kwargs: prompt,
@@ -332,12 +349,12 @@ def test_flow_fallback_download_card_anchor(ns):
 
 
 def test_per_profile_quic_counter_and_task_budget(ns):
-    counters = {"pro_07": 4}
-    assert ns["_flow_profile_quic_toggle_count"](counters, "pro_07") == 4
+    counters = {"pro_07": 2}
+    assert ns["_flow_profile_quic_toggle_count"](counters, "pro_07") == 2
     assert ns["_flow_profile_quic_toggle_count"](counters, "pro_12") == 0
 
-    # pro_07's exhausted recovery must not consume pro_12's independent four-mode reserve.
-    assert ns["_flow_quic_extra_attempt_budget"]("video", 66, 2, 0) == 4
+    # pro_07's exhausted two-round recovery must not consume pro_12's independent reserve.
+    assert ns["_flow_quic_extra_attempt_budget"]("video", 66, 2, 0) == 2
     assert ns["_flow_quic_extra_attempt_budget"](
         "video", 66, 2, ns["_flow_profile_quic_toggle_count"](counters, "pro_07")
     ) == 0
@@ -426,7 +443,7 @@ def test_era_lock_and_anti_metaphor_prompt_rules(ns):
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "PIPELINE_VERSION" for target in node.targets)
     )
-    assert any(tag in version for tag in ("V87.5", "V87.6", "V88.2", "V88.2.3", "V88.3")), version
+    assert any(tag in version for tag in ("V87.5", "V87.6", "V88.2", "V88.2.3", "V88.3", "V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")), version
 
 
 def test_midas_uses_clean_scene_description_not_global_face_locks(ns):

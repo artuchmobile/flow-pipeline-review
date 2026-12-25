@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -36,13 +37,13 @@ def _helpers_namespace(*names: str):
 
 
 
-def test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies():
+def test_clean_subprocess_import_with_local_gemini_keys_and_proxies():
     """Exercise import-time INFO logging with real temporary secret files."""
     with tempfile.TemporaryDirectory(prefix="v881-import-") as temp_dir:
         app_dir = Path(temp_dir)
         shutil.copy2(SOURCE_PATH, app_dir / "flow_pipeline.py")
-        groq_keys = app_dir / "groq_keys.txt"
-        groq_keys.write_text("test_groq_key_for_import_probe\n", encoding="utf-8")
+        gemini_keys = app_dir / "gemini_keys.txt"
+        gemini_keys.write_text("test_gemini_key_for_import_probe\n", encoding="utf-8")
         (app_dir / "gemini_proxies.txt").write_text(
             "127.0.0.1:8080\n", encoding="utf-8"
         )
@@ -72,16 +73,15 @@ sys.modules["adguard_rotator"] = adguard_module
 
 import flow_pipeline as pipeline
 
-assert pipeline.GROQ_API_KEYS == ["test_groq_key_for_import_probe"], pipeline.GROQ_API_KEYS
+assert pipeline.GEMINI_API_KEYS == ["test_gemini_key_for_import_probe"], pipeline.GEMINI_API_KEYS
 assert pipeline.GEMINI_PROXIES_LIST == ["http://127.0.0.1:8080"], pipeline.GEMINI_PROXIES_LIST
 
 # The filter must also be harmless if worker context is temporarily unavailable.
 del pipeline.FLOW_WORKER_CONTEXT
 pipeline.log.info("[Import Regression] log filter survived missing worker context")
-print("V88.1 clean subprocess import with Groq/proxy files: PASS")
+print("V88.1 clean subprocess import with Gemini key/proxy files: PASS")
 """
         env = os.environ.copy()
-        env["GROQ_KEYS_FILE"] = str(groq_keys)
         prior_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(app_dir) + (os.pathsep + prior_pythonpath if prior_pythonpath else "")
         result = subprocess.run(
@@ -97,14 +97,15 @@ print("V88.1 clean subprocess import with Groq/proxy files: PASS")
         assert result.returncode == 0, (
             "Clean flow_pipeline import failed with temporary key/proxy files.\n" + output
         )
-        assert "[Groq Key Engine] Загружено API-ключей: 1" in output, output
+        assert "test_gemini_key_for_import_probe" not in output, "secret value leaked to import logs"
         assert "[Proxy Engine] ✅ Загружено прокси: 1" in output, output
         assert "[Import Regression] log filter survived missing worker context" in output, output
-        assert "V88.1 clean subprocess import with Groq/proxy files: PASS" in output, output
+        assert "V88.1 clean subprocess import with Gemini key/proxy files: PASS" in output, output
 
 
 def test_profile_and_cdp_port_leases_are_exclusive_and_owner_released():
     ns = _helpers_namespace("_try_acquire_profile_lease", "_release_profile_lease")
+    ns["_FLOW_PROFILE_LEASE_LOCK"] = threading.RLock()
     busy_profiles: set[str] = set()
     busy_ports: set[int] = set()
     profile_owners: dict[str, str] = {}
@@ -133,8 +134,23 @@ def test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out():
     assert choose("image", pending, {"video"}) == "video"
 
 
+def test_worker_waits_for_future_streamed_media_after_video_quota_runs_out():
+    wait = _helpers_namespace("should_wait_for_parallel_profile")["should_wait_for_parallel_profile"]
+    # Video queue still has work, but every video-capable profile has reached 10/10.
+    # The producer is still preparing image jobs, so workers must not retire.
+    assert wait({"video"}, set(), False, stream_open=True)
+    # If the producer has closed and no eligible profile is merely leased, fallback is safe.
+    assert not wait({"video"}, set(), False, stream_open=False)
+    # An eligible profile leased by another worker still requires the existing retry wait.
+    assert wait({"video"}, set(), True, stream_open=False)
+    # Any currently selectable queue should be consumed rather than waited on.
+    assert not wait({"image"}, {"image"}, False, stream_open=True)
+
+
 def test_worker_download_directories_are_zero_based_and_separate():
-    make_dir = _helpers_namespace("get_flow_worker_download_dir")["get_flow_worker_download_dir"]
+    download_ns = _helpers_namespace("flow_worker_index", "get_flow_worker_download_dir")
+    download_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
+    make_dir = download_ns["get_flow_worker_download_dir"]
     with tempfile.TemporaryDirectory(prefix="v881-downloads-") as temp_dir:
         root = Path(temp_dir)
         w1 = make_dir("W1", root)
@@ -163,7 +179,10 @@ class _FakePlaywrightDownload:
 
 
 def _download_helper_namespace(worker_root: Path):
-    namespace = _helpers_namespace("get_flow_worker_download_dir", "_save_playwright_download")
+    namespace = _helpers_namespace(
+        "flow_worker_index", "get_flow_worker_download_dir", "_save_playwright_download",
+    )
+    namespace["FLOW_MAX_PARALLEL_WORKERS"] = 4
     base_get_dir = namespace["get_flow_worker_download_dir"]
     namespace["get_flow_worker_download_dir"] = lambda worker_id: base_get_dir(worker_id, worker_root)
 
@@ -260,20 +279,30 @@ def test_playwright_download_zero_byte_fallback_and_broken_part_cleanup():
 
 
 def test_windows_worker_geometry_is_visible_and_non_overlapping():
-    geometry = _helpers_namespace("get_parallel_flow_window_geometry")["get_parallel_flow_window_geometry"]
+    geometry_ns = _helpers_namespace(
+        "normalize_parallel_workers", "flow_worker_index",
+        "get_parallel_flow_window_geometry",
+    )
+    geometry_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
+    geometry_ns["FLOW_PARALLEL_WORKERS"] = 4
+    geometry = geometry_ns["get_parallel_flow_window_geometry"]
     work_area = (40, 30, 1900, 1050)
     w1 = geometry("W1", work_area, window_width=1020, gap=8)
     w2 = geometry("W2", work_area, window_width=1020, gap=8)
     x1, y1, width1, height1, mode1 = w1
     x2, y2, width2, height2, mode2 = w2
-    assert mode1 == "top_right" and mode2 == "bottom_right"
-    assert x1 == x2 == 880 and width1 == width2 == 1020
-    assert y1 == 30 and y2 >= y1 + height1
-    assert x1 + width1 <= work_area[2] and x2 + width2 <= work_area[2]
+    # Four configured workers use the adaptive 2x2 layout on this 1860px
+    # work area: W1/W2 occupy the top row side-by-side rather than the old
+    # two-worker right-column stack.
+    assert mode1 == "top_left" and mode2 == "top_right"
+    assert x1 == 40 and x2 == x1 + width1 + 8
+    assert width1 == width2 == 926
+    assert y1 == y2 == 30 and height1 == height2 == 486
+    assert x1 + width1 <= x2, (w1, w2)
+    assert x2 + width2 <= work_area[2]
     assert y1 + height1 <= work_area[3] and y2 + height2 <= work_area[3]
-    assert y1 + height1 <= y2, (w1, w2)
-    assert geometry(0, work_area, window_width=1020)[4] == "top_right"
-    assert geometry(1, work_area, window_width=1020)[4] == "bottom_right"
+    assert geometry(0, work_area, window_width=1020)[4] == "top_left"
+    assert geometry(1, work_area, window_width=1020)[4] == "top_right"
 
 
 def test_submit_stagger_enforces_four_second_minimum_gap():
@@ -288,26 +317,46 @@ def test_parallel_mode_is_gated_and_reuses_one_sequential_process_project():
         node for node in MODULE.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "FLOW_PARALLEL_WORKERS" for target in node.targets)
     )
-    assert isinstance(constant.value, ast.Constant) and constant.value.value == 2
+    assert isinstance(constant.value, ast.Constant) and constant.value.value == 4
     assert "parallel_workers: int | None = None" in SOURCE
     assert '"parallel_workers": parallel_workers' in SOURCE
     assert "parallel_workers, callouts_enabled" in SOURCE
     pool = _class("ParallelFlowWorkerPool")
     pool_text = ast.get_source_segment(SOURCE, pool) or ""
     assert "process_project" not in pool_text
-    assert 'run_worker("W1", "video")' in pool_text
-    assert 'run_worker("W2", "image")' in pool_text
+    assert "run_worker(worker_id, preference)" in pool_text
+    assert "assign_parallel_worker_preferences(" in pool_text
     assert "await generate_flow_with_failover(" in pool_text
     assert "queues = {\"video\": asyncio.Queue(), \"image\": asyncio.Queue()}" in pool_text
+    assert "stream_queue: asyncio.Queue | None = None" in pool_text
+    assert "stream_finished_event.is_set()" in pool_text
+    assert "queue_changed_event.wait()" in pool_text
+    assert "stream_open = stream_queue is not None and not stream_finished_event.is_set()" in pool_text
+    assert "stream_open=stream_open" in pool_text
+    assert "pending_after_clear" in pool_text
+    assert "available_after_clear" in pool_text
+    assert "busy_after_clear" in pool_text
+    assert "for queued_job in submitted_jobs" in pool_text
 
     build_intro = ast.get_source_segment(SOURCE, _function("build_intro")) or ""
     process_project = ast.get_source_segment(SOURCE, _function("process_project")) or ""
     assert "await parallel_pool.generate(intro_jobs)" in build_intro
-    assert "await parallel_pool.generate(parallel_jobs)" in process_project
+    assert "parallel_pool.generate(" in process_project
+    assert "stream_queue=parallel_stream_queue" in process_project
+    assert "expected_job_count=len(parallel_jobs) + len(candidate_image_indices)" in process_project
+    assert "async def _produce_parallel_image_jobs()" in process_project
+    assert "image_warmup_jobs_remaining = (" in process_project
+    assert "image_warmup_jobs_remaining -= 1" in process_project
+    assert "grid_window_size = 4" in process_project
+    assert 'await _flush_grid_window("bounded_window")' in process_project
+    assert 'await _flush_grid_window("producer_complete")' in process_project
+    assert "отправляю первую волну 1x1" in process_project
+    assert "parallel_stream_queue.put(image_job)" in process_project
     assert "parallel_prefetched_images" in process_project
+    assert "with FLOW_IMAGE_GRID_MANIFEST_LOCK" in process_project
     assert "image_quality_issues(image_path, project_style)" in process_project
     assert "ThreadPoolExecutor(\n                max_workers=1, thread_name_prefix=\"MiDaS-Parallax\"" in process_project
-    assert "ParallelFlowWorkerPool(manager, playwright) if FLOW_PARALLEL_WORKERS == 2 else None" in SOURCE
+    assert "manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)" in SOURCE
 
 
 def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
@@ -358,9 +407,10 @@ def test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup():
 
 
 def main():
-    test_clean_subprocess_import_with_local_groq_keys_and_gemini_proxies()
+    test_clean_subprocess_import_with_local_gemini_keys_and_proxies()
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
+    test_worker_waits_for_future_streamed_media_after_video_quota_runs_out()
     test_worker_download_directories_are_zero_based_and_separate()
     test_playwright_download_staging_isolated_per_worker()
     test_playwright_download_zero_byte_fallback_and_broken_part_cleanup()
