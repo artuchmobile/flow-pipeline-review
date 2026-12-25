@@ -121,6 +121,22 @@ def test_hardsub_is_opt_in_and_unified_look_is_kept_in_both_modes():
         assert "[callout_overlay0]null[v]" in graph and "subtitles=" not in graph
 
 
+def test_transcribe_audio_ass_export_disables_unsafe_short_segment_merges():
+    transcribe = FUNCTIONS["transcribe_audio"]
+    calls = [
+        node for node in ast.walk(transcribe)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "result"
+        and node.func.attr == "to_ass"
+    ]
+    assert len(calls) == 2, f"Expected both initial and proofread ASS exports, found {len(calls)}"
+    for call in calls:
+        min_dur = next((kw.value for kw in call.keywords if kw.arg == "min_dur"), None)
+        assert min_dur is not None and ast.unparse(min_dur) == "0.0", ast.unparse(call)
+
+
 def test_external_srt_is_utf8_without_bom_and_has_valid_subrip_timing():
     ns = isolated(("_srt_timestamp", "export_external_srt"))
     with tempfile.TemporaryDirectory(prefix="v8831-srt-") as directory:
@@ -260,7 +276,7 @@ def test_gui_defaults_and_stage4_signature_include_hardsub_setting():
     assert "burn_subtitles=%s" in SOURCE
     assert any(
         f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
-        for version in ("V88.10.2", "V88.10.3", "V88.10.4")
+        for version in ("V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")
     )
 
 
