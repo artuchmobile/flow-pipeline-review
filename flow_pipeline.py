@@ -173,7 +173,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-24-V88.10.4-STREAM-WORKER-LIVENESS"
+PIPELINE_VERSION = "2026-12-25-V88.10.5-WHISPER-ASS-EXPORT"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -5571,6 +5571,9 @@ def transcribe_audio(
             highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
             primary_color="FFFFFF",
             timing_offset=0.0,
+            # Preserve Whisper's mixed word/no-word segments; stable_whisper's
+            # default min_dur merge can raise ValueError when merging them.
+            min_dur=0.0,
         )
 
         for segment in result.segments:
@@ -5603,6 +5606,9 @@ def transcribe_audio(
                 highlight_color="00FFFF" if ENABLE_SUBTITLE_KARAOKE else "FFFFFF",
                 primary_color="FFFFFF",
                 timing_offset=0.0,
+                # Preserve Whisper's mixed word/no-word segments; stable_whisper's
+                # default min_dur merge can raise ValueError when merging them.
+                min_dur=0.0,
             )
         segments_json.write_text(
             json.dumps(segment_data, ensure_ascii=False, indent=2),
