@@ -56,6 +56,9 @@ FLOW_PARALLEL_LAST_SUBMIT_AT = 0.0
 # The lease maps are shared by all worker-local FlowAccountManager clones.
 # This process-wide lock makes profile and CDP-port acquisition/release atomic.
 _FLOW_PROFILE_LEASE_LOCK = threading.RLock()
+_HAPP_VPN_ROTATION_LOCK = threading.Lock()
+_HAPP_VPN_ROTATION_LAST_ATTEMPT_AT = 0.0
+_HAPP_VPN_ROTATION_LAST_RESULT: dict[str, Any] = {}
 
 
 def normalize_parallel_workers(value: Any = None, default: int = 4) -> int:
@@ -173,7 +176,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-25-V88.10.5-WHISPER-ASS-EXPORT"
+PIPELINE_VERSION = "2026-12-27-V88.10.6-HAPP-LAST-RESORT-FLOW-ROTATION"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -624,6 +627,8 @@ FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit reco
 FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
 FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
 FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
+ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = True  # only after Flow-native recovery + the existing prompt-rewrite pass fail
+HAPP_VPN_ROTATION_COOLDOWN_SECONDS = 180.0  # one process-wide HAPP switch for concurrent Flow workers
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
@@ -12184,6 +12189,175 @@ def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bo
         "cos poszlo nie tak",
     )
     return any(_normalize_flow_policy_text(marker) in normalized for marker in generic_markers)
+
+
+def choose_happ_rotation_server(servers: list[str], current_server: str | None) -> str | None:
+    """Choose one learned HAPP server at random, excluding the currently selected server."""
+    current_key = str(current_server or "").strip().casefold()
+    candidates = []
+    seen = set()
+    for item in servers or []:
+        name = str(item or "").strip()
+        key = name.casefold()
+        if not name or key == current_key or key in seen:
+            continue
+        seen.add(key)
+        candidates.append(name)
+    return random.choice(candidates) if candidates else None
+
+
+def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
+    """Rotate HAPP once after Flow's own generic-error recovery has been exhausted.
+
+    Uses the optional pycraft-tools HAPP adapter. That adapter stores learned server
+    selections in the user's registry-backed profile and performs a verified HAPP
+    restart; no subscription URL, UUID, or other credential is read by this pipeline.
+    """
+    global _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT, _HAPP_VPN_ROTATION_LAST_RESULT
+
+    if not ENABLE_HAPP_LAST_RESORT_VPN_ROTATION:
+        return {"ok": False, "shared": False, "message": "HAPP last-resort rotation is disabled."}
+    if not sys.platform.startswith("win"):
+        return {"ok": False, "shared": False, "message": "HAPP rotation is supported only on Windows."}
+
+    acquired = _HAPP_VPN_ROTATION_LOCK.acquire(timeout=120.0)
+    if not acquired:
+        return {
+            "ok": False, "shared": False,
+            "message": "Timed out waiting for another HAPP server rotation to finish.",
+        }
+
+    try:
+        now = time.monotonic()
+        elapsed = now - float(_HAPP_VPN_ROTATION_LAST_ATTEMPT_AT or 0.0)
+        if _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT and elapsed < HAPP_VPN_ROTATION_COOLDOWN_SECONDS:
+            previous = dict(_HAPP_VPN_ROTATION_LAST_RESULT or {})
+            if previous.get("ok"):
+                return {
+                    **previous, "ok": True, "rotated": False, "shared": True,
+                    "message": (
+                        f"Another Flow worker already switched HAPP to {previous.get('server')}; "
+                        "reusing that VPN route."
+                    ),
+                }
+            return {
+                **previous, "ok": False, "rotated": False, "shared": True,
+                "message": (
+                    "A recent HAPP rotation attempt already failed; suppressing duplicate attempts. "
+                    + str(previous.get("message", ""))
+                ).strip(),
+            }
+
+        try:
+            from happ_vpn import Happ
+        except ImportError as exc:
+            result = {
+                "ok": False, "rotated": False, "shared": False,
+                "message": (
+                    "Optional HAPP controller is not installed in this Python environment. "
+                    "Install it with: python -m pip install pycraft-tools. "
+                    f"Import error: {exc}"
+                ),
+            }
+        else:
+            try:
+                happ = Happ()
+                current = happ.current_server()
+                learned = list(happ.servers())
+
+                # The first current server is learned automatically. Other candidate
+                # servers must each be selected once in HAPP and remembered by the user.
+                if current and current not in learned:
+                    happ.remember()
+                    learned = list(happ.servers())
+
+                selected = choose_happ_rotation_server(learned, current)
+                if not selected:
+                    result = {
+                        "ok": False, "rotated": False, "shared": False,
+                        "message": (
+                            "HAPP has no learned alternative server. Select each backup server "
+                            "once in HAPP and run Happ().remember() for each; at least two servers "
+                            "must be learned. Current server was remembered automatically when possible."
+                        ),
+                    }
+                else:
+                    backup_path = happ.backup()
+                    log.warning(
+                        "[HAPP VPN Last Resort] Flow-native recovery and prompt rewrite exhausted; "
+                        "switching HAPP server %r -> %r. Reason: %s | registry backup=%s",
+                        current, selected, str(reason or "")[:220], backup_path,
+                    )
+                    switched = happ.switch(selected, connect=True)
+                    status = happ.status(check_ip=False)
+                    final_server = happ.current_server()
+                    if final_server != switched or not status.get("connected"):
+                        raise RuntimeError(
+                            "HAPP did not confirm the requested server/connection "
+                            f"(requested={switched!r}, current={final_server!r}, "
+                            f"connected={status.get('connected')!r}, tun={status.get('tun')!r})."
+                        )
+                    result = {
+                        "ok": True, "rotated": True, "shared": False,
+                        "server": str(switched), "previous_server": str(current or ""),
+                        "message": f"HAPP switched to {switched}; xray connection is running.",
+                    }
+            except Exception as exc:
+                result = {
+                    "ok": False, "rotated": False, "shared": False,
+                    "message": f"HAPP rotation failed safely: {type(exc).__name__}: {exc}",
+                }
+
+        _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT = time.monotonic()
+        _HAPP_VPN_ROTATION_LAST_RESULT = dict(result)
+        if result.get("ok"):
+            log.warning(
+                "[HAPP VPN Last Resort] ✅ %s",
+                result.get("message", "VPN route changed."),
+            )
+        else:
+            log.error(
+                "[HAPP VPN Last Resort] Не удалось переключить HAPP: %s",
+                result.get("message", "unknown error"),
+            )
+        return result
+    finally:
+        _HAPP_VPN_ROTATION_LOCK.release()
+
+
+def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
+    """Unpause only profiles quarantined by generic Flow 'Something went wrong' failures."""
+    states = getattr(manager, "states", {}) or {}
+    lock = getattr(manager, "parallel_state_lock", None)
+
+    def reset() -> int:
+        restored = 0
+        for state in states.values():
+            error = str(getattr(state, "last_error", "") or "")
+            status = str(getattr(state, "status", "") or "")
+            if status not in {"READY", "WORKING", "PAUSED"}:
+                continue
+            if not should_use_flow_quic_toggle_recovery(error):
+                continue
+            state.status = "READY"
+            state.paused_until = 0.0
+            state.failures = 0
+            state.last_error = ""
+            restored += 1
+        return restored
+
+    if lock is None:
+        restored = reset()
+    else:
+        with lock:
+            restored = reset()
+    if restored:
+        log.info(
+            "[HAPP VPN Last Resort] Снята только техническая пауза generic-ошибки с профилей: %s; "
+            "квоты, QUOTA_LIMIT, CHALLENGE и suspicious-профили не менялись.",
+            restored,
+        )
+    return restored
 
 
 def sha256_file(path: Path) -> str:
