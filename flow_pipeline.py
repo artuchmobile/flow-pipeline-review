@@ -15700,6 +15700,7 @@ class FlowController:
         self._last_prompt_attempts = 0
         # Keep generic/QUIC recovery separate from the bounded Flow rate-limit cookie-recovery counter.
         self._flow_generic_error_recovery_used = False
+        self._flow_happ_vpn_rotation_eligible = False
         self._flow_rate_limit_recoveries_used = 0
         self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_quic_toggle_attempts_used = 0
@@ -16928,6 +16929,11 @@ class FlowController:
             raise FlowGenerationFailedError(
                 f"Flow error '{marker}' is not eligible for QUIC recovery; no transport setting was changed."
             )
+
+        # Remember that this target hit the generic Flow card. HAPP remains strictly
+        # last-resort: the caller may use it only after this controller's QUIC rounds,
+        # profile failover, and the optional Gemini technical rewrite are exhausted.
+        self._flow_happ_vpn_rotation_eligible = True
 
         quic_attempt_limit = _flow_quic_recovery_attempt_limit(
             min(
@@ -19522,6 +19528,7 @@ class FlowController:
         # Generic/QUIC recovery and localized request-rate recovery have independent budgets.
         # Rate limits get four cookie/session rounds first, then four full QUIC/Chrome rounds.
         self._flow_generic_error_recovery_used = False
+        self._flow_happ_vpn_rotation_eligible = False
         self._flow_rate_limit_recoveries_used = 0
         self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_instant_generic_error_detected = False
@@ -20619,6 +20626,8 @@ async def generate_flow_with_failover(
         _audio_rewrite_round: int = 0,
         setting_era_lock: str = "",
         pin_profile: bool = False,
+        _happ_vpn_rotation_round: int = 0,
+        _happ_vpn_rotation_eligible: bool = False,
 ) -> tuple[Path, str]:
     """Generate with bounded retries and two same-profile audio-silent retries.
 
@@ -20669,6 +20678,9 @@ async def generate_flow_with_failover(
     profile_quic_toggle_attempts_used: dict[str, int] = {}
     tried: set[str] = set()
     last_error: Exception | None = None
+    # Carry eligibility through the one existing Gemini technical-rewrite pass.
+    # It is latched only by a specifically detected generic Flow error card.
+    happ_vpn_rotation_eligible = bool(_happ_vpn_rotation_eligible)
 
     # Agent session setup is best-effort and non-fatal. A missing/changed History
     # control must never quarantine a profile or consume a generation attempt.
@@ -21033,6 +21045,11 @@ async def generate_flow_with_failover(
             break
 
         except FlowTechnicalError as e:
+            if (
+                    getattr(controller, "_flow_happ_vpn_rotation_eligible", False)
+                    or should_use_flow_quic_toggle_recovery(e)
+            ):
+                happ_vpn_rotation_eligible = True
             # Carry any bounded policy escalation forward, including reference drops after a failed History reset.
             effective_prompt = getattr(controller, "_last_effective_prompt", None)
             if isinstance(effective_prompt, str) and effective_prompt.strip():
@@ -21060,6 +21077,11 @@ async def generate_flow_with_failover(
             manager.active_profile_name = None
 
         except Exception as e:
+            if (
+                    getattr(controller, "_flow_happ_vpn_rotation_eligible", False)
+                    or should_use_flow_quic_toggle_recovery(e)
+            ):
+                happ_vpn_rotation_eligible = True
             submitted = int(controller._last_prompt_attempts or 0)
             attempts_used += submitted
             manager.generation_attempts_by_target[target_key] = min(
@@ -21160,8 +21182,63 @@ async def generate_flow_with_failover(
                 _rewrite_round=_rewrite_round + 1,
                 _attempt_key_suffix=f"|gemini-rewrite-{_rewrite_round + 1}",
                 setting_era_lock=setting_era_lock,
+                _happ_vpn_rotation_round=_happ_vpn_rotation_round,
+                _happ_vpn_rotation_eligible=happ_vpn_rotation_eligible,
             )
         log.warning("[Flow Technical Rewrite] Упрощённый промпт не отличается; продолжаю с резервом на уровне проекта.")
+
+    # Final escalation is intentionally AFTER all existing Flow-native recovery:
+    # same-profile technical retries, QUIC/Chrome reset rounds, account failover,
+    # and (for video) the one Gemini simplification/full retry cycle.
+    excluded_happ_errors = (
+        FlowGenerationRejectedError,
+        FlowPolicyBlockError,
+        FlowQuotaError,
+        FlowAudioGenerationError,
+        FlowWrongMediaKindError,
+        FlowRateLimitRecoveryExhausted,
+    )
+    if (
+            happ_vpn_rotation_eligible
+            and int(_happ_vpn_rotation_round) < 1
+            and not isinstance(last_error, excluded_happ_errors)
+    ):
+        log.warning(
+            "[HAPP VPN Last Resort] Все штатные способы восстановления Flow исчерпаны для %s; "
+            "выполняю одну случайную смену HAPP-сервера.",
+            target_file.name,
+        )
+        rotation = await asyncio.to_thread(
+            rotate_happ_vpn_server_last_resort,
+            f"{target_file.name}: {last_error or message}",
+        )
+        if rotation.get("ok"):
+            reset_generic_flow_profile_failures_after_happ_rotation(manager)
+            log.warning(
+                "[HAPP VPN Last Resort] Повторяю тот же %s prompt после смены VPN; "
+                "профильные Flow-воркеры не останавливаются.",
+                kind,
+            )
+            return await generate_flow_with_failover(
+                manager,
+                playwright,
+                kind,
+                prompt,
+                target_file,
+                preferred_account=preferred_account,
+                reference_images=reference_images,
+                _rewrite_round=_rewrite_round,
+                _attempt_key_suffix=f"{_attempt_key_suffix}|happ-vpn-rotation-1",
+                _audio_rewrite_round=_audio_rewrite_round,
+                setting_era_lock=setting_era_lock,
+                pin_profile=pin_profile,
+                _happ_vpn_rotation_round=1,
+                _happ_vpn_rotation_eligible=False,
+            )
+        log.error(
+            "[HAPP VPN Last Resort] Flow-задача не будет бесконечно повторяться: %s",
+            rotation.get("message", "server switch failed"),
+        )
 
     raise FlowTechnicalError(message) from last_error
 
