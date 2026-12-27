@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import unicodedata
+from typing import Any
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ def _class(name: str):
 
 
 def _helpers_namespace(*names: str):
-    namespace = {"Path": Path, "FLOW_WINDOW_WIDTH": 1020}
+    namespace = {"Path": Path, "FLOW_WINDOW_WIDTH": 1020, "Any": Any}
     nodes = [_function(name) for name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "v881_helpers.py", "exec"), namespace)
     return namespace
