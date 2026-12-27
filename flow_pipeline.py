@@ -177,7 +177,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-27-V88.10.6-HAPP-LAST-RESORT-FLOW-ROTATION"
+PIPELINE_VERSION = "2026-12-27-V88.10.7-HAPP-ROTATION-VERIFY-RETRY"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -628,8 +628,11 @@ FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit reco
 FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
 FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
 FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
-ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = False  # disabled: registry switching selected the wrong endpoint on HAPP 4.8.17; use tray-native automation after validation
+ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = False  # keep disabled until a live Flow run validates HAPP 4.8.17 route verification/retry
 HAPP_VPN_ROTATION_COOLDOWN_SECONDS = 180.0  # one process-wide HAPP switch for concurrent Flow workers
+HAPP_VPN_ROTATION_VERIFY_TIMEOUT_SECONDS = 30.0  # allow HAPP to settle after a restart before judging the route
+HAPP_VPN_ROTATION_VERIFY_POLL_SECONDS = 3.0
+HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS = 2  # retry the same remembered endpoint once; never rotate to a different country
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
 FLOW_ACCOUNT_ATTEMPTS = 2  # two profiles max per target
@@ -12192,6 +12195,98 @@ def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bo
     return any(_normalize_flow_policy_text(marker) in normalized for marker in generic_markers)
 
 
+def _normalize_happ_country_name(value: Any) -> str:
+    """Normalize HAPP server/country labels for locale-independent comparisons."""
+    decomposed = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    without_marks = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[\W_]+", " ", without_marks, flags=re.UNICODE).strip()
+
+
+def _happ_expected_exit_country(server_name: str | None) -> str | None:
+    """Map known learned HAPP endpoint names to the independent exit-IP country."""
+    normalized = _normalize_happ_country_name(server_name)
+    aliases = {
+        "austria": ("austria", "osterreich", "австрия"),
+        "finland": ("finland", "suomi", "финляндия"),
+        "united states": (
+            "united states", "united states of america", "usa", "us",
+            "сша", "america", "америка",
+        ),
+    }
+    padded = f" {normalized} "
+    for country, names in aliases.items():
+        for name in names:
+            alias = _normalize_happ_country_name(name)
+            if alias and f" {alias} " in padded:
+                return country
+    return None
+
+
+def _normalize_happ_exit_country(value: Any) -> str:
+    """Canonicalize the country field returned by HAPP's external-IP lookup."""
+    normalized = _normalize_happ_country_name(value)
+    aliases = {
+        "austria": ("austria", "osterreich", "австрия"),
+        "finland": ("finland", "suomi", "финляндия"),
+        "united states": (
+            "united states", "united states of america", "usa", "us",
+            "сша", "america", "америка",
+        ),
+    }
+    for country, names in aliases.items():
+        if normalized in {_normalize_happ_country_name(name) for name in names}:
+            return country
+    return normalized
+
+
+def _happ_rotation_route_matches_target(target_server: str, status: dict[str, Any]) -> bool:
+    """Verify an active route against the endpoint country, not only HAPP's registry label."""
+    if not isinstance(status, dict) or not bool(status.get("connected")):
+        return False
+    expected_country = _happ_expected_exit_country(target_server)
+    if expected_country:
+        # HAPP 4.8.17 can briefly report a stale lastServerName after restart.
+        # The independent exit-IP country is authoritative for known country endpoints.
+        return _normalize_happ_exit_country(status.get("country")) == expected_country
+    current_server = str(status.get("server") or "").strip()
+    return _normalize_happ_country_name(current_server) == _normalize_happ_country_name(target_server)
+
+
+def wait_for_happ_rotation_route(
+        happ: Any, target_server: str, timeout_seconds: float | None = None,
+        poll_seconds: float | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Wait for Xray plus the target exit country (or exact server label for unknown endpoints)."""
+    timeout = (
+        HAPP_VPN_ROTATION_VERIFY_TIMEOUT_SECONDS
+        if timeout_seconds is None else max(0.0, float(timeout_seconds))
+    )
+    poll = (
+        HAPP_VPN_ROTATION_VERIFY_POLL_SECONDS
+        if poll_seconds is None else max(0.1, float(poll_seconds))
+    )
+    deadline = time.monotonic() + timeout
+    last_status: dict[str, Any] = {}
+    last_error = ""
+
+    while True:
+        try:
+            status = happ.status(check_ip=True)
+            if isinstance(status, dict):
+                last_status = dict(status)
+                if _happ_rotation_route_matches_target(target_server, last_status):
+                    return True, last_status, last_error
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll, remaining))
+
+    return False, last_status, last_error
+
+
 def choose_happ_rotation_server(servers: list[str], current_server: str | None) -> str | None:
     """Choose one learned HAPP server at random, excluding the currently selected server."""
     current_key = str(current_server or "").strip().casefold()
@@ -12208,11 +12303,12 @@ def choose_happ_rotation_server(servers: list[str], current_server: str | None) 
 
 
 def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
-    """Rotate HAPP once after Flow's own generic-error recovery has been exhausted.
+    """Rotate HAPP once after Flow recovery, accepting a delayed route only after independent verification.
 
-    Uses the optional pycraft-tools HAPP adapter. That adapter stores learned server
-    selections in the user's registry-backed profile and performs a verified HAPP
-    restart; no subscription URL, UUID, or other credential is read by this pipeline.
+    pycraft-tools 1.8.1 may raise immediately when HAPP 4.8.17 reports a stale
+    lastServerName after restart. Do not import the old registry backup on that
+    exception: wait for the target exit-IP country and retry the same endpoint
+    once if necessary. A backup is retained for manual recovery only.
     """
     global _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT, _HAPP_VPN_ROTATION_LAST_RESULT
 
@@ -12284,60 +12380,109 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                     }
                 else:
                     backup_path = happ.backup()
+                    expected_country = _happ_expected_exit_country(selected)
                     log.warning(
                         "[HAPP VPN Last Resort] Flow-native recovery and prompt rewrite exhausted; "
-                        "switching HAPP server %r -> %r. Reason: %s | registry backup=%s",
-                        current, selected, str(reason or "")[:220], backup_path,
+                        "switching HAPP server %r -> %r. Expected exit country=%r. Reason: %s | "
+                        "manual recovery backup=%s",
+                        current, selected, expected_country, str(reason or "")[:220], backup_path,
                     )
-                    try:
-                        switched = happ.switch(selected, connect=True)
-                        status = happ.status(check_ip=False)
-                        final_server = happ.current_server()
-                        if final_server != switched or not status.get("connected"):
-                            raise RuntimeError(
-                                "HAPP did not confirm the requested server/connection "
-                                f"(requested={switched!r}, current={final_server!r}, "
-                                f"connected={status.get('connected')!r}, tun={status.get('tun')!r})."
+
+                    switch_errors: list[str] = []
+                    verified = False
+                    final_status: dict[str, Any] = {}
+                    last_verify_error = ""
+
+                    for attempt in range(1, HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS + 1):
+                        if attempt > 1:
+                            log.warning(
+                                "[HAPP VPN Last Resort] Повторяю тот же endpoint %r "
+                                "(attempt %s/%s); старый реестр автоматически не восстанавливается.",
+                                selected, attempt, HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS,
                             )
+                            time.sleep(2.0)
+
+                        try:
+                            happ.switch(selected, connect=True)
+                        except Exception as switch_error:
+                            switch_errors.append(
+                                f"{type(switch_error).__name__}: {switch_error}"
+                            )
+                            log.warning(
+                                "[HAPP VPN Last Resort] pycraft-tools switch() завершился "
+                                "исключением на попытке %s/%s: %s. Жду фактический маршрут "
+                                "по внешнему IP; автоматического отката реестра не будет.",
+                                attempt, HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS, switch_errors[-1],
+                            )
+
+                        verified, final_status, last_verify_error = wait_for_happ_rotation_route(
+                            happ, selected,
+                        )
+                        if verified:
+                            break
+
+                        log.warning(
+                            "[HAPP VPN Last Resort] Целевой маршрут пока не подтверждён "
+                            "(attempt %s/%s): requested=%r, HAPP server=%r, connected=%r, "
+                            "exit country=%r, exit IP=%r, verify error=%s",
+                            attempt, HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS,
+                            selected, final_status.get("server"),
+                            final_status.get("connected"), final_status.get("country"),
+                            final_status.get("ip"), last_verify_error or "none",
+                        )
+
+                    if verified:
+                        observed_server = str(final_status.get("server") or happ.current_server() or "")
+                        observed_country = str(final_status.get("country") or "")
+                        verification = (
+                            "connected Xray + external exit-IP country"
+                            if expected_country else "connected Xray + exact HAPP server label"
+                        )
+                        adapter_note = (
+                            f" pycraft-tools first raised: {switch_errors[0]}."
+                            if switch_errors else ""
+                        )
                         result = {
                             "ok": True, "rotated": True, "shared": False,
-                            "server": str(switched), "previous_server": str(current or ""),
-                            "message": f"HAPP switched to {switched}; xray connection is running.",
+                            "server": str(selected),
+                            "previous_server": str(current or ""),
+                            "observed_server": observed_server,
+                            "ip": final_status.get("ip"),
+                            "country": observed_country,
+                            "city": final_status.get("city"),
+                            "tun": bool(final_status.get("tun")),
+                            "verification": verification,
+                            "message": (
+                                f"HAPP route to {selected} verified via {verification}; "
+                                f"observed server={observed_server!r}, exit country={observed_country!r}, "
+                                f"IP={final_status.get('ip')!r}.{adapter_note} "
+                                f"Manual recovery backup retained at {backup_path}."
+                            ),
                         }
-                    except Exception as switch_error:
-                        # Keep the original HAPP registry snapshot. If the selected
-                        # endpoint is incompatible with this HAPP build, restore the
-                        # known-good route before returning control to Flow.
-                        try:
-                            subprocess.run(
-                                ["reg", "import", str(backup_path)],
-                                check=True, capture_output=True, text=True, timeout=20,
-                            )
-                            happ.close()
-                            happ.start()
-                            time.sleep(3)
-                            happ.connect()
-                            restore_status = happ.status(check_ip=False)
-                            restore_server = happ.current_server()
-                            if (
-                                    restore_status.get("connected")
-                                    and (not current or restore_server == current)
-                            ):
-                                restore_message = f"Previous server {current!r} restored."
-                            else:
-                                restore_message = (
-                                    "Registry backup imported, but the previous VPN connection "
-                                    f"could not be verified (server={restore_server!r}, "
-                                    f"connected={restore_status.get('connected')!r})."
-                                )
-                        except Exception as restore_error:
-                            restore_message = (
-                                f"Automatic restore failed: {type(restore_error).__name__}: "
-                                f"{restore_error}. Registry backup: {backup_path}"
-                            )
-                        raise RuntimeError(
-                            f"Switch to {selected!r} failed: {switch_error}. {restore_message}"
-                        ) from switch_error
+                    else:
+                        observed_server = str(final_status.get("server") or "")
+                        observed_country = str(final_status.get("country") or "")
+                        error_detail = (
+                            f" Switch errors: {' | '.join(switch_errors)}."
+                            if switch_errors else ""
+                        )
+                        result = {
+                            "ok": False, "rotated": False, "shared": False,
+                            "server": str(selected),
+                            "previous_server": str(current or ""),
+                            "observed_server": observed_server,
+                            "ip": final_status.get("ip"),
+                            "country": observed_country,
+                            "message": (
+                                f"HAPP did not verify the requested route {selected!r} after "
+                                f"{HAPP_VPN_ROTATION_MAX_SWITCH_ATTEMPTS} attempts "
+                                f"(connected={final_status.get('connected')!r}, "
+                                f"observed server={observed_server!r}, "
+                                f"exit country={observed_country!r}, IP={final_status.get('ip')!r})."
+                                f"{error_detail} No automatic registry rollback was performed; "
+                                f"the pre-switch backup is retained for manual recovery at {backup_path}."
+                            ),
+                        }
             except Exception as exc:
                 result = {
                     "ok": False, "rotated": False, "shared": False,
@@ -12353,13 +12498,12 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
             )
         else:
             log.error(
-                "[HAPP VPN Last Resort] Не удалось переключить HAPP: %s",
+                "[HAPP VPN Last Resort] Не удалось подтвердить переключение HAPP: %s",
                 result.get("message", "unknown error"),
             )
         return result
     finally:
         _HAPP_VPN_ROTATION_LOCK.release()
-
 
 def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
     """Unpause only profiles quarantined by generic Flow 'Something went wrong' failures."""
