@@ -60,6 +60,9 @@ _FLOW_PROFILE_LEASE_LOCK = threading.RLock()
 _HAPP_VPN_ROTATION_LOCK = threading.Lock()
 _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT = 0.0
 _HAPP_VPN_ROTATION_LAST_RESULT: dict[str, Any] = {}
+_ACTIVE_FLOW_VPN_PROVIDER = "happ"
+_FLOW_VPN_COORDINATOR = None
+_FLOW_VPN_GENERATION_OWNER = contextvars.ContextVar("flow_vpn_generation_owner", default=None)
 
 
 def normalize_parallel_workers(value: Any = None, default: int = 4) -> int:
@@ -177,7 +180,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-27-V88.10.8-HAPP-LIVE-ROUTE-REGISTRY-SYNC"
+PIPELINE_VERSION = "2026-12-28-V88.10.9-SELECTABLE-HAPP-ADGUARD-VPN-ROTATION"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -627,8 +630,30 @@ FLOW_RATE_LIMIT_RECOVERY_JITTER_SECONDS = (0.8, 3.0)  # de-synchronize parallel 
 FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit recovery
 FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
 FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
-FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
-ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = False  # keep disabled until a live Flow run validates HAPP 4.8.17 route verification/retry
+FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # selected-provider rotation is coordinated at safe generation boundaries
+ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = True  # user has manually confirmed the HAPP server selector; still last-resort only
+FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS = 60 * 60
+FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS = 5 * 60
+
+
+def normalize_flow_vpn_provider(value: Any, default: str = "happ") -> str:
+    raw = str(value or "").strip().casefold().replace(" ", "").replace("-", "")
+    if raw in {"adguard", "adguardvpn", "ag"}:
+        return "adguard"
+    if raw in {"happ", "happvpn"}:
+        return "happ"
+    return "adguard" if str(default or "").casefold().startswith("adguard") else "happ"
+
+
+def is_adguard_vpn_recovery_error(error: Any) -> bool:
+    text = str(error or "").casefold()
+    markers = (
+        "something went wrong", "net::err_", "err_connection", "connection reset",
+        "connection refused", "connection aborted", "failed to fetch", "network error",
+        "network is unreachable", "proxy error", "tunnel", "timed out", "timeout",
+        "websocket", "disconnected", "rate limit", "rate-limit",
+    )
+    return any(marker in text for marker in markers)
 HAPP_VPN_ROTATION_COOLDOWN_SECONDS = 180.0  # one process-wide HAPP switch for concurrent Flow workers
 HAPP_VPN_ROTATION_VERIFY_TIMEOUT_SECONDS = 30.0  # allow HAPP to settle after a restart before judging the route
 HAPP_VPN_ROTATION_VERIFY_POLL_SECONDS = 3.0
@@ -12700,6 +12725,114 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
     finally:
         _HAPP_VPN_ROTATION_LOCK.release()
 
+class FlowVpnRotationCoordinator:
+    """Serialize Flow VPN changes and wait for active generations to drain."""
+
+    def __init__(
+            self, provider: str, rotation_interval_seconds: float = FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS,
+            retry_cooldown_seconds: float = FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS,
+            rotation_callable=None,
+    ) -> None:
+        self.provider = normalize_flow_vpn_provider(provider)
+        self.rotation_interval_seconds = max(0.0, float(rotation_interval_seconds))
+        self.retry_cooldown_seconds = max(1.0, float(retry_cooldown_seconds))
+        self.rotation_callable = rotation_callable
+        self.condition = asyncio.Condition()
+        self.active_generations = 0
+        self.rotation_in_progress = False
+        self.last_rotation_at = time.monotonic()
+        self.last_rotation_attempt_at = 0.0
+        self.next_rotation_retry_at = 0.0
+        self.last_result: dict[str, Any] = {}
+
+    async def _call_rotator(self, reason: str) -> dict[str, Any]:
+        try:
+            if self.rotation_callable is not None:
+                raw = await asyncio.to_thread(self.rotation_callable, reason)
+                if isinstance(raw, dict):
+                    return dict(raw)
+                return {"ok": bool(raw), "rotated": bool(raw), "provider": self.provider,
+                        "server": str(raw or ""), "message": f"{self.provider} rotation result: {raw!r}"}
+            if self.provider == "adguard":
+                server = await asyncio.to_thread(rotate_adguard_windows_vpn, reason)
+                return {"ok": bool(server), "rotated": bool(server), "provider": "adguard",
+                        "server": str(server or ""),
+                        "message": f"AdGuard VPN selected {server!r}." if server else
+                                   "AdGuard VPN did not confirm a working new IP/server."}
+            return await asyncio.to_thread(rotate_happ_vpn_server_last_resort, reason)
+        except Exception as exc:
+            return {"ok": False, "rotated": False, "provider": self.provider,
+                    "message": f"{type(exc).__name__}: {exc}"}
+
+    def _record_result(self, result: dict[str, Any]) -> None:
+        now = time.monotonic()
+        self.last_rotation_attempt_at = now
+        self.last_result = dict(result or {})
+        if bool(self.last_result.get("ok")):
+            self.last_rotation_at = now
+            self.next_rotation_retry_at = 0.0
+            log.warning("[Flow VPN] %s rotation verified: %s", self.provider.upper(),
+                        self.last_result.get("message", self.last_result))
+        else:
+            self.next_rotation_retry_at = now + self.retry_cooldown_seconds
+            log.error("[Flow VPN] %s rotation failed; retry suppressed for %.0fs: %s",
+                      self.provider.upper(), self.retry_cooldown_seconds,
+                      self.last_result.get("message", self.last_result))
+
+    async def enter_generation(self) -> None:
+        """Only rotate hourly at a safe boundary after all active Flow jobs have drained."""
+        async with self.condition:
+            while self.rotation_in_progress:
+                await self.condition.wait()
+            now = time.monotonic()
+            due = (self.provider == "adguard"
+                   and now - self.last_rotation_at >= self.rotation_interval_seconds
+                   and now >= self.next_rotation_retry_at)
+            if not due:
+                self.active_generations += 1
+                return
+            self.rotation_in_progress = True
+            while self.active_generations > 0:
+                await self.condition.wait()
+        result = await self._call_rotator("scheduled hourly rotation")
+        async with self.condition:
+            self._record_result(result)
+            self.active_generations += 1
+            self.rotation_in_progress = False
+            self.condition.notify_all()
+
+    async def leave_generation(self) -> None:
+        async with self.condition:
+            self.active_generations = max(0, self.active_generations - 1)
+            self.condition.notify_all()
+
+    async def rotate_from_active_generation(self, reason: str) -> dict[str, Any]:
+        """Park the failed task and rotate only after every other Flow task has drained."""
+        async with self.condition:
+            while self.rotation_in_progress:
+                await self.condition.wait()
+            now = time.monotonic()
+            cooldown = 180.0 if self.provider == "happ" else self.retry_cooldown_seconds
+            if self.last_rotation_attempt_at and now - self.last_rotation_attempt_at < cooldown:
+                previous = dict(self.last_result or {})
+                return {**previous, "ok": bool(previous.get("ok")), "rotated": False,
+                        "shared": True, "provider": self.provider,
+                        "message": (f"Recent {self.provider.upper()} rotation is shared across Flow workers; "
+                                    + str(previous.get("message", "no additional switch attempted")))}
+            self.rotation_in_progress = True
+            self.active_generations = max(0, self.active_generations - 1)
+            self.condition.notify_all()
+            while self.active_generations > 0:
+                await self.condition.wait()
+        result = await self._call_rotator(reason)
+        async with self.condition:
+            self._record_result(result)
+            self.active_generations += 1
+            self.rotation_in_progress = False
+            self.condition.notify_all()
+        return result
+
+
 def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
     """Unpause only profiles quarantined by generic Flow 'Something went wrong' failures."""
     states = getattr(manager, "states", {}) or {}
@@ -21562,60 +21695,112 @@ async def generate_flow_with_failover(
             )
         log.warning("[Flow Technical Rewrite] Упрощённый промпт не отличается; продолжаю с резервом на уровне проекта.")
 
-    # Final escalation is intentionally AFTER all existing Flow-native recovery:
-    # same-profile technical retries, QUIC/Chrome reset rounds, account failover,
-    # and (for video) the one Gemini simplification/full retry cycle.
+    # Final escalation is after all Flow-native recovery and profile failover.
+    provider = normalize_flow_vpn_provider(_ACTIVE_FLOW_VPN_PROVIDER)
     excluded_happ_errors = (
-        FlowGenerationRejectedError,
-        FlowPolicyBlockError,
-        FlowQuotaError,
-        FlowAudioGenerationError,
-        FlowWrongMediaKindError,
-        FlowRateLimitRecoveryExhausted,
+        FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError,
+        FlowAudioGenerationError, FlowWrongMediaKindError, FlowRateLimitRecoveryExhausted,
     )
-    if (
-            happ_vpn_rotation_eligible
-            and int(_happ_vpn_rotation_round) < 1
-            and not isinstance(last_error, excluded_happ_errors)
-    ):
-        log.warning(
-            "[HAPP VPN Last Resort] Все штатные способы восстановления Flow исчерпаны для %s; "
-            "выполняю одну случайную смену HAPP-сервера.",
-            target_file.name,
-        )
-        rotation = await asyncio.to_thread(
-            rotate_happ_vpn_server_last_resort,
-            f"{target_file.name}: {last_error or message}",
-        )
+    excluded_adguard_errors = (
+        FlowGenerationRejectedError, FlowPolicyBlockError, FlowQuotaError,
+        FlowAudioGenerationError, FlowWrongMediaKindError,
+    )
+    rotation_eligible = int(_happ_vpn_rotation_round) < 1
+
+    if (provider == "happ" and ENABLE_HAPP_LAST_RESORT_VPN_ROTATION
+            and happ_vpn_rotation_eligible and rotation_eligible
+            and not isinstance(last_error, excluded_happ_errors)):
+        log.warning("[HAPP VPN Last Resort] Flow recovery исчерпан для %s; запрашиваю одну смену HAPP.",
+                    target_file.name)
+        coordinator = _FLOW_VPN_COORDINATOR
+        rotation = (await coordinator.rotate_from_active_generation(f"{target_file.name}: {last_error or message}")
+                    if coordinator is not None else
+                    await asyncio.to_thread(rotate_happ_vpn_server_last_resort,
+                                            f"{target_file.name}: {last_error or message}"))
         if rotation.get("ok"):
             reset_generic_flow_profile_failures_after_happ_rotation(manager)
-            log.warning(
-                "[HAPP VPN Last Resort] Повторяю тот же %s prompt после смены VPN; "
-                "профильные Flow-воркеры не останавливаются.",
-                kind,
-            )
+            log.warning("[HAPP VPN Last Resort] Повторяю тот же %s prompt после подтверждённой смены VPN.", kind)
             return await generate_flow_with_failover(
-                manager,
-                playwright,
-                kind,
-                prompt,
-                target_file,
-                preferred_account=preferred_account,
-                reference_images=reference_images,
+                manager, playwright, kind, prompt, target_file,
+                preferred_account=preferred_account, reference_images=reference_images,
                 _rewrite_round=_rewrite_round,
                 _attempt_key_suffix=f"{_attempt_key_suffix}|happ-vpn-rotation-1",
                 _audio_rewrite_round=_audio_rewrite_round,
-                setting_era_lock=setting_era_lock,
-                pin_profile=pin_profile,
-                _happ_vpn_rotation_round=1,
-                _happ_vpn_rotation_eligible=False,
+                setting_era_lock=setting_era_lock, pin_profile=pin_profile,
+                _happ_vpn_rotation_round=1, _happ_vpn_rotation_eligible=False,
             )
-        log.error(
-            "[HAPP VPN Last Resort] Flow-задача не будет бесконечно повторяться: %s",
-            rotation.get("message", "server switch failed"),
-        )
+        log.error("[HAPP VPN Last Resort] Flow-задача не зацикливается: %s",
+                  rotation.get("message", "server switch failed"))
+
+    elif (provider == "adguard" and rotation_eligible
+          and not isinstance(last_error, excluded_adguard_errors)
+          and (happ_vpn_rotation_eligible or is_adguard_vpn_recovery_error(last_error))):
+        log.warning("[AdGuard VPN Last Resort] Flow recovery исчерпан для %s; запрашиваю смену сервера.",
+                    target_file.name)
+        coordinator = _FLOW_VPN_COORDINATOR
+        rotation = (await coordinator.rotate_from_active_generation(f"{target_file.name}: {last_error or message}")
+                    if coordinator is not None else
+                    await asyncio.to_thread(rotate_adguard_windows_vpn,
+                                            f"{target_file.name}: {last_error or message}"))
+        rotation_ok = bool(rotation.get("ok")) if isinstance(rotation, dict) else bool(rotation)
+        if rotation_ok:
+            reset_generic_flow_profile_failures_after_happ_rotation(manager)
+            log.warning("[AdGuard VPN Last Resort] Смена IP подтверждена; повторяю тот же %s prompt.", kind)
+            return await generate_flow_with_failover(
+                manager, playwright, kind, prompt, target_file,
+                preferred_account=preferred_account, reference_images=reference_images,
+                _rewrite_round=_rewrite_round,
+                _attempt_key_suffix=f"{_attempt_key_suffix}|adguard-vpn-rotation-1",
+                _audio_rewrite_round=_audio_rewrite_round,
+                setting_era_lock=setting_era_lock, pin_profile=pin_profile,
+                _happ_vpn_rotation_round=1, _happ_vpn_rotation_eligible=False,
+            )
+        detail = rotation.get("message", "server switch failed") if isinstance(rotation, dict) else repr(rotation)
+        log.error("[AdGuard VPN Last Resort] IP не подтверждён; задачу не зацикливаю: %s", detail)
 
     raise FlowTechnicalError(message) from last_error
+
+
+
+# A single process-wide lease protects every generation from an in-flight VPN switch.
+# Recursive failovers from the same asyncio task reuse their lease.
+_FLOW_VPN_GENERATION_IMPL = generate_flow_with_failover
+
+
+async def generate_flow_with_failover(
+        manager: FlowAccountManager, playwright, kind: str, prompt: str, target_file: Path,
+        preferred_account: str | None = None, reference_images: list[Path] | None = None,
+        _rewrite_round: int = 0, _attempt_key_suffix: str = "", _audio_rewrite_round: int = 0,
+        setting_era_lock: str = "", pin_profile: bool = False,
+        _happ_vpn_rotation_round: int = 0, _happ_vpn_rotation_eligible: bool = False,
+) -> tuple[Path, str]:
+    current_task = asyncio.current_task()
+    if _FLOW_VPN_GENERATION_OWNER.get() is current_task:
+        return await _FLOW_VPN_GENERATION_IMPL(
+            manager, playwright, kind, prompt, target_file,
+            preferred_account=preferred_account, reference_images=reference_images,
+            _rewrite_round=_rewrite_round, _attempt_key_suffix=_attempt_key_suffix,
+            _audio_rewrite_round=_audio_rewrite_round, setting_era_lock=setting_era_lock,
+            pin_profile=pin_profile, _happ_vpn_rotation_round=_happ_vpn_rotation_round,
+            _happ_vpn_rotation_eligible=_happ_vpn_rotation_eligible,
+        )
+    coordinator = _FLOW_VPN_COORDINATOR
+    if coordinator is not None:
+        await coordinator.enter_generation()
+    token = _FLOW_VPN_GENERATION_OWNER.set(current_task)
+    try:
+        return await _FLOW_VPN_GENERATION_IMPL(
+            manager, playwright, kind, prompt, target_file,
+            preferred_account=preferred_account, reference_images=reference_images,
+            _rewrite_round=_rewrite_round, _attempt_key_suffix=_attempt_key_suffix,
+            _audio_rewrite_round=_audio_rewrite_round, setting_era_lock=setting_era_lock,
+            pin_profile=pin_profile, _happ_vpn_rotation_round=_happ_vpn_rotation_round,
+            _happ_vpn_rotation_eligible=_happ_vpn_rotation_eligible,
+        )
+    finally:
+        _FLOW_VPN_GENERATION_OWNER.reset(token)
+        if coordinator is not None:
+            await coordinator.leave_generation()
 
 
 async def ensure_character_reference_images(
@@ -34777,7 +34962,7 @@ def run_gui(
 
     root = tk.Tk()
     root.title("Flow Pipeline — Hybrid Intro Video + Images")
-    root.geometry("610x690")
+    root.geometry("610x735")
     root.resizable(False, False)
 
     ttk.Label(root, text="Рабочий канал:", font=("Arial", 10, "bold")).pack(pady=(14, 3))
@@ -34831,6 +35016,18 @@ def run_gui(
         combo_lang.current(list(language_map.keys()).index(label))
 
     combo_channel.bind("<<ComboboxSelected>>", maybe_infer_language_for_channel)
+
+    ttk.Label(root, text="VPN для Google Flow:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
+    vpn_provider_labels = {"HAPP": "happ", "AdGuard VPN": "adguard"}
+    saved_vpn_provider = normalize_flow_vpn_provider(saved_settings.get("vpn_provider", "happ"))
+    combo_vpn_provider = ttk.Combobox(root, values=list(vpn_provider_labels.keys()), width=50, state="readonly")
+    combo_vpn_provider.current(list(vpn_provider_labels.values()).index(saved_vpn_provider))
+    combo_vpn_provider.pack()
+    ttk.Label(
+        root,
+        text="AdGuard: ротация IP раз в час и аварийно; HAPP: только аварийное переключение. Активен только выбранный VPN.",
+        justify="center", wraplength=560,
+    ).pack(pady=(2, 4))
 
     ttk.Label(root, text="Старт Flow профиля:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
 
@@ -34943,6 +35140,7 @@ def run_gui(
         burn_subtitles_enabled = bool(burn_subtitles_var.get())
         image_grid_enabled = bool(image_grid_var.get())
         parallel_workers = normalize_parallel_workers(combo_parallel_workers.get(), default=FLOW_PARALLEL_WORKERS)
+        vpn_provider = vpn_provider_labels.get(combo_vpn_provider.get(), "happ")
         visual_style_id = style_label_to_id.get(combo_style.get(), "realistic")
         text_provider = saved_text_provider
         updated_styles_by_channel = dict(styles_by_channel)
@@ -34958,6 +35156,7 @@ def run_gui(
             "callouts": callouts_enabled,
             "burn_subtitles": burn_subtitles_enabled,
             "parallel_workers": parallel_workers,
+            "vpn_provider": vpn_provider,
             "image_grid_2x2": image_grid_enabled,
             "text_provider": text_provider,
             "saved_at": now_iso(),
@@ -34974,6 +35173,7 @@ def run_gui(
             channel, lang, intro_enabled, preferred, visual_style_id, text_provider,
             parallel_workers, callouts_enabled,
             burn_subtitles=burn_subtitles_enabled, image_grid_2x2=image_grid_enabled,
+            vpn_provider=vpn_provider,
         ))
 
     ttk.Button(root, text="🚀 Запустить / Продолжить", command=start).pack(
@@ -35197,8 +35397,9 @@ async def run_pipeline(
         callouts_enabled: bool = False,
         burn_subtitles: bool = False,
         image_grid_2x2: bool | None = None,
+        vpn_provider: str = "happ",
 ) -> None:
-    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED, ENABLE_IMAGE_GRID_2X2
+    global ACTIVE_TTS_CHANNEL_NAME, FLOW_FILE_DIALOG_LOCK, FLOW_PARALLEL_SUBMIT_LOCK, FLOW_PARALLEL_LAST_SUBMIT_AT, FLOW_PARALLEL_WORKERS, CALLOUTS_GUI_ENABLED, ENABLE_IMAGE_GRID_2X2, _ACTIVE_FLOW_VPN_PROVIDER, _FLOW_VPN_COORDINATOR
     CALLOUTS_GUI_ENABLED = bool(callouts_enabled)
     if image_grid_2x2 is not None:
         ENABLE_IMAGE_GRID_2X2 = bool(image_grid_2x2)
@@ -35219,7 +35420,9 @@ async def run_pipeline(
     log.info("[TTS Voice] Канал=%s | активный голос=%s", ACTIVE_TTS_CHANNEL_NAME or "(default)",
              get_channel_tts_voice(ACTIVE_TTS_CHANNEL_NAME))
     selected_text_provider = set_active_text_provider(text_provider)
+    _ACTIVE_FLOW_VPN_PROVIDER = normalize_flow_vpn_provider(vpn_provider)
     log.info("[Text Provider] Активен %s | Gemini persistent model/key/proxy router", selected_text_provider.upper())
+    log.info("[Flow VPN] Выбран провайдер %s; второй VPN не будет переключаться.", _ACTIVE_FLOW_VPN_PROVIDER.upper())
     channel_dir = INPUT_ROOT / channel_name
     if not channel_dir.exists():
         raise RuntimeError(f"Канал не найден: {channel_dir}")
@@ -35306,6 +35509,7 @@ async def run_pipeline(
         log.info("Нет незавершённых проектов в %s", channel_dir)
         return
 
+    _FLOW_VPN_COORDINATOR = FlowVpnRotationCoordinator(_ACTIVE_FLOW_VPN_PROVIDER)
     try:
         async with async_playwright() as playwright:
             manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)
@@ -35434,6 +35638,7 @@ async def run_pipeline(
                 pass
             manager.active_controller = None
             manager.active_profile_name = None
+        _FLOW_VPN_COORDINATOR = None
 
 
 def build_pipeline_argument_parser() -> argparse.ArgumentParser:
