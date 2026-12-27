@@ -177,7 +177,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-27-V88.10.7-HAPP-ROTATION-VERIFY-RETRY"
+PIPELINE_VERSION = "2026-12-27-V88.10.8-HAPP-LIVE-ROUTE-REGISTRY-SYNC"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -12252,6 +12252,118 @@ def _happ_rotation_route_matches_target(target_server: str, status: dict[str, An
     return _normalize_happ_country_name(current_server) == _normalize_happ_country_name(target_server)
 
 
+def resolve_happ_live_current_server(
+        learned_servers: list[str], registry_server: str | None,
+        live_status: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve the active learned endpoint from the external exit country, not stale registry text."""
+    result = {
+        "registry_server": str(registry_server or "").strip() or None,
+        "effective_server": None,
+        "exit_country": "",
+        "registry_mismatch": False,
+        "matching_servers": [],
+    }
+    if not isinstance(live_status, dict) or not bool(live_status.get("connected")):
+        return result
+
+    exit_country = _normalize_happ_exit_country(live_status.get("country"))
+    result["exit_country"] = exit_country
+    if not exit_country:
+        return result
+
+    matches = [
+        str(name).strip()
+        for name in (learned_servers or [])
+        if str(name).strip()
+        and _happ_expected_exit_country(str(name).strip()) == exit_country
+    ]
+    result["matching_servers"] = matches
+
+    registry_name = result["registry_server"]
+    registry_country = _happ_expected_exit_country(registry_name)
+    if registry_country and registry_country != exit_country:
+        result["registry_mismatch"] = True
+
+    if registry_name and any(
+            _normalize_happ_country_name(name) == _normalize_happ_country_name(registry_name)
+            for name in matches
+    ):
+        result["effective_server"] = registry_name
+    elif len(matches) == 1:
+        result["effective_server"] = matches[0]
+    return result
+
+
+def sync_happ_registry_server_label_to_verified_route(
+        happ: Any, verified_server: str,
+) -> dict[str, Any]:
+    """Repair only lastServerName after exit-IP verification and a matching saved endpoint GUID.
+
+    The active Xray route is never changed here. All other registry fields remain untouched.
+    """
+    current_name = ""
+    try:
+        current_name = str(happ.current_server() or "").strip()
+        if _normalize_happ_country_name(current_name) == _normalize_happ_country_name(verified_server):
+            return {"synced": True, "changed": False, "registry_server": current_name, "reason": "already matched"}
+
+        read_server = getattr(happ, "_read_server", None)
+        load_servers = getattr(happ, "_load_servers", None)
+        reg_path = getattr(happ, "REG_PATH", None)
+        if not callable(read_server) or not callable(load_servers) or not reg_path:
+            return {
+                "synced": False, "changed": False, "registry_server": current_name,
+                "reason": "HAPP package does not expose the expected saved-server metadata",
+            }
+
+        current_fields = read_server() or {}
+        saved = load_servers() or {}
+        target_fields = saved.get(verified_server) or {}
+        current_guid = current_fields.get("lastServerGuid")
+        target_guid = target_fields.get("lastServerGuid")
+        if not current_guid or not target_guid or str(current_guid[0]).strip().casefold() != str(target_guid[0]).strip().casefold():
+            return {
+                "synced": False, "changed": False, "registry_server": current_name,
+                "reason": "lastServerGuid does not prove that the active registry endpoint is the verified endpoint",
+            }
+
+        # Host/port are additional consistency checks when both records contain them.
+        for field in ("lastServerHost", "lastServerPort"):
+            current_value = current_fields.get(field)
+            target_value = target_fields.get(field)
+            if current_value and target_value and str(current_value[0]).strip().casefold() != str(target_value[0]).strip().casefold():
+                return {
+                    "synced": False, "changed": False, "registry_server": current_name,
+                    "reason": f"{field} conflicts with the verified endpoint; refusing metadata-only repair",
+                }
+
+        target_name_entry = target_fields.get("lastServerName")
+        if not target_name_entry or _normalize_happ_country_name(target_name_entry[0]) != _normalize_happ_country_name(verified_server):
+            return {
+                "synced": False, "changed": False, "registry_server": current_name,
+                "reason": "saved endpoint has no matching lastServerName value",
+            }
+
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, "lastServerName", 0, target_name_entry[1], target_name_entry[0])
+
+        observed = str(happ.current_server() or "").strip()
+        matched = _normalize_happ_country_name(observed) == _normalize_happ_country_name(verified_server)
+        return {
+            "synced": matched, "changed": matched, "registry_server": observed,
+            "reason": "lastServerName updated after matching lastServerGuid" if matched else "registry read-back did not match",
+        }
+    except Exception as exc:
+        return {
+            "synced": False, "changed": False, "registry_server": current_name,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def wait_for_happ_rotation_route(
         happ: Any, target_server: str, timeout_seconds: float | None = None,
         poll_seconds: float | None = None,
@@ -12287,15 +12399,23 @@ def wait_for_happ_rotation_route(
     return False, last_status, last_error
 
 
-def choose_happ_rotation_server(servers: list[str], current_server: str | None) -> str | None:
-    """Choose one learned HAPP server at random, excluding the currently selected server."""
+def choose_happ_rotation_server(
+        servers: list[str], current_server: str | None,
+        excluded_servers: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> str | None:
+    """Choose a learned endpoint, excluding both the live route and any stale registry label."""
     current_key = str(current_server or "").strip().casefold()
+    excluded = {
+        str(name or "").strip().casefold()
+        for name in (excluded_servers or [])
+        if str(name or "").strip()
+    }
     candidates = []
     seen = set()
     for item in servers or []:
         name = str(item or "").strip()
         key = name.casefold()
-        if not name or key == current_key or key in seen:
+        if not name or key == current_key or key in excluded or key in seen:
             continue
         seen.add(key)
         candidates.append(name)
@@ -12359,23 +12479,58 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
         else:
             try:
                 happ = Happ()
-                current = happ.current_server()
+                registry_current = happ.current_server()
                 learned = list(happ.servers())
 
                 # The first current server is learned automatically. Other candidate
                 # servers must each be selected once in HAPP and remembered by the user.
-                if current and current not in learned:
+                if registry_current and registry_current not in learned:
                     happ.remember()
                     learned = list(happ.servers())
+                    registry_current = happ.current_server()
 
-                selected = choose_happ_rotation_server(learned, current)
+                try:
+                    live_status_before = happ.status(check_ip=True)
+                except Exception as status_error:
+                    live_status_before = {}
+                    log.warning(
+                        "[HAPP VPN Last Resort] Не удалось получить исходный exit-IP перед выбором сервера: %s",
+                        status_error,
+                    )
+
+                live_route = resolve_happ_live_current_server(
+                    learned, registry_current, live_status_before,
+                )
+                effective_current = live_route.get("effective_server") or registry_current
+                stale_registry_exclusions = (
+                    [registry_current]
+                    if live_route.get("registry_mismatch") and registry_current else []
+                )
+                # Exclude every learned endpoint matching the observed exit country,
+                # plus the stale registry label. This prevents a false Finland label
+                # from making the already-active Austria route look like a free target.
+                excluded_live_servers = list(live_route.get("matching_servers") or [])
+                excluded_live_servers.extend(stale_registry_exclusions)
+
+                if live_route.get("registry_mismatch"):
+                    log.warning(
+                        "[HAPP VPN Last Resort] HAPP registry drift: lastServerName=%r, "
+                        "but connected Xray exits via %r (IP=%r). Treating %r as the active "
+                        "route and excluding stale registry label from this rotation; no rollback to it.",
+                        registry_current, live_route.get("exit_country"),
+                        live_status_before.get("ip"), effective_current or live_route.get("exit_country"),
+                    )
+
+                selected = choose_happ_rotation_server(
+                    learned, effective_current, excluded_servers=excluded_live_servers,
+                )
                 if not selected:
                     result = {
                         "ok": False, "rotated": False, "shared": False,
                         "message": (
-                            "HAPP has no learned alternative server. Select each backup server "
-                            "once in HAPP and run Happ().remember() for each; at least two servers "
-                            "must be learned. Current server was remembered automatically when possible."
+                            "HAPP has no learned alternative outside the currently verified exit country "
+                            f"{live_route.get('exit_country') or 'unknown'} and stale registry label "
+                            f"{registry_current!r}. No server was switched."
                         ),
                     }
                 else:
@@ -12383,9 +12538,10 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                     expected_country = _happ_expected_exit_country(selected)
                     log.warning(
                         "[HAPP VPN Last Resort] Flow-native recovery and prompt rewrite exhausted; "
-                        "switching HAPP server %r -> %r. Expected exit country=%r. Reason: %s | "
-                        "manual recovery backup=%s",
-                        current, selected, expected_country, str(reason or "")[:220], backup_path,
+                        "switching HAPP route from live server %r (registry lastServerName=%r) -> %r. "
+                        "Expected exit country=%r. Reason: %s | manual recovery backup=%s",
+                        effective_current, registry_current, selected, expected_country,
+                        str(reason or "")[:220], backup_path,
                     )
 
                     switch_errors: list[str] = []
@@ -12432,8 +12588,10 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                         )
 
                     if verified:
-                        observed_server = str(final_status.get("server") or happ.current_server() or "")
                         observed_country = str(final_status.get("country") or "")
+                        registry_before_sync = str(happ.current_server() or final_status.get("server") or "")
+                        label_sync = sync_happ_registry_server_label_to_verified_route(happ, selected)
+                        observed_server = str(happ.current_server() or "")
                         verification = (
                             "connected Xray + external exit-IP country"
                             if expected_country else "connected Xray + exact HAPP server label"
@@ -12442,10 +12600,28 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                             f" pycraft-tools first raised: {switch_errors[0]}."
                             if switch_errors else ""
                         )
+                        if label_sync.get("changed"):
+                            log.warning(
+                                "[HAPP VPN Last Resort] Registry label synchronized %r -> %r "
+                                "after exit-IP verification; only lastServerName was updated "
+                                "(matching endpoint GUID; active Xray route was not changed by the sync).",
+                                registry_before_sync, observed_server,
+                            )
+                        elif _normalize_happ_country_name(observed_server) != _normalize_happ_country_name(selected):
+                            log.warning(
+                                "[HAPP VPN Last Resort] Registry/route desynchronization remains: "
+                                "verified target=%r, lastServerName=%r, exit country=%r, IP=%r. "
+                                "External exit-IP remains authoritative; registry label was not overwritten: %s",
+                                selected, observed_server, observed_country, final_status.get("ip"),
+                                label_sync.get("reason", "no safe metadata sync"),
+                            )
                         result = {
                             "ok": True, "rotated": True, "shared": False,
                             "server": str(selected),
-                            "previous_server": str(current or ""),
+                            "previous_server": str(effective_current or ""),
+                            "registry_server_before_sync": registry_before_sync,
+                            "registry_server": observed_server,
+                            "registry_label_synced": bool(label_sync.get("changed")),
                             "observed_server": observed_server,
                             "ip": final_status.get("ip"),
                             "country": observed_country,
@@ -12454,8 +12630,10 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                             "verification": verification,
                             "message": (
                                 f"HAPP route to {selected} verified via {verification}; "
-                                f"observed server={observed_server!r}, exit country={observed_country!r}, "
+                                f"registry server={observed_server!r}, exit country={observed_country!r}, "
                                 f"IP={final_status.get('ip')!r}.{adapter_note} "
+                                f"Registry-label sync={'completed' if label_sync.get('changed') else 'not applied'} "
+                                f"({label_sync.get('reason', 'no change')}). "
                                 f"Manual recovery backup retained at {backup_path}."
                             ),
                         }
