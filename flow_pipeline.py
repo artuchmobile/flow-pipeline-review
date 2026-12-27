@@ -12808,29 +12808,58 @@ class FlowVpnRotationCoordinator:
 
     async def rotate_from_active_generation(self, reason: str) -> dict[str, Any]:
         """Park the failed task and rotate only after every other Flow task has drained."""
-        async with self.condition:
-            while self.rotation_in_progress:
-                await self.condition.wait()
-            now = time.monotonic()
-            cooldown = 180.0 if self.provider == "happ" else self.retry_cooldown_seconds
-            if self.last_rotation_attempt_at and now - self.last_rotation_attempt_at < cooldown:
-                previous = dict(self.last_result or {})
-                return {**previous, "ok": bool(previous.get("ok")), "rotated": False,
+        parked = False
+        owns_rotation = False
+        try:
+            async with self.condition:
+                # Every failed worker parks before waiting for another rotation.
+                # Otherwise the active rotator could wait forever for this waiter.
+                self.active_generations = max(0, self.active_generations - 1)
+                parked = True
+                self.condition.notify_all()
+
+                while self.rotation_in_progress:
+                    await self.condition.wait()
+
+                now = time.monotonic()
+                cooldown = 180.0 if self.provider == "happ" else self.retry_cooldown_seconds
+                if self.last_rotation_attempt_at and now - self.last_rotation_attempt_at < cooldown:
+                    previous = dict(self.last_result or {})
+                    self.active_generations += 1
+                    parked = False
+                    return {
+                        **previous, "ok": bool(previous.get("ok")), "rotated": False,
                         "shared": True, "provider": self.provider,
-                        "message": (f"Recent {self.provider.upper()} rotation is shared across Flow workers; "
-                                    + str(previous.get("message", "no additional switch attempted")))}
-            self.rotation_in_progress = True
-            self.active_generations = max(0, self.active_generations - 1)
-            self.condition.notify_all()
-            while self.active_generations > 0:
-                await self.condition.wait()
-        result = await self._call_rotator(reason)
-        async with self.condition:
-            self._record_result(result)
-            self.active_generations += 1
-            self.rotation_in_progress = False
-            self.condition.notify_all()
-        return result
+                        "message": (
+                            f"Recent {self.provider.upper()} rotation is shared across Flow workers; "
+                            + str(previous.get("message", "no additional switch attempted"))
+                        ),
+                    }
+
+                self.rotation_in_progress = True
+                owns_rotation = True
+                while self.active_generations > 0:
+                    await self.condition.wait()
+
+            result = await self._call_rotator(reason)
+            async with self.condition:
+                self._record_result(result)
+                self.active_generations += 1
+                parked = False
+                self.rotation_in_progress = False
+                owns_rotation = False
+                self.condition.notify_all()
+            return result
+        finally:
+            # If a worker is cancelled while waiting for peers to drain, release
+            # the rotation gate and restore its generation lease.
+            if parked or owns_rotation:
+                async with self.condition:
+                    if owns_rotation:
+                        self.rotation_in_progress = False
+                    if parked:
+                        self.active_generations += 1
+                    self.condition.notify_all()
 
 
 def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
