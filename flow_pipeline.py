@@ -12520,6 +12520,23 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                         registry_current, live_route.get("exit_country"),
                         live_status_before.get("ip"), effective_current or live_route.get("exit_country"),
                     )
+                    if effective_current:
+                        live_label_sync = sync_happ_registry_server_label_to_verified_route(
+                            happ, effective_current,
+                        )
+                        if live_label_sync.get("changed"):
+                            log.warning(
+                                "[HAPP VPN Last Resort] Corrected stale lastServerName %r -> %r "
+                                "from verified exit-IP country; only registry label changed, "
+                                "the already-connected Xray route was left untouched.",
+                                registry_current, live_label_sync.get("registry_server"),
+                            )
+                        else:
+                            log.warning(
+                                "[HAPP VPN Last Resort] Kept stale lastServerName %r unchanged: "
+                                "safe name-only sync was not proven (%s). Exit-IP remains authoritative.",
+                                registry_current, live_label_sync.get("reason", "unknown"),
+                            )
 
                 selected = choose_happ_rotation_server(
                     learned, effective_current, excluded_servers=excluded_live_servers,
