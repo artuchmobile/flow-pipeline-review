@@ -274,9 +274,12 @@ def test_gui_defaults_and_stage4_signature_include_hardsub_setting():
     assert 'saved_settings.get("burn_subtitles", False)' in SOURCE
     assert '"burn_subtitles": burn_subtitles_enabled' in SOURCE
     assert "burn_subtitles=%s" in SOURCE
-    assert any(
-        f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
-        for version in ("V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")
+    assert (
+        'PIPELINE_VERSION = "2026-12-27-V88.10.6-HAPP-LAST-RESORT-FLOW-ROTATION"' in SOURCE
+        or any(
+            f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
+            for version in ("V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")
+        )
     )
 
 
