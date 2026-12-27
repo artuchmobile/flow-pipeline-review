@@ -4,6 +4,8 @@ import ast
 import asyncio
 import os
 import pathlib
+import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -162,6 +164,99 @@ def test_happ_rotation_server_selector_is_random_and_excludes_current():
     assert choose([], "Current") is None
 
 
+
+def test_happ_route_verification_uses_exit_ip_country_when_registry_name_is_stale():
+    ns = _helpers_namespace(
+        "_normalize_happ_country_name",
+        "_happ_expected_exit_country",
+        "_normalize_happ_exit_country",
+        "_happ_rotation_route_matches_target",
+    )
+    ns.update({"re": re, "unicodedata": unicodedata})
+    expected = ns["_happ_expected_exit_country"]
+    normalize_country = ns["_normalize_happ_exit_country"]
+    matches = ns["_happ_rotation_route_matches_target"]
+
+    assert expected("США") == "united states"
+    assert expected("Finland") == "finland"
+    assert expected("Austria") == "austria"
+    assert normalize_country("United States") == "united states"
+
+    # HAPP's server label may temporarily remain on Finland, but a connected
+    # external exit-IP lookup identifying the requested USA route is decisive.
+    assert matches(
+        "США",
+        {"connected": True, "server": "Финляндия", "country": "United States", "ip": "203.0.113.10"},
+    )
+    assert not matches(
+        "США",
+        {"connected": True, "server": "США", "country": "Austria", "ip": "198.51.100.10"},
+    )
+    assert not matches(
+        "США",
+        {"connected": False, "server": "США", "country": "United States"},
+    )
+
+
+def test_happ_route_wait_accepts_delayed_target_exit_country():
+    ns = _helpers_namespace(
+        "_normalize_happ_country_name",
+        "_happ_expected_exit_country",
+        "_normalize_happ_exit_country",
+        "_happ_rotation_route_matches_target",
+        "wait_for_happ_rotation_route",
+    )
+    ns.update({"re": re, "unicodedata": unicodedata})
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+    ns["time"] = clock
+
+    class FakeHapp:
+        def __init__(self):
+            self.samples = [
+                {"connected": True, "server": "Финляндия", "country": "Finland", "ip": "192.0.2.2"},
+                {"connected": True, "server": "США", "country": "United States", "ip": "203.0.113.8"},
+            ]
+            self.calls = 0
+
+        def status(self, check_ip=True):
+            assert check_ip is True
+            sample = self.samples[min(self.calls, len(self.samples) - 1)]
+            self.calls += 1
+            return sample
+
+    happ = FakeHapp()
+    verified, status, error = ns["wait_for_happ_rotation_route"](
+        happ, "США", timeout_seconds=5.0, poll_seconds=1.0,
+    )
+    assert verified is True
+    assert happ.calls == 2
+    assert status["country"] == "United States"
+    assert error == ""
+
+
+def test_happ_rotation_keeps_feature_disabled_until_live_flow_validation():
+    assignment = next(
+        node for node in MODULE.body if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id == "ENABLE_HAPP_LAST_RESORT_VPN_ROTATION"
+            for target in node.targets
+        )
+    )
+    assert isinstance(assignment.value, ast.Constant)
+    assert assignment.value.value is False
+
 def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
     failover = ast.get_source_segment(SOURCE, _function("generate_flow_with_failover")) or ""
     rewrite_pos = failover.index("rewrite_flow_prompt_after_technical_failure")
@@ -188,7 +283,11 @@ def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
     assert "_HAPP_VPN_ROTATION_LOCK.acquire(timeout=120.0)" in SOURCE
     assert "HAPP_VPN_ROTATION_COOLDOWN_SECONDS" in SOURCE
     assert "from happ_vpn import Happ" in SOURCE
-    assert '["reg", "import", str(backup_path)]' in SOURCE
+    rotation = ast.get_source_segment(SOURCE, _function("rotate_happ_vpn_server_last_resort")) or ""
+    assert "wait_for_happ_rotation_route" in rotation
+    assert "happ.switch(selected, connect=True)" in rotation
+    assert "No automatic registry rollback was performed" in rotation
+    assert '["reg", "import", str(backup_path)]' not in rotation
     assert 'f"{_attempt_key_suffix}|happ-vpn-rotation-1"' in failover
 
 
@@ -485,6 +584,9 @@ def main():
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
     test_worker_waits_for_future_streamed_media_after_video_quota_runs_out()
     test_happ_rotation_server_selector_is_random_and_excludes_current()
+    test_happ_route_verification_uses_exit_ip_country_when_registry_name_is_stale()
+    test_happ_route_wait_accepts_delayed_target_exit_country()
+    test_happ_rotation_keeps_feature_disabled_until_live_flow_validation()
     test_happ_rotation_is_only_a_last_resort_after_flow_recovery()
     test_happ_rotation_only_resets_generic_flow_profile_pauses()
     test_worker_download_directories_are_zero_based_and_separate()
