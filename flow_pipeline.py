@@ -15,6 +15,7 @@ import random
 import re
 import shutil
 import struct
+import sys
 import subprocess
 import threading
 import tempfile
@@ -627,7 +628,7 @@ FLOW_RATE_LIMIT_RELOAD_TIMEOUT_MS = 60_000  # bounded reload for rate-limit reco
 FLOW_RATE_LIMIT_MAX_RECOVERIES_PER_TARGET = 4  # first stage: Flow-only cookie/session reset four times
 FLOW_RATE_LIMIT_QUIC_RECOVERY_MAX_ATTEMPTS = 4  # second stage: four full Chrome QUIC recovery rounds
 FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # first try cookie/session reset only
-ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = True  # only after Flow-native recovery + the existing prompt-rewrite pass fail
+ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = False  # disabled: registry switching selected the wrong endpoint on HAPP 4.8.17; use tray-native automation after validation
 HAPP_VPN_ROTATION_COOLDOWN_SECONDS = 180.0  # one process-wide HAPP switch for concurrent Flow workers
 FLOW_MENU_RETRIES = 7
 FLOW_TECHNICAL_RETRIES_PER_ACCOUNT = 2
