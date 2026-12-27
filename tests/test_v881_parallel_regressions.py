@@ -246,6 +246,121 @@ def test_happ_route_wait_accepts_delayed_target_exit_country():
     assert error == ""
 
 
+
+def test_happ_live_exit_route_overrides_stale_registry_and_excludes_stale_label():
+    ns = _helpers_namespace(
+        "_normalize_happ_country_name",
+        "_happ_expected_exit_country",
+        "_normalize_happ_exit_country",
+        "resolve_happ_live_current_server",
+        "choose_happ_rotation_server",
+    )
+    ns.update({"re": re, "unicodedata": unicodedata})
+    resolve = ns["resolve_happ_live_current_server"]
+
+    state = resolve(
+        ["Австрия", "Финляндия", "США"],
+        "Финляндия",
+        {"connected": True, "server": "Финляндия", "country": "Austria", "ip": "45.89.105.116"},
+    )
+    assert state["registry_mismatch"] is True
+    assert state["registry_server"] == "Финляндия"
+    assert state["effective_server"] == "Австрия"
+    assert state["matching_servers"] == ["Австрия"]
+    assert state["exit_country"] == "austria"
+
+    class FirstChoice:
+        @staticmethod
+        def choice(values):
+            return values[0]
+
+    ns["random"] = FirstChoice
+    selected = ns["choose_happ_rotation_server"](
+        ["Австрия", "Финляндия", "США"],
+        state["effective_server"],
+        excluded_servers=state["matching_servers"] + [state["registry_server"]],
+    )
+    # A stale Finland registry label must not make Finland the target or cause
+    # a duplicate switch to Austria; the only remaining known alternative is USA.
+    assert selected == "США"
+
+
+def test_happ_registry_label_sync_requires_matching_guid_and_changes_only_name():
+    import types
+
+    ns = _helpers_namespace(
+        "_normalize_happ_country_name",
+        "sync_happ_registry_server_label_to_verified_route",
+    )
+
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_winreg = types.ModuleType("winreg")
+    fake_winreg.HKEY_CURRENT_USER = object()
+    fake_winreg.KEY_SET_VALUE = 2
+    fake_winreg.OpenKey = lambda *args: FakeKey()
+
+    def set_value(_key, name, _reserved, kind, value):
+        fake_happ.current_fields[name] = (value, kind)
+
+    fake_winreg.SetValueEx = set_value
+    prior_winreg = sys.modules.get("winreg")
+    sys.modules["winreg"] = fake_winreg
+    try:
+        class FakeHapp:
+            REG_PATH = r"Software\Happ\OrganizationDefaults\Preferences"
+
+            def __init__(self, guid="target-guid"):
+                self.current_fields = {
+                    "lastServerName": ("Финляндия", 1),
+                    "lastServerGuid": (guid, 1),
+                    "lastServerHost": ("at.example", 1),
+                    "lastServerPort": (443, 4),
+                }
+                self.saved = {
+                    "Австрия": {
+                        "lastServerName": ["Австрия", 1],
+                        "lastServerGuid": ["target-guid", 1],
+                        "lastServerHost": ["at.example", 1],
+                        "lastServerPort": [443, 4],
+                    }
+                }
+
+            def current_server(self):
+                return self.current_fields["lastServerName"][0]
+
+            def _read_server(self):
+                return dict(self.current_fields)
+
+            def _load_servers(self):
+                return self.saved
+
+        fake_happ = FakeHapp()
+        sync = ns["sync_happ_registry_server_label_to_verified_route"]
+        result = sync(fake_happ, "Австрия")
+        assert result["synced"] is True and result["changed"] is True
+        assert fake_happ.current_server() == "Австрия"
+        assert fake_happ.current_fields["lastServerGuid"] == ("target-guid", 1)
+        assert fake_happ.current_fields["lastServerHost"] == ("at.example", 1)
+        assert fake_happ.current_fields["lastServerPort"] == (443, 4)
+
+        wrong_endpoint = FakeHapp(guid="finland-guid")
+        before = dict(wrong_endpoint.current_fields)
+        rejected = sync(wrong_endpoint, "Австрия")
+        assert rejected["synced"] is False
+        assert wrong_endpoint.current_fields == before
+    finally:
+        if prior_winreg is None:
+            sys.modules.pop("winreg", None)
+        else:
+            sys.modules["winreg"] = prior_winreg
+
+
 def test_happ_rotation_keeps_feature_disabled_until_live_flow_validation():
     assignment = next(
         node for node in MODULE.body if isinstance(node, ast.Assign)
@@ -587,6 +702,8 @@ def main():
     test_happ_rotation_server_selector_is_random_and_excludes_current()
     test_happ_route_verification_uses_exit_ip_country_when_registry_name_is_stale()
     test_happ_route_wait_accepts_delayed_target_exit_country()
+    test_happ_live_exit_route_overrides_stale_registry_and_excludes_stale_label()
+    test_happ_registry_label_sync_requires_matching_guid_and_changes_only_name()
     test_happ_rotation_keeps_feature_disabled_until_live_flow_validation()
     test_happ_rotation_is_only_a_last_resort_after_flow_recovery()
     test_happ_rotation_only_resets_generic_flow_profile_pauses()
