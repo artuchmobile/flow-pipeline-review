@@ -168,7 +168,7 @@ def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
     rotation_pos = failover.index("rotate_happ_vpn_server_last_resort")
     terminal_pos = failover.index("raise FlowTechnicalError(message) from last_error")
     assert rewrite_pos < rotation_pos < terminal_pos
-    assert "_happ_vpn_rotation_round < 1" in failover
+    assert "int(_happ_vpn_rotation_round) < 1" in failover
     assert "_happ_vpn_rotation_round=1" in failover
     assert "_happ_vpn_rotation_eligible=happ_vpn_rotation_eligible" in failover
     for excluded in (
@@ -188,6 +188,7 @@ def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
     assert "_HAPP_VPN_ROTATION_LOCK.acquire(timeout=120.0)" in SOURCE
     assert "HAPP_VPN_ROTATION_COOLDOWN_SECONDS" in SOURCE
     assert "from happ_vpn import Happ" in SOURCE
+    assert '["reg", "import", str(backup_path)]' in SOURCE
     assert 'f"{_attempt_key_suffix}|happ-vpn-rotation-1"' in failover
 
 
