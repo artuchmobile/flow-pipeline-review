@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -362,17 +363,81 @@ def test_happ_registry_label_sync_requires_matching_guid_and_changes_only_name()
             sys.modules["winreg"] = prior_winreg
 
 
-def test_happ_rotation_keeps_feature_disabled_until_live_flow_validation():
+def test_happ_rotation_is_enabled_only_when_happ_is_the_selected_provider():
     assignment = next(
         node for node in MODULE.body if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name)
-            and target.id == "ENABLE_HAPP_LAST_RESORT_VPN_ROTATION"
-            for target in node.targets
-        )
+        and any(isinstance(target, ast.Name)
+                and target.id == "ENABLE_HAPP_LAST_RESORT_VPN_ROTATION"
+                for target in node.targets)
     )
     assert isinstance(assignment.value, ast.Constant)
-    assert assignment.value.value is False
+    assert assignment.value.value is True
+    assert 'provider == "happ"' in SOURCE
+    assert 'provider == "adguard"' in SOURCE
+
+
+def test_vpn_provider_normalization_and_adguard_error_detection():
+    ns = _helpers_namespace("normalize_flow_vpn_provider", "is_adguard_vpn_recovery_error")
+    normalize = ns["normalize_flow_vpn_provider"]
+    is_recoverable = ns["is_adguard_vpn_recovery_error"]
+    assert normalize("HAPP") == "happ"
+    assert normalize("AdGuard VPN") == "adguard"
+    assert normalize("unknown") == "happ"
+    assert is_recoverable("net::ERR_CONNECTION_RESET")
+    assert is_recoverable("Flow rate limit recovery exhausted")
+    assert not is_recoverable("Flow policy refusal: unsafe content")
+
+
+def test_adguard_hourly_rotation_waits_until_parallel_generations_drain():
+    nodes = [
+        next(node for node in MODULE.body if isinstance(node, ast.FunctionDef)
+             and node.name == "normalize_flow_vpn_provider"),
+        next(node for node in MODULE.body if isinstance(node, ast.ClassDef)
+             and node.name == "FlowVpnRotationCoordinator"),
+    ]
+    class NullLog:
+        def warning(self, *args, **kwargs): pass
+        def error(self, *args, **kwargs): pass
+    namespace = {
+        "Any": Any, "asyncio": asyncio, "time": time, "log": NullLog(),
+        "FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS": 3600.0,
+        "FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS": 300.0,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "vpn_coordinator_test.py", "exec"), namespace)
+    coordinator_type = namespace["FlowVpnRotationCoordinator"]
+    async def exercise():
+        rotations = []
+        coordinator = coordinator_type(
+            "adguard", rotation_interval_seconds=3600.0,
+            rotation_callable=lambda reason: rotations.append(reason) or "Sweden",
+        )
+        await coordinator.enter_generation()
+        assert coordinator.active_generations == 1
+        # Make the hourly deadline expire while the first Flow task is still active.
+        coordinator.last_rotation_at = time.monotonic() - 3601.0
+        second_entered = asyncio.Event()
+        async def second_generation():
+            await coordinator.enter_generation()
+            second_entered.set()
+            await coordinator.leave_generation()
+        pending = asyncio.create_task(second_generation())
+        await asyncio.sleep(0.05)
+        assert rotations == [], "VPN must not change while the first generation remains in flight"
+        await coordinator.leave_generation()
+        await asyncio.wait_for(pending, timeout=2.0)
+        assert second_entered.is_set()
+        assert rotations == ["scheduled hourly rotation"]
+        assert coordinator.active_generations == 0
+    asyncio.run(exercise())
+
+
+def test_adguard_rotator_requires_strict_ping_and_stable_exit_ip():
+    rotator = (ROOT / "adguard_rotator.py").read_text(encoding="utf-8")
+    assert "MAX_PING_MS = 150" in rotator
+    assert "ALLOW_FALLBACK_ABOVE_MAX_PING = False" in rotator
+    assert "STABLE_IP_CONFIRMATIONS = 2" in rotator
+    assert "label_matches" in rotator and "stable_count >= STABLE_IP_CONFIRMATIONS" in rotator
+    assert "ipaddress.ip_address(value)" in rotator
 
 def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
     failover = ast.get_source_segment(SOURCE, _function("generate_flow_with_failover")) or ""
@@ -705,7 +770,10 @@ def main():
     test_happ_route_wait_accepts_delayed_target_exit_country()
     test_happ_live_exit_route_overrides_stale_registry_and_excludes_stale_label()
     test_happ_registry_label_sync_requires_matching_guid_and_changes_only_name()
-    test_happ_rotation_keeps_feature_disabled_until_live_flow_validation()
+    test_happ_rotation_is_enabled_only_when_happ_is_the_selected_provider()
+    test_vpn_provider_normalization_and_adguard_error_detection()
+    test_adguard_hourly_rotation_waits_until_parallel_generations_drain()
+    test_adguard_rotator_requires_strict_ping_and_stable_exit_ip()
     test_happ_rotation_is_only_a_last_resort_after_flow_recovery()
     test_happ_rotation_only_resets_generic_flow_profile_pauses()
     test_worker_download_directories_are_zero_based_and_separate()
