@@ -292,6 +292,7 @@ def test_happ_registry_label_sync_requires_matching_guid_and_changes_only_name()
         "_normalize_happ_country_name",
         "sync_happ_registry_server_label_to_verified_route",
     )
+    ns.update({"re": re, "unicodedata": unicodedata})
 
     class FakeKey:
         def __enter__(self):
