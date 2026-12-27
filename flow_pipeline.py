@@ -12288,24 +12288,59 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                         "switching HAPP server %r -> %r. Reason: %s | registry backup=%s",
                         current, selected, str(reason or "")[:220], backup_path,
                     )
-                    switched = happ.switch(selected, connect=True)
-                    status = happ.status(check_ip=False)
-                    final_server = happ.current_server()
-                    if final_server != switched or not status.get("connected"):
+                    try:
+                        switched = happ.switch(selected, connect=True)
+                        status = happ.status(check_ip=False)
+                        final_server = happ.current_server()
+                        if final_server != switched or not status.get("connected"):
+                            raise RuntimeError(
+                                "HAPP did not confirm the requested server/connection "
+                                f"(requested={switched!r}, current={final_server!r}, "
+                                f"connected={status.get('connected')!r}, tun={status.get('tun')!r})."
+                            )
+                        result = {
+                            "ok": True, "rotated": True, "shared": False,
+                            "server": str(switched), "previous_server": str(current or ""),
+                            "message": f"HAPP switched to {switched}; xray connection is running.",
+                        }
+                    except Exception as switch_error:
+                        # Keep the original HAPP registry snapshot. If the selected
+                        # endpoint is incompatible with this HAPP build, restore the
+                        # known-good route before returning control to Flow.
+                        try:
+                            subprocess.run(
+                                ["reg", "import", str(backup_path)],
+                                check=True, capture_output=True, text=True, timeout=20,
+                            )
+                            happ.close()
+                            happ.start()
+                            time.sleep(3)
+                            happ.connect()
+                            restore_status = happ.status(check_ip=False)
+                            restore_server = happ.current_server()
+                            if (
+                                    restore_status.get("connected")
+                                    and (not current or restore_server == current)
+                            ):
+                                restore_message = f"Previous server {current!r} restored."
+                            else:
+                                restore_message = (
+                                    "Registry backup imported, but the previous VPN connection "
+                                    f"could not be verified (server={restore_server!r}, "
+                                    f"connected={restore_status.get('connected')!r})."
+                                )
+                        except Exception as restore_error:
+                            restore_message = (
+                                f"Automatic restore failed: {type(restore_error).__name__}: "
+                                f"{restore_error}. Registry backup: {backup_path}"
+                            )
                         raise RuntimeError(
-                            "HAPP did not confirm the requested server/connection "
-                            f"(requested={switched!r}, current={final_server!r}, "
-                            f"connected={status.get('connected')!r}, tun={status.get('tun')!r})."
-                        )
-                    result = {
-                        "ok": True, "rotated": True, "shared": False,
-                        "server": str(switched), "previous_server": str(current or ""),
-                        "message": f"HAPP switched to {switched}; xray connection is running.",
-                    }
+                            f"Switch to {selected!r} failed: {switch_error}. {restore_message}"
+                        ) from switch_error
             except Exception as exc:
                 result = {
                     "ok": False, "rotated": False, "shared": False,
-                    "message": f"HAPP rotation failed safely: {type(exc).__name__}: {exc}",
+                    "message": f"HAPP rotation failed: {type(exc).__name__}: {exc}",
                 }
 
         _HAPP_VPN_ROTATION_LAST_ATTEMPT_AT = time.monotonic()
@@ -12335,7 +12370,7 @@ def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
         for state in states.values():
             error = str(getattr(state, "last_error", "") or "")
             status = str(getattr(state, "status", "") or "")
-            if status not in {"READY", "WORKING", "PAUSED"}:
+            if status not in {"READY", "PAUSED"}:
                 continue
             if not should_use_flow_quic_toggle_recovery(error):
                 continue
