@@ -563,9 +563,12 @@ def test_v84_to_v88_1_mechanism_and_workflow_regression_coverage_is_retained():
     )
     missing = [marker for marker in required_markers if marker not in SOURCE]
     assert not missing, f"V84-V88.1 mechanisms removed: {missing}"
-    assert any(
-        f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
-        for version in ("V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")
+    assert (
+        'PIPELINE_VERSION = "2026-12-27-V88.10.6-HAPP-LAST-RESORT-FLOW-ROTATION"' in SOURCE
+        or any(
+            f'PIPELINE_VERSION = "2026-12-24-{version}-' in SOURCE
+            for version in ("V88.10.2", "V88.10.3", "V88.10.4", "V88.10.5")
+        )
     )
     assert "V88.2.1" in SOURCE
     assert "telegram_notification" not in SOURCE.casefold()
