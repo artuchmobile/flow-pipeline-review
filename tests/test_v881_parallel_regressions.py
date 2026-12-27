@@ -147,6 +147,78 @@ def test_worker_waits_for_future_streamed_media_after_video_quota_runs_out():
     assert not wait({"image"}, {"image"}, False, stream_open=True)
 
 
+def test_happ_rotation_server_selector_is_random_and_excludes_current():
+    ns = _helpers_namespace("choose_happ_rotation_server")
+
+    class FirstChoice:
+        @staticmethod
+        def choice(values):
+            return values[0]
+
+    ns["random"] = FirstChoice
+    choose = ns["choose_happ_rotation_server"]
+    assert choose(["Current", "Backup A", "Backup B", "backup a"], "current") == "Backup A"
+    assert choose(["Current"], "CURRENT") is None
+    assert choose([], "Current") is None
+
+
+def test_happ_rotation_is_only_a_last_resort_after_flow_recovery():
+    failover = ast.get_source_segment(SOURCE, _function("generate_flow_with_failover")) or ""
+    rewrite_pos = failover.index("rewrite_flow_prompt_after_technical_failure")
+    rotation_pos = failover.index("rotate_happ_vpn_server_last_resort")
+    terminal_pos = failover.index("raise FlowTechnicalError(message) from last_error")
+    assert rewrite_pos < rotation_pos < terminal_pos
+    assert "_happ_vpn_rotation_round < 1" in failover
+    assert "_happ_vpn_rotation_round=1" in failover
+    assert "_happ_vpn_rotation_eligible=happ_vpn_rotation_eligible" in failover
+    for excluded in (
+        "FlowGenerationRejectedError", "FlowPolicyBlockError", "FlowQuotaError",
+        "FlowAudioGenerationError", "FlowWrongMediaKindError", "FlowRateLimitRecoveryExhausted",
+    ):
+        assert excluded in failover, excluded
+
+    controller = _class("FlowController")
+    recovery = next(node for node in controller.body
+                    if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == "_recover_from_generic_flow_error")
+    recovery_text = ast.get_source_segment(SOURCE, recovery) or ""
+    assert recovery_text.index("should_use_flow_quic_toggle_recovery(marker)") < recovery_text.index(
+        "self._flow_happ_vpn_rotation_eligible = True"
+    ) < recovery_text.index("quic_attempt_limit")
+    assert "_HAPP_VPN_ROTATION_LOCK.acquire(timeout=120.0)" in SOURCE
+    assert "HAPP_VPN_ROTATION_COOLDOWN_SECONDS" in SOURCE
+    assert "from happ_vpn import Happ" in SOURCE
+    assert 'f"{_attempt_key_suffix}|happ-vpn-rotation-1"' in failover
+
+
+def test_happ_rotation_only_resets_generic_flow_profile_pauses():
+    ns = _helpers_namespace("reset_generic_flow_profile_failures_after_happ_rotation")
+    ns["should_use_flow_quic_toggle_recovery"] = lambda error: "something went wrong" in str(error).casefold()
+
+    class NullLog:
+        def info(self, *args, **kwargs): pass
+
+    class State:
+        def __init__(self, status, last_error):
+            self.status = status
+            self.last_error = last_error
+            self.failures = 3
+            self.paused_until = 999.0
+
+    generic = State("PAUSED", "Something went wrong after Flow retries")
+    quota = State("QUOTA_LIMIT", "quota reached")
+    challenge = State("CHALLENGE", "Something went wrong but profile requires review")
+    manager = type("Manager", (), {})()
+    manager.states = {"generic": generic, "quota": quota, "challenge": challenge}
+    manager.parallel_state_lock = threading.RLock()
+    ns["log"] = NullLog()
+
+    assert ns["reset_generic_flow_profile_failures_after_happ_rotation"](manager) == 1
+    assert (generic.status, generic.failures, generic.paused_until, generic.last_error) == ("READY", 0, 0.0, "")
+    assert (quota.status, quota.failures, quota.paused_until) == ("QUOTA_LIMIT", 3, 999.0)
+    assert (challenge.status, challenge.failures, challenge.paused_until) == ("CHALLENGE", 3, 999.0)
+
+
 def test_worker_download_directories_are_zero_based_and_separate():
     download_ns = _helpers_namespace("flow_worker_index", "get_flow_worker_download_dir")
     download_ns["FLOW_MAX_PARALLEL_WORKERS"] = 4
@@ -411,6 +483,9 @@ def main():
     test_profile_and_cdp_port_leases_are_exclusive_and_owner_released()
     test_work_stealing_prefers_video_for_w1_and_images_after_video_runs_out()
     test_worker_waits_for_future_streamed_media_after_video_quota_runs_out()
+    test_happ_rotation_server_selector_is_random_and_excludes_current()
+    test_happ_rotation_is_only_a_last_resort_after_flow_recovery()
+    test_happ_rotation_only_resets_generic_flow_profile_pauses()
     test_worker_download_directories_are_zero_based_and_separate()
     test_playwright_download_staging_isolated_per_worker()
     test_playwright_download_zero_byte_fallback_and_broken_part_cleanup()
@@ -418,7 +493,7 @@ def main():
     test_submit_stagger_enforces_four_second_minimum_gap()
     test_parallel_mode_is_gated_and_reuses_one_sequential_process_project()
     test_controller_lease_cleanup_file_dialog_lock_and_worker_download_setup()
-    print("V88.1 parallel workers, profile leases, work-stealing and isolation regressions: PASS")
+    print("V88.1 parallel workers, profile leases, HAPP last-resort rotation and isolation regressions: PASS")
 
 
 if __name__ == "__main__":
