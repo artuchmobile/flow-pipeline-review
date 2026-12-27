@@ -12647,7 +12647,7 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
                         result = {
                             "ok": False, "rotated": False, "shared": False,
                             "server": str(selected),
-                            "previous_server": str(current or ""),
+                            "previous_server": str(effective_current or ""),
                             "observed_server": observed_server,
                             "ip": final_status.get("ip"),
                             "country": observed_country,
