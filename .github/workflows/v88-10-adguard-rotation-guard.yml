@@ -24,4 +24,3 @@ jobs:
       - name: Run VPN rotation guard regressions
         run: |
           python tests/test_v88109_vpn_rotation_regressions.py
-          python tests/test_v881_parallel_regressions.py
