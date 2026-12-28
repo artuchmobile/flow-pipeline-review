@@ -39,7 +39,6 @@ import psutil
 import requests
 from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageChops, ImageFilter
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
-from adguard_rotator import rotate_adguard_windows_vpn
 
 
 # V88.1 worker context and synchronization primitives are initialized before
@@ -180,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-28-V88.10.9-SELECTABLE-HAPP-ADGUARD-VPN-ROTATION"
+PIPELINE_VERSION = "2026-12-28-V88.10.10-ADGUARD-ROTATION-GUARD"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -12735,7 +12734,7 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
 async def _run_adguard_rotation_worker(reason: str) -> dict[str, Any]:
     """Run pywinauto in a killable child process so a stuck UIA call cannot hang the pipeline."""
     worker_script = Path(__file__).resolve().with_name("adguard_rotation_worker.py")
-    timeout_seconds = max(1.0, float(FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS))
+    timeout_seconds = max(0.1, float(FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS))
     if not worker_script.is_file():
         return {
             "ok": False, "rotated": False, "provider": "adguard",

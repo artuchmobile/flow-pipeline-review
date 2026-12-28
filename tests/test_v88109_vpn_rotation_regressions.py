@@ -207,12 +207,22 @@ def test_emergency_rotation_drain_timeout_releases_gate():
     asyncio.run(exercise())
 
 
+
+def test_main_pipeline_delegates_adguard_ui_to_the_isolated_worker():
+    worker = (ROOT / "adguard_rotation_worker.py").read_text(encoding="utf-8")
+    assert "from adguard_rotator import rotate_adguard_windows_vpn" not in SOURCE
+    assert "from adguard_rotator import rotate_adguard_windows_vpn" in worker
+    assert "await _run_adguard_rotation_worker(reason)" in SOURCE
+    assert "2026-12-28-V88.10.10-ADGUARD-ROTATION-GUARD" in SOURCE
+
+
 def main():
     test_adguard_worker_success_result_is_decoded()
     test_adguard_worker_timeout_kills_child_and_returns_failure()
     test_drain_timeout_skips_rotation_and_grants_generation_lease()
     test_cancelled_hourly_rotation_releases_gate()
     test_emergency_rotation_drain_timeout_releases_gate()
+    test_main_pipeline_delegates_adguard_ui_to_the_isolated_worker()
     print("V88.10.9 bounded AdGuard worker, drain timeout and gate cleanup regressions: PASS")
 
 
