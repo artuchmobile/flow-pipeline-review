@@ -402,6 +402,8 @@ def test_adguard_hourly_rotation_waits_until_parallel_generations_drain():
         "Any": Any, "asyncio": asyncio, "time": time, "log": NullLog(),
         "FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS": 3600.0,
         "FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS": 300.0,
+        "FLOW_ADGUARD_DRAIN_TIMEOUT_SECONDS": 180.0,
+        "FLOW_ADGUARD_DRAIN_LOG_INTERVAL_SECONDS": 15.0,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "vpn_coordinator_test.py", "exec"), namespace)
     coordinator_type = namespace["FlowVpnRotationCoordinator"]
@@ -445,6 +447,8 @@ def test_concurrent_adguard_emergency_rotations_do_not_deadlock():
         "Any": Any, "asyncio": asyncio, "time": time, "log": NullLog(),
         "FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS": 3600.0,
         "FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS": 300.0,
+        "FLOW_ADGUARD_DRAIN_TIMEOUT_SECONDS": 180.0,
+        "FLOW_ADGUARD_DRAIN_LOG_INTERVAL_SECONDS": 15.0,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "vpn_concurrent_test.py", "exec"), namespace)
     coordinator_type = namespace["FlowVpnRotationCoordinator"]

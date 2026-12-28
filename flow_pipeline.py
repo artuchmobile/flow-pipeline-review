@@ -634,6 +634,13 @@ FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY = False  # selected-provider rotati
 ENABLE_HAPP_LAST_RESORT_VPN_ROTATION = True  # user has manually confirmed the HAPP server selector; still last-resort only
 FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS = 60 * 60
 FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS = 5 * 60
+# Bound AdGuard UI automation in a killable child process. A timeout keeps the
+# pipeline alive on the current VPN route and suppresses immediate retry storms.
+FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS = 150.0
+# Never switch VPN while existing Flow generations are still active. If they do
+# not drain within this bound, skip this rotation and let the new generation run.
+FLOW_ADGUARD_DRAIN_TIMEOUT_SECONDS = 180.0
+FLOW_ADGUARD_DRAIN_LOG_INTERVAL_SECONDS = 15.0
 
 
 def normalize_flow_vpn_provider(value: Any, default: str = "happ") -> str:
@@ -12725,6 +12732,112 @@ def rotate_happ_vpn_server_last_resort(reason: str = "") -> dict[str, Any]:
     finally:
         _HAPP_VPN_ROTATION_LOCK.release()
 
+async def _run_adguard_rotation_worker(reason: str) -> dict[str, Any]:
+    """Run pywinauto in a killable child process so a stuck UIA call cannot hang the pipeline."""
+    worker_script = Path(__file__).resolve().with_name("adguard_rotation_worker.py")
+    timeout_seconds = max(1.0, float(FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS))
+    if not worker_script.is_file():
+        return {
+            "ok": False, "rotated": False, "provider": "adguard",
+            "message": f"AdGuard rotation worker is missing: {worker_script}",
+        }
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(worker_script), "--reason", str(reason),
+            cwd=str(worker_script.parent),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=creationflags,
+        )
+    except Exception as exc:
+        message = f"Could not start AdGuard rotation worker: {type(exc).__name__}: {exc}"
+        log.exception("[Flow VPN] %s", message)
+        return {"ok": False, "rotated": False, "provider": "adguard", "message": message}
+
+    communicate_task = asyncio.create_task(process.communicate())
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            asyncio.shield(communicate_task), timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        if process.returncode is None:
+            process.kill()
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                asyncio.shield(communicate_task), timeout=10.0,
+            )
+        except Exception as cleanup_exc:
+            stdout, stderr = b"", str(cleanup_exc).encode("utf-8", errors="replace")
+        stderr_text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else str(stderr or "")
+        for line in stderr_text.splitlines()[-30:]:
+            log.warning("[AdGuard Worker] %s", line[:1000])
+        message = (
+            f"AdGuard UI worker exceeded {timeout_seconds:.0f}s and was terminated; "
+            "keeping the current VPN route."
+        )
+        log.error("[Flow VPN] %s", message)
+        return {
+            "ok": False, "rotated": False, "provider": "adguard",
+            "timed_out": True, "message": message,
+        }
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            process.kill()
+        try:
+            await asyncio.shield(communicate_task)
+        except BaseException:
+            pass
+        raise
+    except Exception as exc:
+        if process.returncode is None:
+            process.kill()
+        try:
+            await asyncio.shield(communicate_task)
+        except BaseException:
+            pass
+        message = f"AdGuard rotation worker failed: {type(exc).__name__}: {exc}"
+        log.exception("[Flow VPN] %s", message)
+        return {"ok": False, "rotated": False, "provider": "adguard", "message": message}
+
+    stdout_text = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
+    stderr_text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else str(stderr or "")
+    for line in stderr_text.splitlines()[-50:]:
+        log.info("[AdGuard Worker] %s", line[:1000])
+
+    result_prefix = "FLOW_ADGUARD_RESULT="
+    result_line = next(
+        (line[len(result_prefix):] for line in reversed(stdout_text.splitlines())
+         if line.startswith(result_prefix)),
+        "",
+    )
+    try:
+        result = json.loads(result_line)
+    except (TypeError, ValueError):
+        result = None
+    if not isinstance(result, dict):
+        details = (stderr_text or stdout_text).strip()[-2000:]
+        message = (
+            f"AdGuard rotation worker exited with code {process.returncode} "
+            "without a valid result."
+        )
+        if details:
+            message += f" Output: {details}"
+        log.error("[Flow VPN] %s", message)
+        return {"ok": False, "rotated": False, "provider": "adguard", "message": message}
+
+    result.setdefault("provider", "adguard")
+    if process.returncode != 0 and bool(result.get("ok")):
+        result["ok"] = False
+        result["rotated"] = False
+        result["message"] = (
+            f"AdGuard worker exited with unexpected code {process.returncode}: "
+            f"{result.get('message', '')}"
+        )
+    return result
+
+
 class FlowVpnRotationCoordinator:
     """Serialize Flow VPN changes and wait for active generations to drain."""
 
@@ -12732,11 +12845,15 @@ class FlowVpnRotationCoordinator:
             self, provider: str, rotation_interval_seconds: float = FLOW_ADGUARD_ROTATION_INTERVAL_SECONDS,
             retry_cooldown_seconds: float = FLOW_ADGUARD_ROTATION_RETRY_COOLDOWN_SECONDS,
             rotation_callable=None,
+            drain_timeout_seconds: float = FLOW_ADGUARD_DRAIN_TIMEOUT_SECONDS,
+            drain_log_interval_seconds: float = FLOW_ADGUARD_DRAIN_LOG_INTERVAL_SECONDS,
     ) -> None:
         self.provider = normalize_flow_vpn_provider(provider)
         self.rotation_interval_seconds = max(0.0, float(rotation_interval_seconds))
         self.retry_cooldown_seconds = max(1.0, float(retry_cooldown_seconds))
         self.rotation_callable = rotation_callable
+        self.drain_timeout_seconds = max(0.1, float(drain_timeout_seconds))
+        self.drain_log_interval_seconds = max(0.1, float(drain_log_interval_seconds))
         self.condition = asyncio.Condition()
         self.active_generations = 0
         self.rotation_in_progress = False
@@ -12754,12 +12871,10 @@ class FlowVpnRotationCoordinator:
                 return {"ok": bool(raw), "rotated": bool(raw), "provider": self.provider,
                         "server": str(raw or ""), "message": f"{self.provider} rotation result: {raw!r}"}
             if self.provider == "adguard":
-                server = await asyncio.to_thread(rotate_adguard_windows_vpn, reason)
-                return {"ok": bool(server), "rotated": bool(server), "provider": "adguard",
-                        "server": str(server or ""),
-                        "message": f"AdGuard VPN selected {server!r}." if server else
-                                   "AdGuard VPN did not confirm a working new IP/server."}
+                return await _run_adguard_rotation_worker(reason)
             return await asyncio.to_thread(rotate_happ_vpn_server_last_resort, reason)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             return {"ok": False, "rotated": False, "provider": self.provider,
                     "message": f"{type(exc).__name__}: {exc}"}
@@ -12779,11 +12894,66 @@ class FlowVpnRotationCoordinator:
                       self.provider.upper(), self.retry_cooldown_seconds,
                       self.last_result.get("message", self.last_result))
 
-    async def enter_generation(self) -> None:
-        """Only rotate hourly at a safe boundary after all active Flow jobs have drained."""
+    async def _wait_for_active_generations_to_drain(self) -> bool:
+        """Wait for a safe VPN boundary, logging periodically and returning False on timeout."""
+        started_at = time.monotonic()
+        deadline = started_at + self.drain_timeout_seconds
+        next_log_at = started_at + self.drain_log_interval_seconds
+        while self.active_generations > 0:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                return False
+            wait_for = min(remaining, max(0.1, next_log_at - now))
+            try:
+                await asyncio.wait_for(self.condition.wait(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                if self.active_generations > 0 and now >= next_log_at:
+                    elapsed = now - started_at
+                    log.warning(
+                        "[Flow VPN] Waiting for active Flow generations to drain: active=%s, "
+                        "elapsed=%.0fs/%.0fs.",
+                        self.active_generations, elapsed, self.drain_timeout_seconds,
+                    )
+                    next_log_at = now + self.drain_log_interval_seconds
+        return True
+
+    async def _finish_rotation(self, result: dict[str, Any] | None, add_generation: bool) -> None:
+        """Always release the rotation gate and optionally grant the waiting task its lease."""
         async with self.condition:
+            if result is not None:
+                self._record_result(result)
+            if add_generation:
+                self.active_generations += 1
+            self.rotation_in_progress = False
+            self.condition.notify_all()
+
+    async def enter_generation(self) -> None:
+        """Rotate hourly only at a safe boundary; never wait forever on stale Flow leases."""
+        async with self.condition:
+            gate_started_at = time.monotonic()
+            gate_deadline = (
+                gate_started_at + self.drain_timeout_seconds
+                + FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS + 15.0
+            )
             while self.rotation_in_progress:
-                await self.condition.wait()
+                remaining = gate_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Flow VPN rotation gate remained locked beyond its bounded wait."
+                    )
+                try:
+                    await asyncio.wait_for(
+                        self.condition.wait(),
+                        timeout=min(self.drain_log_interval_seconds, remaining),
+                    )
+                except asyncio.TimeoutError:
+                    log.warning(
+                        "[Flow VPN] Another rotation is still in progress; waiting (%.0fs max).",
+                        gate_deadline - gate_started_at,
+                    )
+
             now = time.monotonic()
             due = (self.provider == "adguard"
                    and now - self.last_rotation_at >= self.rotation_interval_seconds
@@ -12791,15 +12961,48 @@ class FlowVpnRotationCoordinator:
             if not due:
                 self.active_generations += 1
                 return
+
             self.rotation_in_progress = True
-            while self.active_generations > 0:
-                await self.condition.wait()
-        result = await self._call_rotator("scheduled hourly rotation")
-        async with self.condition:
-            self._record_result(result)
-            self.active_generations += 1
-            self.rotation_in_progress = False
-            self.condition.notify_all()
+            log.info(
+                "[Flow VPN] Hourly AdGuard rotation due; waiting for %s active generation(s) "
+                "(drain timeout %.0fs).",
+                self.active_generations, self.drain_timeout_seconds,
+            )
+            try:
+                drained = await self._wait_for_active_generations_to_drain()
+            except BaseException:
+                self.rotation_in_progress = False
+                self.condition.notify_all()
+                raise
+
+            if not drained:
+                message = (
+                    f"Skipped scheduled AdGuard rotation: {self.active_generations} active "
+                    f"generation(s) did not drain within {self.drain_timeout_seconds:.0f}s; "
+                    "continuing on the current VPN route."
+                )
+                result = {
+                    "ok": False, "rotated": False, "provider": "adguard",
+                    "skipped": True, "message": message,
+                }
+                self._record_result(result)
+                self.active_generations += 1
+                self.rotation_in_progress = False
+                self.condition.notify_all()
+                log.error("[Flow VPN] %s", message)
+                return
+
+        try:
+            result = await self._call_rotator("scheduled hourly rotation")
+        except asyncio.CancelledError:
+            await asyncio.shield(self._finish_rotation(None, add_generation=False))
+            raise
+        except Exception as exc:
+            result = {
+                "ok": False, "rotated": False, "provider": self.provider,
+                "message": f"{type(exc).__name__}: {exc}",
+            }
+        await asyncio.shield(self._finish_rotation(result, add_generation=True))
 
     async def leave_generation(self) -> None:
         async with self.condition:
@@ -12860,7 +13063,6 @@ class FlowVpnRotationCoordinator:
                     if parked:
                         self.active_generations += 1
                     self.condition.notify_all()
-
 
 def reset_generic_flow_profile_failures_after_happ_rotation(manager) -> int:
     """Unpause only profiles quarantined by generic Flow 'Something went wrong' failures."""
