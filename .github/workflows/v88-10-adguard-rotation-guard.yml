@@ -1,0 +1,26 @@
+name: V88.10.10 AdGuard VPN rotation guard
+on:
+  push:
+    branches:
+      - chatgpt/v88-10-9-local-source-adguard-guard-2026-12-28
+  pull_request:
+    paths:
+      - flow_pipeline.py
+      - adguard_rotation_worker.py
+      - tests/test_v88109_vpn_rotation_regressions.py
+      - tests/test_v881_parallel_regressions.py
+      - .github/workflows/v88-10-adguard-rotation-guard.yml
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile modified Python modules
+        run: |
+          python -m py_compile flow_pipeline.py adguard_rotator.py adguard_rotation_worker.py
+      - name: Run VPN rotation guard regressions
+        run: |
+          python tests/test_v88109_vpn_rotation_regressions.py
