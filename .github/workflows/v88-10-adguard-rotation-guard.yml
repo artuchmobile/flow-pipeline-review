@@ -1,4 +1,4 @@
-name: V88.9 AdGuard VPN rotation guard
+name: V88.10.9 AdGuard VPN rotation guard
 on:
   push:
     branches:
@@ -7,7 +7,8 @@ on:
     paths:
       - flow_pipeline.py
       - adguard_rotation_worker.py
-      - tests/test_v889_vpn_rotation_regressions.py
+      - tests/test_v88109_vpn_rotation_regressions.py
+      - tests/test_v881_parallel_regressions.py
       - .github/workflows/v88-10-adguard-rotation-guard.yml
 jobs:
   regression:
@@ -22,5 +23,5 @@ jobs:
           python -m py_compile flow_pipeline.py adguard_rotator.py adguard_rotation_worker.py
       - name: Run VPN rotation guard regressions
         run: |
-          python tests/test_v889_vpn_rotation_regressions.py
+          python tests/test_v88109_vpn_rotation_regressions.py
           python tests/test_v881_parallel_regressions.py

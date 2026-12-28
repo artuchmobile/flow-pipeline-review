@@ -65,15 +65,15 @@ def _namespace(*nodes, **extra):
 
 
 def test_adguard_worker_success_result_is_decoded():
-    with tempfile.TemporaryDirectory(prefix="v889-adguard-success-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="v88109-adguard-success-") as temp_dir:
         root = Path(temp_dir)
         (root / "flow_pipeline.py").write_text("# test anchor\n", encoding="utf-8")
+        payload = json.dumps({
+            "ok": True, "rotated": True, "provider": "adguard",
+            "server": "Sweden, Stockholm", "message": "verified",
+        })
         (root / "adguard_rotation_worker.py").write_text(
-            "print('FLOW_ADGUARD_RESULT=' + "
-            repr(json.dumps({
-                "ok": True, "rotated": True, "provider": "adguard",
-                "server": "Sweden, Stockholm", "message": "verified",
-            })) + ")\n",
+            "print('FLOW_ADGUARD_RESULT=' + " + repr(payload) + ")\n",
             encoding="utf-8",
         )
         namespace = _namespace(
@@ -87,7 +87,7 @@ def test_adguard_worker_success_result_is_decoded():
 
 
 def test_adguard_worker_timeout_kills_child_and_returns_failure():
-    with tempfile.TemporaryDirectory(prefix="v889-adguard-timeout-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="v88109-adguard-timeout-") as temp_dir:
         root = Path(temp_dir)
         (root / "flow_pipeline.py").write_text("# test anchor\n", encoding="utf-8")
         (root / "adguard_rotation_worker.py").write_text(
@@ -180,12 +180,40 @@ def test_cancelled_hourly_rotation_releases_gate():
     asyncio.run(exercise())
 
 
+def test_emergency_rotation_drain_timeout_releases_gate():
+    async def exercise():
+        coordinator = _coordinator_type()(
+            "adguard",
+            rotation_callable=lambda _reason: "Sweden",
+            drain_timeout_seconds=0.05,
+            drain_log_interval_seconds=0.02,
+        )
+        await coordinator.enter_generation()
+        await coordinator.enter_generation()
+
+        result_task = asyncio.create_task(
+            coordinator.rotate_from_active_generation("worker failed")
+        )
+        result = await asyncio.wait_for(result_task, timeout=1.0)
+        assert result["ok"] is False
+        assert result["skipped"] is True
+        assert coordinator.rotation_in_progress is False
+        assert coordinator.active_generations == 2
+
+        await coordinator.leave_generation()
+        await coordinator.leave_generation()
+        assert coordinator.active_generations == 0
+
+    asyncio.run(exercise())
+
+
 def main():
     test_adguard_worker_success_result_is_decoded()
     test_adguard_worker_timeout_kills_child_and_returns_failure()
     test_drain_timeout_skips_rotation_and_grants_generation_lease()
     test_cancelled_hourly_rotation_releases_gate()
-    print("V88.9 bounded AdGuard worker, drain timeout and gate cleanup regressions: PASS")
+    test_emergency_rotation_drain_timeout_releases_gate()
+    print("V88.10.9 bounded AdGuard worker, drain timeout and gate cleanup regressions: PASS")
 
 
 if __name__ == "__main__":

@@ -12763,7 +12763,10 @@ async def _run_adguard_rotation_worker(reason: str) -> dict[str, Any]:
         )
     except asyncio.TimeoutError:
         if process.returncode is None:
-            process.kill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         try:
             stdout, stderr = await asyncio.wait_for(
                 asyncio.shield(communicate_task), timeout=10.0,
@@ -12784,17 +12787,23 @@ async def _run_adguard_rotation_worker(reason: str) -> dict[str, Any]:
         }
     except asyncio.CancelledError:
         if process.returncode is None:
-            process.kill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         try:
-            await asyncio.shield(communicate_task)
+            await asyncio.wait_for(asyncio.shield(communicate_task), timeout=10.0)
         except BaseException:
             pass
         raise
     except Exception as exc:
         if process.returncode is None:
-            process.kill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         try:
-            await asyncio.shield(communicate_task)
+            await asyncio.wait_for(asyncio.shield(communicate_task), timeout=10.0)
         except BaseException:
             pass
         message = f"AdGuard rotation worker failed: {type(exc).__name__}: {exc}"
@@ -13021,8 +13030,30 @@ class FlowVpnRotationCoordinator:
                 parked = True
                 self.condition.notify_all()
 
+                gate_started_at = time.monotonic()
+                gate_deadline = (
+                    gate_started_at + self.drain_timeout_seconds
+                    + FLOW_ADGUARD_ROTATION_TIMEOUT_SECONDS + 15.0
+                )
                 while self.rotation_in_progress:
-                    await self.condition.wait()
+                    remaining = gate_deadline - time.monotonic()
+                    if remaining <= 0:
+                        message = "Timed out waiting for the active VPN rotation gate; skipping another switch."
+                        self.active_generations += 1
+                        parked = False
+                        return {
+                            "ok": False, "rotated": False, "provider": self.provider,
+                            "skipped": True, "message": message,
+                        }
+                    try:
+                        await asyncio.wait_for(
+                            self.condition.wait(),
+                            timeout=min(self.drain_log_interval_seconds, remaining),
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning(
+                            "[Flow VPN] Emergency rotation is waiting for the current rotation gate."
+                        )
 
                 now = time.monotonic()
                 cooldown = 180.0 if self.provider == "happ" else self.retry_cooldown_seconds
@@ -13041,8 +13072,25 @@ class FlowVpnRotationCoordinator:
 
                 self.rotation_in_progress = True
                 owns_rotation = True
-                while self.active_generations > 0:
-                    await self.condition.wait()
+                drained = await self._wait_for_active_generations_to_drain()
+                if not drained:
+                    message = (
+                        f"Skipped emergency {self.provider.upper()} rotation: "
+                        f"{self.active_generations} active generation(s) did not drain "
+                        f"within {self.drain_timeout_seconds:.0f}s."
+                    )
+                    result = {
+                        "ok": False, "rotated": False, "provider": self.provider,
+                        "skipped": True, "message": message,
+                    }
+                    self._record_result(result)
+                    self.active_generations += 1
+                    parked = False
+                    self.rotation_in_progress = False
+                    owns_rotation = False
+                    self.condition.notify_all()
+                    log.error("[Flow VPN] %s", message)
+                    return result
 
             result = await self._call_rotator(reason)
             async with self.condition:
