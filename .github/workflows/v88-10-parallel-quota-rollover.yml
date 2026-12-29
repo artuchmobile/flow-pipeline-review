@@ -1,4 +1,4 @@
-name: V88.10.12 Flow simple-cookie probe and quota rollover
+name: V88.10.13 compact prompts, native Nano Banana 2K and quota rollover
 on:
   push:
     branches:
