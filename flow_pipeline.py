@@ -20367,29 +20367,36 @@ class FlowController:
         await download.hover()
         await asyncio.sleep(0.6)
 
-        # Priority 1: Flow server-side upscale. Do not include Original here:
-        # it must go through the native fallback path without an upscale timeout.
-        upscale_options = (
-            ("2K", "Повышенное разрешение"),
-            ("2K", "upscaled"),
-            ("1080p", "Повышенное разрешение"),
-            ("1080p", "upscaled"),
-        )
+        profile_supports_native_2k = flow_profile_uses_native_2k_images(self.profile)
         upscaled = None
         upscale_label = ""
-        for label, caption in upscale_options:
-            upscaled = await self.find_submenu_item(label, caption)
-            if upscaled is not None:
-                upscale_label = f"{label} (апскейл)"
-                break
-
-        # Some Flow layouts show the resolution label without a caption.
-        if upscaled is None:
-            for label in ("2K", "1080p"):
-                upscaled = await self.find_submenu_item(label)
+        if profile_supports_native_2k:
+            log.info(
+                "[Flow Image Quality] profile=%s supports_video=True (Nano Banana 3): "
+                "пропускаю серверный апскейл, сначала ищу native 2K.",
+                (self.profile or {}).get("name", "unknown"),
+            )
+        else:
+            # Nano Banana Lite profiles keep the existing server-side 2K upscale path.
+            upscale_options = (
+                ("2K", "Повышенное разрешение"),
+                ("2K", "upscaled"),
+                ("1080p", "Повышенное разрешение"),
+                ("1080p", "upscaled"),
+            )
+            for label, caption in upscale_options:
+                upscaled = await self.find_submenu_item(label, caption)
                 if upscaled is not None:
-                    upscale_label = f"{label} (высокое разрешение)"
+                    upscale_label = f"{label} (апскейл)"
                     break
+
+            # Some Lite/Flow layouts show the upscaled resolution without a caption.
+            if upscaled is None:
+                for label in ("2K", "1080p"):
+                    upscaled = await self.find_submenu_item(label)
+                    if upscaled is not None:
+                        upscale_label = f"{label} (высокое разрешение)"
+                        break
 
         high_res_error = None
         ensure_directory(final_path.parent)
@@ -20426,6 +20433,31 @@ class FlowController:
         )
 
         async def find_native_image_option():
+            if profile_supports_native_2k:
+                items = self.page.locator("span.item-text")
+                for index in range(min(await items.count(), 40)):
+                    item = items.nth(index)
+                    try:
+                        if not await item.is_visible():
+                            continue
+                        label_node = item.locator("span.label").first
+                        caption_node = item.locator("span.caption").first
+                        if not await label_node.is_visible():
+                            continue
+                        item_label = (await label_node.inner_text()).strip()
+                        item_caption = (
+                            (await caption_node.inner_text()).strip()
+                            if await caption_node.is_visible() else ""
+                        )
+                        if _flow_is_native_2k_image_option(item_label, item_caption):
+                            return item, "2K (native Nano Banana 3)"
+                    except Exception:
+                        continue
+                log.warning(
+                    "[Flow Image Quality] Для Nano Banana 3 не найден отдельный native 2K пункт; "
+                    "перехожу к Original/1K без апскейла."
+                )
+
             for option_label, option_caption in native_options:
                 if not _flow_is_native_image_download_label(option_label):
                     continue
