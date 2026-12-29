@@ -237,6 +237,68 @@ def test_gemini_secret_file_helper_is_present_and_reads_lines():
         assert namespace["read_secret_lines"](Path(temp_dir) / "missing.txt") == []
 
 
+def test_v881013_retains_baseline_file_media_and_channel_helpers():
+    required = (
+        "now_iso",
+        "_trim_dangling_filename_words",
+        "_truncate_filename_at_word_boundary",
+        "safe_name",
+        "_is_audience_meta_narration",
+        "_audience_meta_visual_description",
+        "atomic_write_json",
+        "safe_channel_history_filename",
+        "channel_history_file_path",
+        "load_channel_history",
+        "append_channel_history_record",
+        "channel_history_recent_asset_order",
+        "_audio_rotation_candidates",
+        "channel_history_prompt_context",
+        "build_youtube_description_prompt",
+        "_channel_story_keywords",
+        "build_story_fingerprint",
+        "detect_channel_history_overlap",
+        "resolve_channel_history_id",
+        "_history_variety_value",
+        "choose_channel_thumbnail_style_profile",
+        "choose_channel_montage_style_profile",
+        "build_channel_variety_profile",
+        "initialize_channel_variety_profile",
+        "choose_channel_thumbnail_cue",
+        "build_channel_history_record_from_state",
+        "get_duration",
+        "get_video_resolution",
+        "is_valid_audio",
+        "is_valid_video",
+        "is_valid_image",
+        "is_preview_delivery_asset",
+        "preview_image_has_delivery_size",
+        "normalize_preview_image_1280x720",
+        "_looks_photorealistic_in_2d_style",
+        "_image_frame_edge_report",
+        "_only_side_seam_issues",
+        "repair_image_side_seam",
+        "image_quality_issues",
+    )
+    top_level = {
+        node.name for node in MODULE.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert set(required).issubset(top_level)
+    assignments = {
+        target.id
+        for node in MODULE.body if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+    }
+    assert {"GEMINI_KEYS_FILE", "GEMINI_PROXIES_FILE"}.issubset(assignments)
+    helper = _top_function("read_secret_lines")
+    module_level_use = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "GEMINI_API_KEYS" for target in node.targets)
+    )
+    assert helper.lineno < module_level_use.lineno
+
+
 def main():
     test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix()
     test_compactor_preserves_the_deliberate_2x2_grid_contract()
@@ -247,6 +309,7 @@ def main():
     test_final_hud_compactor_preserves_prompt_paragraphs()
     test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
     test_gemini_secret_file_helper_is_present_and_reads_lines()
+    test_v881013_retains_baseline_file_media_and_channel_helpers()
     assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
     print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
 
