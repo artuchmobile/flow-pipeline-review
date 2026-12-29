@@ -152,8 +152,8 @@ def test_pro_image_download_skips_upscale_but_veo_video_keeps_it():
     video_source = ast.get_source_segment(SOURCE, _method("generate_video_to_file"))
     assert "flow_profile_uses_native_2k_images(self.profile)" in image_source
     assert "profile_supports_native_2k" in image_source
-    assert "_flow_is_native_2k_image_option(item_label, item_caption)" in image_source
-    assert "пропускаю серверный апскейл" in image_source
+    assert "self._open_native_2k_image_submenu(download)" in image_source
+    assert "пропускаю серверный апскейл" not in image_source
     assert "flow_profile_uses_native_2k_images" not in video_source
     assert "upscale_options" in video_source
     assert "1080p" in video_source
