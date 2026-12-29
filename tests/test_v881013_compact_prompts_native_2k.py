@@ -138,11 +138,13 @@ def test_supports_video_flag_selects_native_nano_banana_2k_without_affecting_lit
     assert use_native({"name": "pro_01", "supports_video": True}) is True
     assert use_native({"name": "lite_01", "supports_video": False}) is False
     assert use_native({"name": "legacy"}) is False
-    assert is_native_2k("2K", "") is True
-    assert is_native_2k("2K", "Native") is True
+    assert is_native_2k("2K", "Исходный размер (2K)") is True
+    assert is_native_2k("2K", "Original size (2K)") is True
+    assert is_native_2k("2K", "Native size") is True
+    assert is_native_2k("2K", "") is False
     assert is_native_2k("2K", "Upscaled") is False
     assert is_native_2k("2K", "Повышенное разрешение") is False
-    assert is_native_2k("1K", "") is False
+    assert is_native_2k("1K", "Исходный размер") is False
 
 
 def test_pro_image_download_skips_upscale_but_veo_video_keeps_it():
@@ -353,11 +355,43 @@ def test_logging_is_initialized_before_import_time_gemini_proxy_loading():
         < proxy_initialization.lineno
     )
 
+
+def test_pro_native_2k_download_uses_one_verified_submenu_sequence():
+    image_method = ast.get_source_segment(SOURCE, _method("generate_image_to_file"))
+    pro_start = image_method.index("if profile_supports_native_2k:")
+    lite_start = image_method.index("# Nano Banana Lite profiles retain", pro_start)
+    pro_branch = image_method[pro_start:lite_start]
+
+    assert "self._open_native_2k_image_submenu(download)" in pro_branch
+    assert "2K (native Nano Banana 3)" in pro_branch
+    assert "reopen_menu()" not in pro_branch
+    assert "wait_download_from_click(" in pro_branch
+
+    submenu = ast.get_source_segment(SOURCE, _method("_open_native_2k_image_submenu"))
+    assert "row.hover(" in submenu
+    assert "row.click(" in submenu
+    assert "find_native_2k_image_option()" in submenu
+
+    find_native = ast.get_source_segment(SOURCE, _method("find_native_2k_image_option"))
+    assert "_flow_is_native_2k_image_option(label_text, caption_text)" in find_native
+    assert "caption_node.is_visible()" in find_native
+
+    right_click = ast.get_source_segment(SOURCE, _method("_right_click_exact_tile"))
+    assert 'target_kind == "image"' in right_click
+    assert 'tile.locator("img.thumbnail[src], img[src]").first' in right_click
+    assert "candidates = [media]" in right_click
+
+    find_download = ast.get_source_segment(SOURCE, _method("find_download_label"))
+    assert 'items = self.page.locator("span.item-text")' in find_download
+    assert 'content.locator("mat-icon")' in find_download
+    assert 'icon_name not in {"download", "file_download"}' in find_download
+
 def main():
     test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix()
     test_compactor_preserves_the_deliberate_2x2_grid_contract()
     test_supports_video_flag_selects_native_nano_banana_2k_without_affecting_lite()
     test_pro_image_download_skips_upscale_but_veo_video_keeps_it()
+    test_pro_native_2k_download_uses_one_verified_submenu_sequence()
     test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice()
     test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules()
     test_final_hud_compactor_preserves_prompt_paragraphs()
