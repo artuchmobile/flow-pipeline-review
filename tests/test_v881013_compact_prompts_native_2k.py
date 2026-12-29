@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +220,23 @@ def test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_un
     assert "FLOW_IMAGE_REFERENCE_PRIORITY_MARKER" in image_lock
 
 
+def test_gemini_secret_file_helper_is_present_and_reads_lines():
+    helper = _top_function("read_secret_lines")
+    module_level_use = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "GEMINI_API_KEYS" for target in node.targets)
+    )
+    assert helper.lineno < module_level_use.lineno
+
+    namespace = _exec_functions(("read_secret_lines",), {"Path": Path})
+    with tempfile.TemporaryDirectory() as temp_dir:
+        secret_file = Path(temp_dir) / "gemini_keys.txt"
+        secret_file.write_text("# comment\\n  key-one  \\n\\nkey-two\\n", encoding="utf-8")
+        assert namespace["read_secret_lines"](secret_file) == ["key-one", "key-two"]
+        assert namespace["read_secret_lines"](Path(temp_dir) / "missing.txt") == []
+
+
 def main():
     test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix()
     test_compactor_preserves_the_deliberate_2x2_grid_contract()
@@ -228,6 +246,7 @@ def main():
     test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules()
     test_final_hud_compactor_preserves_prompt_paragraphs()
     test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
+    test_gemini_secret_file_helper_is_present_and_reads_lines()
     assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
     print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
 
