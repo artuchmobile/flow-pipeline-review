@@ -156,6 +156,23 @@ def test_pro_image_download_skips_upscale_but_veo_video_keeps_it():
     assert "1080p" in video_source
 
 
+def test_final_hud_compactor_preserves_prompt_paragraphs():
+    namespace = _exec_functions(
+        ("enforce_no_game_ui_prompt",),
+        {
+            "re": re,
+            "NO_GAME_UI_PROMPT_RULE": LONG_UI,
+            "COMPACT_NO_GAME_UI_PROMPT_RULE": NO_GAME_UI,
+        },
+    )
+    original = "Scene action and location.\n\nCHARACTER LOCK: preserve the exact identity.\n\nSETTING ERA LOCK: 1990s Poland."
+    result = namespace["enforce_no_game_ui_prompt"](original, "image")
+    assert "Scene action and location.\n\nCHARACTER LOCK" in result
+    assert "\n\nSETTING ERA LOCK" in result
+    assert result.endswith(NO_GAME_UI)
+    assert LONG_UI not in result
+
+
 def test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice():
     builder = ast.get_source_segment(SOURCE, _top_function("generate_image_prompt"))
     context = ast.get_source_segment(SOURCE, _top_function("contextual_visual_integrity_rules"))
@@ -209,6 +226,7 @@ def main():
     test_pro_image_download_skips_upscale_but_veo_video_keeps_it()
     test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice()
     test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules()
+    test_final_hud_compactor_preserves_prompt_paragraphs()
     test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
     assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
     print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
