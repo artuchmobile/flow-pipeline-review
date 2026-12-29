@@ -1441,8 +1441,12 @@ FLOW_FINAL_STYLE_LOCK_END = "END ABSOLUTE FINAL VISUAL STYLE LOCK"
 
 
 def enforce_no_game_ui_prompt(prompt: str, media_kind: str = "image") -> str:
-    """Append a strict prohibition on screen-space game HUDs without banning physical maps/signs."""
+    """Append one concise screen-space HUD exclusion without banning physical maps/signs."""
     base = str(prompt or "").strip()
+    if media_kind == "image":
+        base = base.replace(NO_GAME_UI_PROMPT_RULE, " ").replace(COMPACT_NO_GAME_UI_PROMPT_RULE, " ")
+        base = re.sub(r"\s+", " ", base).strip()
+        return (base + "\n\n" + COMPACT_NO_GAME_UI_PROMPT_RULE).strip() if base else COMPACT_NO_GAME_UI_PROMPT_RULE
     if NO_GAME_UI_PROMPT_RULE.casefold() in base.casefold():
         return base
     return (base + "\n\n" + NO_GAME_UI_PROMPT_RULE).strip() if base else NO_GAME_UI_PROMPT_RULE
@@ -1531,13 +1535,23 @@ def enforce_selected_visual_style(prompt: str, media_kind: str = "image") -> str
             "Do not switch to illustration, oil painting, cartoon, anime, or CGI."
         )
 
-    lock = (
-        f"{FLOW_FINAL_STYLE_LOCK_START} — {style.upper()}\n"
-        f"Final style requirement: {medium}. {details}\n"
-        f"{FULL_BLEED_FRAME_RULES}\n"
-        f"{NO_GAME_UI_PROMPT_RULE}\n"
-        f"{FLOW_FINAL_STYLE_LOCK_END}"
-    )
+    style_body = f"Final style requirement: {medium}. {details}"
+    if media_kind == "image":
+        # Image prompts receive one compact frame/text/HUD block at the final
+        # submission boundary; do not repeat it inside the style lock.
+        lock = (
+            f"{FLOW_FINAL_STYLE_LOCK_START} — {style.upper()}\n"
+            f"{style_body}\n"
+            f"{FLOW_FINAL_STYLE_LOCK_END}"
+        )
+    else:
+        lock = (
+            f"{FLOW_FINAL_STYLE_LOCK_START} — {style.upper()}\n"
+            f"{style_body}\n"
+            f"{FULL_BLEED_FRAME_RULES}\n"
+            f"{NO_GAME_UI_PROMPT_RULE}\n"
+            f"{FLOW_FINAL_STYLE_LOCK_END}"
+        )
     return f"{base}\n\n{lock}".strip() if base else lock
 
 
@@ -1556,1063 +1570,31 @@ def append_selected_visual_style(prompt: str, media_kind: str = "image") -> str:
 
 
 def style_format_requirements(style_id: str | None = None) -> str:
+    """Return only the selected medium; common frame/text/HUD rules are added once separately."""
     style = normalize_visual_style(style_id or _current_visual_style_id())
     if style == "colorful_painterly":
-        return """MANDATORY FINAL IMAGE FORMAT — the selected painterly style takes priority over conflicting earlier wording:
-- Full-colour, richly pigmented hand-painted oil illustration with visible brushstrokes and subtle canvas/impasto texture; not a photograph or 3D render.
-- Use luminous saturated but period-appropriate colours; preserve gold, copper-red, blue, green and natural skin-tone variation. Never monochrome, grayscale, sepia, washed out, or nearly black-and-white.
-- Landscape widescreen 16:9, edge-to-edge. No black bars, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No text overlays, captions, logos, watermark or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
+        return (
+            "MANDATORY FINAL IMAGE FORMAT — richly coloured hand-painted oil illustration with visible brushwork "
+            "and subtle canvas texture; not a photograph or 3D render."
+        )
     if style == "comic_explainer":
-        return """MANDATORY FINAL IMAGE FORMAT — the selected 2D storytime explainer style takes priority over conflicting earlier wording:
-- Polished 2D YouTube storytime/comic-explainer illustration: simplified rounded characters, bold clean dark outlines, soft cel-shading with restrained gradients, readable expressions, warm cinematic lighting and balanced vivid colours. No photorealism, oil-painting texture, 3D/CGI, anime or manga.
-- Keep character identity stable while allowing outfits to change when the story calls for it. Never monochrome, grayscale, sepia, washed-out, or near-monochrome.
-- Landscape widescreen 16:9 edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
+        return (
+            "MANDATORY FINAL IMAGE FORMAT — polished 2D storytime/comic illustration, clean dark outlines, "
+            "restrained cel-shading and readable expressions; not photorealistic, painterly, 3D, anime or manga."
+        )
     if style == "cartoon_2d":
-        return """MANDATORY FINAL IMAGE FORMAT — the selected cartoon style takes priority over conflicting earlier wording:
-- Full-colour 2D European animation / graphic-novel illustration with bold clean contours, crisp linework, vibrant cel-shading and consistent stylised character designs. Do not make it photorealistic, painterly oil art, or 3D/CGI.
-- Use vivid, readable colours and stable, natural character identity details. Never monochrome, grayscale, sepia, washed out, or near-monochrome.
-- Landscape widescreen 16:9, edge-to-edge. No black bars, side mattes, border, frame, film strip, camera UI, timestamp, vignette, or picture-in-picture.
-- No captions, logos, watermarks or decorative typography. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
-    return """MANDATORY FINAL IMAGE FORMAT — these rules override any conflicting style cues above:
-- A true full-colour photorealistic image with natural, clearly visible realistic colours and believable skin tones. Never black-and-white, monochrome, grayscale, sepia, duotone, washed-out or near-monochrome.
-- Landscape widescreen 16:9 composition that fills the entire image canvas edge to edge. The scene itself occupies the whole frame.
-- NO black bars, NO side mattes, NO letterboxing or pillarboxing, NO border, NO frame, NO picture-inside-a-picture, NO film-strip or sprocket holes, NO faux film still, NO camera UI, NO timestamp, NO markings along the edges, NO vignette.
-- Do not draw a physical screen, framed photograph, cinema screen or image border. Show the scene directly as a clean full-bleed photograph.
-- Contemporary clean colour rendition: natural contrast and colour, not an archival or black-and-white treatment. No added text overlays, captions, logos, or watermarks. Physical writing must follow the narration-language rule. Unless readable text is explicitly required by the story, screens, monitors, laboratory displays, radars, charts, instruments, clocks, stopwatches, timers and scoreboards must contain no readable letters, pseudo-words, text fragments, or fake digits/timers; show only clean unlabeled graphics/glow/scales or keep them out of focus/angled."""
-
-
-# ============================================================================
-# LOGGING
-# ============================================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-log = logging.getLogger("flow_pipeline")
-
-class _FlowWorkerLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        # Logging must never fail during module import, including early secret-file
-        # loading before optional worker state has been initialized.
-        ctx = globals().get("FLOW_WORKER_CONTEXT")
-        try:
-            worker_id = ctx.get() if ctx is not None else None
-        except Exception:
-            worker_id = None
-        if worker_id and not str(record.msg).startswith(f"[{worker_id}]"):
-            record.msg = f"[{worker_id}] {record.msg}"
-        return True
-
-
-log.addFilter(_FlowWorkerLogFilter())
-
-# ============================================================================
-# FILE HELPERS
-# ============================================================================
-
-GEMINI_KEYS_FILE = APP_DIR / "gemini_keys.txt"
-GEMINI_PROXIES_FILE = APP_DIR / "gemini_proxies.txt"
-
-
-def read_secret_lines(path: Path) -> list[str]:
-    if not path.exists():
-        return []
-    result = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            result.append(line)
-    return result
-
-
-def now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
-
-_DANGLING_FILENAME_WORDS = frozenset({
-    "на", "в", "с", "к", "о", "и", "а", "по", "из", "за", "от", "до", "у", "для",
-    "of", "in", "on", "at", "to", "for", "and", "the", "w", "z", "na", "do", "i", "de", "en", "y",
-})
-
-
-def _trim_dangling_filename_words(value: str) -> str:
-    """Remove a trailing preposition/conjunction left behind by a word-boundary cut."""
-    words = re.findall(r"\S+", str(value or "").strip())
-    while words:
-        token = words[-1].strip(".,;:!?()[]{}\"'«»")
-        if token.casefold() not in _DANGLING_FILENAME_WORDS:
-            break
-        words.pop()
-    return " ".join(words).rstrip(" .")
-
-
-def _truncate_filename_at_word_boundary(value: str, max_length: int = 110) -> str:
-    """Truncate a filename without splitting a word or leaving a hanging connector."""
-    text = re.sub(r"\s+", " ", str(value or "")).strip(" .")
-    limit = max(1, int(max_length))
-    if len(text) <= limit:
-        return text
-    truncated = text[:limit]
-    boundary = truncated.rfind(" ")
-    if boundary > 0:
-        truncated = truncated[:boundary]
-    return _trim_dangling_filename_words(truncated)
-
-
-def safe_name(text: str, fallback: str = "Project", max_length: int = 110) -> str:
-    value = re.sub(r"[\\/*?:\"<>|]", "", text or "")
-    value = re.sub(r"\s+", " ", value).strip(" .")
-    return _truncate_filename_at_word_boundary(value, max_length) or fallback
-
-_AUDIENCE_META_NARRATION_PATTERN = re.compile(
-    r"(?i)(?:"
-    r"\b(?:hello|hi|hey)\s+(?:everyone|there|friends|folks)\b|"
-    r"\bwelcome\s+(?:back|to\s+(?:my|the)\s+channel)\b|"
-    r"\bif\s+you(?:'re| are)\s+new(?:\s+here|\s+to\s+(?:the|my)\s+channel)?\b|"
-    r"\bnew\s+to\s+(?:the|my)\s+channel\b|"
-    r"\bstay\s+(?:with\s+us|tuned|here)\b|"
-    r"\bsubscribe\b|\bsubscribers?\b|\bcomment\s+below\b|"
-    r"\b(?:viewers|commenters|listeners)\b|"
-    r"\b(?:(?:which|what)\s+city\s+(?:(?:are\s+you|you(?:'re| are))\s+)?(?:watching|listening)\s+from|where\s+(?:are\s+you\s+)?(?:watching|listening)\s+from)\b|"
-    r"\bwatching\s+from\s+(?:which|what)\s+city\b|"
-    r"привет(?:\s+(?:всем|друзья|дорогие))?|добро\s+пожаловать|"
-    r"если\s+вы\s+(?:совсем\s+)?новеньк\w*|если\s+вы\s+здесь\s+впервые|"
-    r"оставайтесь|останьтесь|подписывайтесь|подпишитесь|подписаться|"
-    r"напишите\s+в\s+комментариях|пишите\s+в\s+комментариях|"
-    r"в\s+комментариях\s+(?:напишите|пишите)|"
-    r"из\s+какого\s+города|из\s+каких\s+городов|откуда\s+(?:вы\s+)?(?:смотрите|слушаете)|"
-    r"города\s+слушател\w*|комментатор\w*"
-    r")"
-)
-
-
-def _is_audience_meta_narration(text: str) -> bool:
-    """Detect direct-to-viewer channel language that should use an environmental cutaway."""
-    return bool(_AUDIENCE_META_NARRATION_PATTERN.search(re.sub(r"\s+", " ", str(text or ""))))
-
-
-def _audience_meta_visual_description(segment_text: str) -> str:
-    """Create a people-free environmental cutaway for a narrator's direct audience address."""
-    topic = re.sub(r"\s+", " ", str(segment_text or "")).strip()[:260]
-    context = f" Narration context: {topic}" if topic else ""
-    return (
-        "Atmospheric CAST=NONE documentary cutaway for direct-to-viewer narration. "
-        "Show only a relevant environment, location, meaningful objects, materials, textures, "
-        "or a quiet establishing detail connected to the subject. "
-        "No host, presenter, narrator, protagonist portrait, face, human figure, hands, "
-        "human reflection, or anyone looking into the camera. "
-        "Use an observational medium or wide environmental composition, not a talking-head shot."
-        + context
-    )
-
-
-_ATOMIC_WRITE_LOCKS: dict[str, Any] = {}
-_ATOMIC_WRITE_LOCKS_GUARD = threading.Lock()
-
-
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically persist JSON with per-path thread safety and Windows replace retries."""
-    path = Path(path)
-    normalized_path = os.path.normcase(os.path.abspath(os.fspath(path)))
-    with _ATOMIC_WRITE_LOCKS_GUARD:
-        path_lock = _ATOMIC_WRITE_LOCKS.get(normalized_path)
-        if path_lock is None:
-            path_lock = threading.Lock()
-            _ATOMIC_WRITE_LOCKS[normalized_path] = path_lock
-
-    with path_lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(
-            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        return (
+            "MANDATORY FINAL IMAGE FORMAT — full-colour 2D European animation/graphic-novel art, crisp contours "
+            "and cel-shading; not photorealistic, painterly, 3D, anime or manga."
         )
-        try:
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            for attempt in range(10):
-                try:
-                    os.replace(tmp, path)
-                    return
-                except OSError as exc:
-                    retryable_windows_lock = (
-                        isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32}
-                    )
-                    if not retryable_windows_lock or attempt == 9:
-                        raise
-                    time.sleep(min(0.05 * (2 ** attempt), 0.5))
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                # Do not mask the original write/replace exception if cleanup is also blocked.
-                pass
-
-
-
-
-def safe_channel_history_filename(channel_id: str) -> str:
-    value = str(channel_id or "").strip() or "unknown-channel"
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")[:48] or "channel"
-    digest = hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()[:12]
-    return f"{slug}_{digest}.json"
-
-
-def channel_history_file_path(channel_id: str, history_dir: Path | None = None) -> Path:
-    return Path(history_dir or CHANNEL_HISTORY_DIR) / safe_channel_history_filename(channel_id)
-
-
-def load_channel_history(channel_id: str, history_dir: Path | None = None) -> dict[str, Any]:
-    path = channel_history_file_path(channel_id, history_dir)
-    if not path.is_file():
-        return {"channel_id": str(channel_id or ""), "entries": []}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        entries = payload.get("entries", []) if isinstance(payload, dict) else []
-        if not isinstance(entries, list):
-            entries = []
-        rows = [dict(row) for row in entries if isinstance(row, dict)]
-        rows.sort(key=lambda row: str(row.get("completed_at", "")), reverse=True)
-        return {"channel_id": str(channel_id or ""), "entries": rows[:CHANNEL_HISTORY_MAX_ENTRIES]}
-    except Exception as exc:
-        log.warning("[Channel Memory] Cannot read %s; continuing with empty history: %s", path, exc)
-        return {"channel_id": str(channel_id or ""), "entries": []}
-
-
-def append_channel_history_record(
-        channel_id: str, record: dict[str, Any], history_dir: Path | None = None,
-) -> Path:
-    if not str(channel_id or "").strip():
-        raise ValueError("channel_id is required for channel history")
-    path = channel_history_file_path(channel_id, history_dir)
-    normalized_path = os.path.normcase(os.path.abspath(os.fspath(path)))
-    with _CHANNEL_HISTORY_LOCKS_GUARD:
-        history_lock = _CHANNEL_HISTORY_LOCKS.get(normalized_path)
-        if history_lock is None:
-            history_lock = threading.Lock()
-            _CHANNEL_HISTORY_LOCKS[normalized_path] = history_lock
-    with history_lock:
-        current = load_channel_history(channel_id, history_dir).get("entries", [])
-        row = dict(record or {})
-        new_hash, new_project = str(row.get("script_hash", "") or ""), str(row.get("project_name", "") or "")
-        retained = [
-            old for old in current
-            if not (
-                (new_hash and str(old.get("script_hash", "") or "") == new_hash)
-                or (new_project and str(old.get("project_name", "") or "") == new_project)
-            )
-        ]
-        retained.append(row)
-        retained.sort(key=lambda item: str(item.get("completed_at", "")), reverse=True)
-        atomic_write_json(path, {
-            "schema": 1, "channel_id": str(channel_id), "updated_at": now_iso(),
-            "entries": retained[:CHANNEL_HISTORY_MAX_ENTRIES],
-        })
-        log.info("[Channel Memory] Saved completed episode | channel=%s | project=%s | entries=%s",
-                 channel_id, new_project, min(len(retained), CHANNEL_HISTORY_MAX_ENTRIES))
-    return path
-
-
-def channel_history_recent_asset_order(
-        channel_id: str, field: str, limit: int = CHANNEL_HISTORY_AUDIO_COOLDOWN,
-        history_dir: Path | None = None,
-) -> list[str]:
-    rows = load_channel_history(channel_id, history_dir).get("entries", [])[:max(0, int(limit))]
-    names, seen = [], set()
-    for row in rows:
-        values = row.get(field, [])
-        if isinstance(values, str):
-            values = [values]
-        if isinstance(values, (list, tuple, set)):
-            for value in values:
-                name = Path(str(value or "")).name.strip()
-                if name and name.casefold() not in seen:
-                    names.append(name)
-                    seen.add(name.casefold())
-    return names
-
-
-def _audio_rotation_candidates(
-        files: list[Path], recently_used: list[str] | set[str] | tuple[str, ...] | None = None,
-) -> list[Path]:
-    ordered = sorted((Path(item) for item in (files or [])), key=lambda item: item.name.casefold())
-    recent = [Path(str(value)).name.casefold() for value in (recently_used or [])]
-    rank = {name: index for index, name in enumerate(recent)}
-    fresh = [path for path in ordered if path.name.casefold() not in rank]
-    return fresh or sorted(ordered, key=lambda path: (-rank.get(path.name.casefold(), -1), path.name.casefold()))
-
-
-def channel_history_prompt_context(
-        entries: list[dict[str, Any]] | None, limit: int = CHANNEL_HISTORY_PROMPT_WINDOW,
-) -> str:
-    rows = []
-    for index, item in enumerate([x for x in (entries or []) if isinstance(x, dict)][:max(0, int(limit))], 1):
-        title = re.sub(r"\s+", " ", str(item.get("title", "") or "")).strip()[:160]
-        opening = re.sub(r"\s+", " ", str(item.get("description_opening", "") or "")).strip()[:220]
-        if title or opening:
-            rows.append(f"{index}. TITLE: {title or '(none)'} | DESCRIPTION OPENING: {opening or '(none)'}")
-    if not rows:
-        return ""
     return (
-        "RECENT COMPLETED VIDEOS ON THIS SAME CHANNEL (newest first):\n" + "\n".join(rows)
-        + "\nSERIES ANTI-TEMPLATE RULE: do not repeat the same title syntax or opening-description cliché. "
-          "Avoid title frames such as “Name And The Mysterious X: ...”; vary sentence construction and "
-          "the opening sentence's rhetorical shape while staying accurate to this story."
+        "MANDATORY FINAL IMAGE FORMAT — full-colour photorealistic documentary still, natural colours, "
+        "lifelike anatomy and believable physical textures; not monochrome, sepia or duotone."
     )
-
-
-def build_youtube_description_prompt(
-        language_name: str, title: str, opening: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> str:
-    series = channel_history_prompt_context(history_entries, CHANNEL_HISTORY_PROMPT_WINDOW)
-    return (
-        f"Write a compact YouTube description in {language_name}. "
-        "Give 2-3 lively spoiler-free teaser sentences based only on the title and opening premise, "
-        "then a concise transparent creator note stating that the script, editing, and visual adaptation "
-        "were prepared specifically for this channel as original creative work and that digital visual/audio tools were used. "
-        "Do not begin with the same wording, cliché, or sentence construction used in recent channel descriptions; "
-        "choose a fresh, natural opening and do not imitate any example literally. "
-        + (series + "\n" if series else "")
-        + "Return only the description text. "
-        + f"TITLE: {str(title or '')[:240]}\nOPENING: {str(opening or '')[:1200]}"
-    )
-
-
-def _channel_story_keywords(
-        story_text: str, character_bible: dict[str, Any] | None = None, limit: int = 60,
-) -> list[str]:
-    stop = {
-        "about", "after", "again", "also", "and", "are", "because", "been", "before", "being",
-        "between", "could", "from", "have", "into", "just", "more", "most", "only", "other",
-        "over", "same", "some", "than", "that", "their", "there", "these", "they", "this",
-        "through", "under", "very", "were", "what", "when", "where", "which", "while", "with",
-        "would", "your", "его", "ему", "её", "ее", "или", "как", "когда", "который", "между",
-        "может", "над", "него", "нее", "они", "оно", "при", "про", "свой", "также", "того",
-        "тоже", "уже", "чего", "чтобы", "этого", "этот", "это", "этим", "этими", "было",
-        "была", "были", "быть", "если", "есть", "которые", "которых", "после", "перед",
-    }
-    counts: dict[str, int] = {}
-    for raw in re.findall(r"[^\W_]{4,}", str(story_text or ""), flags=re.UNICODE):
-        token = raw.casefold()
-        if re.search(r"[а-яё]", token):
-            token = re.sub(r"(иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ов|ев|ам|ям|ах|ях|ом|ем|ой|ей|ы|и|а|я|е|у|ю)$", "", token)
-        if len(token) >= 4 and token not in stop:
-            counts[token] = counts.get(token, 0) + 1
-    ranked = sorted(counts, key=lambda token: (-counts[token], -len(token), token))
-    output = list(ranked[:max(0, int(limit))])
-    characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
-    for row in characters if isinstance(characters, list) else []:
-        if isinstance(row, dict):
-            for token in re.findall(r"[^\W_]{3,}", str(row.get("name", "") or "").casefold(), flags=re.UNICODE):
-                if token not in output:
-                    output.append(token)
-    return output[:max(0, int(limit))]
-
-
-def build_story_fingerprint(story_text: str, character_bible: dict[str, Any] | None = None) -> str:
-    text = re.sub(r"\s+", " ", str(story_text or "")).strip()
-    sentences = [item.strip() for item in re.split(r"(?<=[.!?…])\s+", text) if item.strip()]
-    opening = (sentences[0] if sentences else text)[:260]
-    ending = (sentences[-1] if len(sentences) > 1 else "")[:220]
-    conflict = (sentences[min(len(sentences) // 2, len(sentences) - 2)] if len(sentences) > 2 else "")[:220]
-    characters = character_bible.get("characters", []) if isinstance(character_bible, dict) else []
-    roles = []
-    for row in characters if isinstance(characters, list) else []:
-        if isinstance(row, dict) and str(row.get("name", "")).strip():
-            roles.append(f"{row['name']} ({row.get('narrative_role', row.get('role', 'character'))})")
-        if len(roles) >= 5:
-            break
-    parts = [f"Завязка: {opening}" if opening else ""]
-    if conflict:
-        parts.append(f"Конфликт/поворот: {conflict}")
-    if ending:
-        parts.append(f"Финал: {ending}")
-    if roles:
-        parts.append("Персонажи/роли: " + ", ".join(roles))
-    return re.sub(r"\s+", " ", " ".join(part for part in parts if part)).strip()[:900]
-
-
-def detect_channel_history_overlap(
-        story_text: str, history_entries: list[dict[str, Any]] | None, script_hash: str = "",
-) -> dict[str, Any]:
-    import difflib
-    new_words = set(_channel_story_keywords(story_text, limit=60))
-    best: dict[str, Any] | None = None
-    for old in [x for x in (history_entries or []) if isinstance(x, dict)][:CHANNEL_HISTORY_OVERLAP_WINDOW]:
-        previous = " ".join(str(old.get(key, "") or "") for key in ("title", "story_fingerprint"))
-        old_words = {str(x).casefold() for x in old.get("story_keywords", []) if str(x).strip()}
-        if not old_words:
-            old_words = set(_channel_story_keywords(previous, limit=60))
-        shared = sorted(new_words & old_words)
-        union = new_words | old_words
-        jaccard = len(shared) / max(1, len(union))
-        containment = len(shared) / max(1, min(len(new_words), len(old_words)))
-        text_ratio = difflib.SequenceMatcher(
-            None, re.sub(r"\W+", " ", str(story_text or "").casefold())[:1200],
-            re.sub(r"\W+", " ", previous.casefold())[:1200],
-        ).ratio()
-        score = max(jaccard, containment * 0.72, text_ratio)
-        same_script = bool(script_hash and str(old.get("script_hash", "") or "") == script_hash)
-        if same_script or (len(shared) >= 5 and (jaccard >= 0.18 or containment >= 0.42)) or text_ratio >= 0.72:
-            if best is None or score > float(best.get("similarity", 0.0)):
-                best = {
-                    "status": "warning", "similarity": round(float(score), 3),
-                    "similar_to": str(old.get("project_name", "previous episode")),
-                    "previous_title": str(old.get("title", "") or "")[:180],
-                    "completed_at": str(old.get("completed_at", "") or ""),
-                    "shared_keywords": shared[:12],
-                }
-    if best:
-        best["message"] = (
-            f"New script overlaps with recent channel episode '{best['similar_to']}' "
-            f"(similarity={best['similarity']:.3f}; shared keywords={', '.join(best['shared_keywords'][:8])}). "
-            "Advisory only; generation continues."
-        )
-        log.warning("[Channel Memory] WARNING: %s", best["message"])
-        return best
-    return {"status": "clear", "similarity": 0.0, "similar_to": "", "shared_keywords": [], "message": ""}
-
-
-def resolve_channel_history_id(channel_name: str, state_data: dict[str, Any] | None = None) -> str:
-    data = state_data if isinstance(state_data, dict) else {}
-    stored = str(data.get("channel_id") or data.get("youtube_channel_id") or "").strip()
-    configured = str(os.environ.get("FLOW_CHANNEL_ID", "") or "").strip()
-    return stored or configured or str(channel_name or "").strip() or "unknown-channel"
-
-
-def _history_variety_value(row: dict[str, Any], key: str) -> Any:
-    if not isinstance(row, dict):
-        return None
-    direct = row.get(key)
-    if direct not in (None, ""):
-        return direct
-    profile = row.get("variety_profile", {})
-    return profile.get(key) if isinstance(profile, dict) else None
-
-
-def choose_channel_thumbnail_style_profile(
-        channel_id: str, project_name: str, script_hash: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> str:
-    options = list(CHANNEL_THUMBNAIL_STYLE_PROFILES)
-    previous = next((str(_history_variety_value(row, "thumbnail_style_profile") or "").strip()
-                     for row in (history_entries or []) if _history_variety_value(row, "thumbnail_style_profile")), "")
-    available = [value for value in options if value != previous] or options
-    digest = hashlib.sha256(f"{channel_id}|{project_name}|{script_hash}|thumbnail-style".encode("utf-8")).digest()
-    return available[int.from_bytes(digest[:4], "big") % len(available)]
-
-
-def choose_channel_montage_style_profile(
-        channel_id: str, project_name: str, script_hash: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> str:
-    """Choose one of four episode montage rhythms, avoiding the channel's latest profile."""
-    options = list(MONTAGE_STYLE_PROFILES)
-    previous = next((
-        str(_history_variety_value(row, "montage_style_profile") or "").strip()
-        for row in (history_entries or [])
-        if _history_variety_value(row, "montage_style_profile")
-    ), "")
-    available = [value for value in options if value != previous] or options
-    digest = hashlib.sha256(
-        f"{channel_id}|{project_name}|{script_hash}|montage-style".encode("utf-8")
-    ).digest()
-    return available[int.from_bytes(digest[:4], "big") % len(available)]
-
-
-def build_channel_variety_profile(
-        channel_id: str, project_name: str, script_hash: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    identity = f"{channel_id}\0{project_name}\0{script_hash}"
-    digest = hashlib.sha256(identity.encode("utf-8", errors="ignore")).digest()
-    fraction = lambda index: digest[index] / 255.0
-    history = [row for row in (history_entries or []) if isinstance(row, dict)]
-    previous_count = next((int(_history_variety_value(row, "intro_clip_count"))
-                           for row in history if str(_history_variety_value(row, "intro_clip_count") or "").isdigit()), None)
-    count_options = [value for value in (4, 5, 6) if value != previous_count] or [4, 5, 6]
-    intro_clip_count = count_options[digest[6] % len(count_options)]
-    return {
-        "veo_share": round(0.28 + fraction(0) * 0.10, 3),
-        "tts_chunk_pause_s": round(0.25 + fraction(1) * 0.11, 3),
-        "ambient_gain_db": round(-16.5 + fraction(2) * 2.0, 2),
-        "look_pass": {
-            "contrast": round(1.01 + fraction(3) * 0.03, 3),
-            "saturation": round(0.96 + fraction(4) * 0.04, 3),
-            "noise_alls": 2 + digest[5] % 3,
-        },
-        "intro_clip_count": intro_clip_count,
-        "thumbnail_style_profile": choose_channel_thumbnail_style_profile(
-            channel_id, project_name, script_hash, history,
-        ),
-        "montage_style_profile": choose_channel_montage_style_profile(
-            channel_id, project_name, script_hash, history,
-        ),
-    }
-
-
-def initialize_channel_variety_profile(
-        state, channel_id: str, project_name: str, script_hash: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    signature = f"{channel_id}\0{project_name}\0{script_hash}"
-    existing = state.data.get("variety_profile")
-    try:
-        existing_intro_count = int(existing.get("intro_clip_count", 0) or 0) if isinstance(existing, dict) else 0
-    except (TypeError, ValueError, OverflowError):
-        existing_intro_count = 0
-    reusable = (
-        state.data.get("variety_profile_signature") == signature and isinstance(existing, dict)
-        and existing_intro_count in {4, 5, 6}
-        and str(existing.get("thumbnail_style_profile", "")) in CHANNEL_THUMBNAIL_STYLE_PROFILES
-    )
-    if reusable:
-        profile = dict(existing)
-        if str(profile.get("montage_style_profile", "")) not in MONTAGE_STYLE_PROFILES:
-            profile["montage_style_profile"] = choose_channel_montage_style_profile(
-                channel_id, project_name, script_hash,
-                history_entries if history_entries is not None else load_channel_history(channel_id).get("entries", []),
-            )
-            state.data["variety_profile"] = profile
-            state.save()
-    else:
-        profile = build_channel_variety_profile(
-            channel_id, project_name, script_hash,
-            history_entries if history_entries is not None else load_channel_history(channel_id).get("entries", []),
-        )
-        state.data["variety_profile"] = profile
-        state.data["variety_profile_signature"] = signature
-        state.save()
-    state.data["thumbnail_style_profile"] = str(profile.get("thumbnail_style_profile", ""))
-    state.data["montage_style_profile"] = str(profile.get("montage_style_profile", "balanced_narrative"))
-    log.info(
-        "[Channel Variety] project=%s | veo_share=%.3f | tts_pause=%.3fs | ambient_gain=%.2fdB | look=%s | intro_clip_count=%s | thumbnail_style_profile=%s | montage_style_profile=%s",
-        project_name, float(profile["veo_share"]), float(profile["tts_chunk_pause_s"]),
-        float(profile["ambient_gain_db"]), profile.get("look_pass", {}),
-        int(profile.get("intro_clip_count", 5)), profile.get("thumbnail_style_profile", ""),
-        profile.get("montage_style_profile", "balanced_narrative"),
-    )
-    return profile
-
-
-def choose_channel_thumbnail_cue(
-        channel_id: str, project_name: str, script_hash: str,
-        history_entries: list[dict[str, Any]] | None = None,
-) -> str:
-    recent = {
-        str(row.get("thumbnail_cue", "")).strip()
-        for row in (history_entries or [])[:3]
-        if isinstance(row, dict) and str(row.get("thumbnail_cue", "")).strip()
-    }
-    options = [cue for cue in CHANNEL_THUMBNAIL_CUES if cue not in recent] or list(CHANNEL_THUMBNAIL_CUES)
-    digest = hashlib.sha256(f"{channel_id}|{project_name}|{script_hash}".encode("utf-8")).hexdigest()
-    return options[int(digest[:8], 16) % len(options)]
-
-
-def build_channel_history_record_from_state(state_data: dict[str, Any], project_name: str) -> dict[str, Any]:
-    data = state_data if isinstance(state_data, dict) else {}
-    audio = data.get("audio_mix", {}) if isinstance(data.get("audio_mix"), dict) else {}
-    ambients = []
-    for key in ("context_ambient_files", "context_ambient_file"):
-        value = audio.get(key, [])
-        values = [value] if isinstance(value, str) else value
-        if isinstance(values, (list, tuple, set)):
-            ambients.extend(Path(str(x)).name for x in values if str(x or "").strip())
-    for item in audio.get("context_ambient_macro_acts", []) or []:
-        if isinstance(item, dict):
-            name = item.get("file_name") or item.get("file") or ""
-            if name:
-                ambients.append(Path(str(name)).name)
-    sfx = [
-        Path(str(row["asset"])).name for row in (data.get("micro_sfx_asset_events", []) or [])
-        if isinstance(row, dict) and row.get("asset")
-    ]
-    story = ""
-    story_path = Path(str(data.get("story_text_delivery", "") or ""))
-    if story_path.is_file():
-        try:
-            story = story_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-    analysis = data.get("analysis", {}) if isinstance(data.get("analysis"), dict) else {}
-    bible = analysis.get("character_bible", {}) if isinstance(analysis.get("character_bible"), dict) else {}
-    final_data = data.get("final", {}) if isinstance(data.get("final"), dict) else {}
-    characters = bible.get("characters", []) if isinstance(bible.get("characters", []), list) else []
-    entities = [
-        {"name": str(row.get("name", "")).strip(),
-         "role": str(row.get("narrative_role", row.get("role", "")) or "").strip()}
-        for row in characters if isinstance(row, dict) and str(row.get("name", "")).strip()
-    ][:12]
-    intro_data = data.get("intro", {}) if isinstance(data.get("intro"), dict) else {}
-    intro_plan_data = intro_data.get("plan", {}) if isinstance(intro_data.get("plan"), dict) else {}
-    raw_intro_count = (
-        intro_plan_data.get("clip_count")
-        or len(intro_data.get("clip_durations", []))
-        or (data.get("variety_profile", {}).get("intro_clip_count", 0)
-            if isinstance(data.get("variety_profile"), dict) else 0)
-        or 0
-    )
-    try:
-        history_intro_clip_count = max(0, int(raw_intro_count))
-    except (TypeError, ValueError, OverflowError):
-        history_intro_clip_count = 0
-    return {
-        "completed_at": now_iso(), "project_name": str(data.get("project") or project_name),
-        "script_hash": str(data.get("source_script_sha256", "") or ""),
-        "language": str(data.get("narration_language", "") or ""),
-        "visual_style": str(data.get("visual_style_id", "") or ""),
-        "title": str(final_data.get("title", "") or ""),
-        "description_opening": str(data.get("youtube_description_opening", "") or "")[:220],
-        "story_fingerprint": build_story_fingerprint(story, bible),
-        "story_keywords": _channel_story_keywords(story, bible, 60),
-        "story_entities": entities, "thumbnail_cue": str(data.get("thumbnail_cue", "") or ""),
-        "intro_clip_count": history_intro_clip_count,
-        "thumbnail_style_profile": str(data.get("thumbnail_style_profile", "") or
-                                          (data.get("variety_profile", {}).get("thumbnail_style_profile", "") if isinstance(data.get("variety_profile"), dict) else "")),
-        "montage_style_profile": str(data.get("montage_style_profile", "") or
-                                         (data.get("variety_profile", {}).get("montage_style_profile", "") if isinstance(data.get("variety_profile"), dict) else "")),
-        "used_ambients": list(dict.fromkeys(ambients)), "used_sfx": list(dict.fromkeys(sfx)),
-        "variety_profile": dict(data.get("variety_profile", {}) or {}),
-    }
-
-
-def get_duration(path: Path) -> float | None:
-    if not path.exists():
-        return None
-    try:
-        output = subprocess.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(path),
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        ).decode("utf-8", errors="ignore").strip()
-        return float(output)
-    except Exception:
-        return None
-
-
-def get_video_resolution(path: Path) -> tuple[int | None, int | None]:
-    if not path.exists():
-        return None, None
-    try:
-        output = subprocess.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "json",
-                str(path),
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        ).decode("utf-8", errors="ignore")
-        data = json.loads(output)
-        stream = data.get("streams", [{}])[0]
-        return stream.get("width"), stream.get("height")
-    except Exception:
-        return None, None
-
-
-def is_valid_audio(path: Path) -> bool:
-    d = get_duration(path)
-    return d is not None and d > 0.1
-
-
-def is_valid_video(path: Path, min_size: int = 100_000) -> bool:
-    if not path.exists() or path.stat().st_size < min_size:
-        return False
-    width, height = get_video_resolution(path)
-    duration = get_duration(path)
-    return (
-            width is not None
-            and height is not None
-            and width >= 640
-            and height >= 360
-            and duration is not None
-            and duration > 0.1
-    )
-
-
-def is_valid_image(path: Path, min_size: int = 10_000) -> bool:
-    if not path.exists() or path.stat().st_size < min_size:
-        return False
-    try:
-        with Image.open(path) as img:
-            img.verify()
-        return True
-    except Exception:
-        return False
-
-
-PREVIEW_OUTPUT_WIDTH = 1280
-PREVIEW_OUTPUT_HEIGHT = 720
-PREVIEW_OUTPUT_SIZE = (PREVIEW_OUTPUT_WIDTH, PREVIEW_OUTPUT_HEIGHT)
-PREVIEW_OUTPUT_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-
-
-def is_preview_delivery_asset(path: Path) -> bool:
-    """Return True for preview/thumbnail image files in the final delivery folder."""
-    if not path.is_file() or path.suffix.casefold() not in PREVIEW_OUTPUT_SUFFIXES:
-        return False
-    stem = path.stem.casefold()
-    return stem.startswith(("preview", "thumb", "thumbnail"))
-
-
-def preview_image_has_delivery_size(path: Path) -> bool:
-    """Check that a delivered preview is exactly 1280x720 pixels."""
-    try:
-        with Image.open(path) as image:
-            oriented = ImageOps.exif_transpose(image)
-            return oriented.size == PREVIEW_OUTPUT_SIZE
-    except Exception:
-        return False
-
-
-def normalize_preview_image_1280x720(path: Path, apply_finishing: bool = True) -> bool:
-    """Export a clean 1280x720 RGB preview; optionally apply the thumbnail finish."""
-    temp_path: Path | None = None
-    try:
-        if not path.is_file():
-            return False
-        with Image.open(path) as source:
-            oriented = ImageOps.exif_transpose(source)
-            if "A" in oriented.getbands() or "transparency" in source.info:
-                rgba = oriented.convert("RGBA")
-                white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                rgb = Image.alpha_composite(white_bg, rgba).convert("RGB")
-            else:
-                rgb = oriented.convert("RGB")
-            if apply_finishing:
-                angle = random.choice((-1, 1)) * random.uniform(0.30, 0.55)
-                rotated = rgb.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
-                edge = random.uniform(0.016, 0.024)
-                left, top = int(rotated.width * edge), int(rotated.height * edge)
-                right, bottom = max(left + 1, int(rotated.width * (1.0 - edge))), max(top + 1, int(rotated.height * (
-                            1.0 - edge)))
-                cropped = rotated.crop((left, top, right, bottom))
-                fitted = ImageOps.fit(cropped, PREVIEW_OUTPUT_SIZE, method=Image.Resampling.LANCZOS,
-                                      centering=(0.5, 0.5))
-                pixels = np.asarray(fitted, dtype=np.float32) / 255.0
-                pixels = np.power(np.clip(pixels, 0.0, 1.0), random.uniform(0.985, 1.015)) * 255.0
-                pixels += np.random.normal(0.0, random.uniform(1.1, 1.7), pixels.shape).astype(np.float32)
-                finished = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8), mode="RGB")
-            else:
-                fitted = ImageOps.fit(rgb, PREVIEW_OUTPUT_SIZE, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-                finished = Image.fromarray(np.asarray(fitted, dtype=np.uint8), mode="RGB")
-        image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP", ".bmp": "BMP"}.get(
-            path.suffix.casefold())
-        if image_format is None:
-            log.warning("[Preview] Неподдерживаемый формат превью: %s", path)
-            return False
-        temp_path = path.with_name(f".{path.stem}.1280x720.tmp{path.suffix}")
-        options: dict[str, Any] = {}
-        if image_format == "JPEG":
-            options.update({"quality": random.randint(90, 93), "optimize": True, "progressive": True})
-        elif image_format == "PNG":
-            options.update({"optimize": True, "compress_level": 6})
-        elif image_format == "WEBP":
-            options.update({"quality": 92, "method": 6})
-        finished.save(temp_path, format=image_format, **options)
-        with Image.open(temp_path) as check:
-            check.verify()
-        with Image.open(temp_path) as check:
-            if check.size != PREVIEW_OUTPUT_SIZE or check.mode not in {"RGB", "L"}:
-                raise RuntimeError(f"неверный экспорт {check.size}/{check.mode}")
-            if check.info.get("icc_profile") or check.info.get("exif"):
-                raise RuntimeError("в экспорт попали ICC/EXIF-метаданные")
-        temp_path.replace(path)
-        log.info("✅ [Preview] Чистый экспорт %sx%s (%s): %s", PREVIEW_OUTPUT_WIDTH, PREVIEW_OUTPUT_HEIGHT,
-                 "finished" if apply_finishing else "original", path.name)
-        return True
-    except Exception as exc:
-        log.error("[Preview] Не удалось привести %s к 1280x720: %s", path, exc)
-        return False
-    finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-# Character-reference similarity checks are intentionally disabled in the pipeline.
-# Attached references guide character consistency; similarity must not block or delete
-# otherwise valid generated scene assets.
-
-
-def _looks_photorealistic_in_2d_style(image: Image.Image) -> bool:
-    """Conservative local detector for obvious photographic frames in 2D styles."""
-    try:
-        import cv2
-        rgb = np.asarray(image.convert("RGB"))
-        h, w = rgb.shape[:2]
-        scale = min(1.0, 320.0 / max(h, w))
-        if scale < 1.0:
-            rgb = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))),
-                             interpolation=cv2.INTER_AREA)
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        edges = cv2.Canny(gray, 70, 150)
-        ink_share = float(np.logical_and(gray < 65, edges > 0).mean())
-        quantized = (rgb // 32).reshape(-1, 3)
-        palette_size = int(np.unique(quantized, axis=0).shape[0])
-        microtexture = float(np.mean(np.abs(cv2.Laplacian(gray, cv2.CV_32F))))
-        # All three signals must agree; textured comics and paper grain should pass.
-        return ink_share < 0.0045 and palette_size > 420 and microtexture > 18.0
-    except Exception:
-        return False
-
-
-
-def _image_frame_edge_report(image: Image.Image) -> dict[str, Any]:
-    """Measure edge texture and long continuous vertical boundaries on a sampled RGB frame."""
-    resampling = getattr(Image, "Resampling", Image).BILINEAR
-    sample = image.convert("RGB").resize((320, 180), resampling)
-    rgb = np.asarray(sample, dtype=np.float32)
-    gray = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-    height, width = gray.shape
-
-    def region_texture(x0: int, x1: int) -> float:
-        x0 = max(0, min(width - 2, int(x0)))
-        x1 = max(x0 + 2, min(width, int(x1)))
-        patch = gray[:, x0:x1]
-        gx = np.abs(np.diff(patch, axis=1))
-        gy = np.abs(np.diff(patch, axis=0))
-        values = [float(gx.mean())] if gx.size else []
-        if gy.size:
-            values.append(float(gy.mean()))
-        return float(sum(values)) if values else 0.0
-
-    center_x0, center_x1 = int(width * 0.25), int(width * 0.75)
-    center_std = float(gray[:, center_x0:center_x1].std())
-    center_texture = region_texture(center_x0, center_x1)
-    left_std = float(gray[:, int(width * 0.10):int(width * 0.20)].std())
-    right_std = float(gray[:, int(width * 0.80):int(width * 0.90)].std())
-    left_texture = region_texture(int(width * 0.10), int(width * 0.20))
-    right_texture = region_texture(int(width * 0.80), int(width * 0.90))
-
-    def vertical_candidate(x0: int, x1: int) -> dict[str, Any] | None:
-        best = None
-        for x in range(max(2, int(x0)), min(width - 2, int(x1))):
-            delta = np.max(np.abs(rgb[:, x, :] - rgb[:, x - 1, :]), axis=1)
-            neighbour_left = np.max(np.abs(rgb[:, x - 1, :] - rgb[:, x - 2, :]), axis=1)
-            neighbour_right = np.max(np.abs(rgb[:, x + 1, :] - rgb[:, x, :]), axis=1)
-            neighbour = np.maximum(neighbour_left, neighbour_right)
-            threshold = np.maximum(14.0, neighbour * 2.0 + 5.0)
-            continuity = float(np.mean(delta >= threshold))
-            mean_delta = float(np.mean(delta))
-            neighbour_mean = float(np.mean(neighbour))
-            if continuity < 0.75 or mean_delta < 18.0 or mean_delta < neighbour_mean * 1.7 + 7.0:
-                continue
-            score = continuity * mean_delta / max(1.0, neighbour_mean + 4.0)
-            if best is None or score > best["score"]:
-                best = {
-                    "x": int(x), "fraction": float(x / width), "continuity": continuity,
-                    "mean_delta": mean_delta, "neighbour_mean": neighbour_mean, "score": score,
-                }
-        return best
-
-    left_square = vertical_candidate(width * 0.15, width * 0.27)
-    right_square = vertical_candidate(width * 0.73, width * 0.85)
-    square_pair = bool(
-        left_square and right_square
-        and abs(left_square["fraction"] + right_square["fraction"] - 1.0) <= 0.055
-    )
-    left_solid = (
-        left_std < max(7.0, center_std * 0.22)
-        and left_texture < max(1.8, center_texture * 0.22)
-    )
-    right_solid = (
-        right_std < max(7.0, center_std * 0.22)
-        and right_texture < max(1.8, center_texture * 0.22)
-    )
-    left_blurred = left_texture < max(2.4, center_texture * 0.34)
-    right_blurred = right_texture < max(2.4, center_texture * 0.34)
-
-    issues: list[str] = []
-    crop_side = None
-    crop_fraction = 0.0
-    boundary = None
-    if square_pair:
-        if left_solid and right_solid:
-            issues.extend(["solid_pillarbox", "square_frame"])
-        elif left_blurred and right_blurred and center_texture >= 3.0:
-            issues.extend(["blurred_pillarbox", "square_frame"])
-    else:
-        left_outer = vertical_candidate(width * 0.10, width * 0.26)
-        right_outer = vertical_candidate(width * 0.74, width * 0.92)
-        candidates = []
-        if left_outer:
-            outside_texture = region_texture(0, left_outer["x"])
-            if outside_texture < max(3.0, center_texture * 0.58):
-                candidates.append(("left", left_outer, outside_texture))
-        if right_outer:
-            outside_texture = region_texture(right_outer["x"] + 1, width)
-            if outside_texture < max(3.0, center_texture * 0.58):
-                candidates.append(("right", right_outer, outside_texture))
-        if candidates:
-            side, candidate, _ = max(candidates, key=lambda row: row[1]["score"])
-            boundary = candidate["x"]
-            strip_fraction = candidate["fraction"] if side == "left" else 1.0 - candidate["fraction"]
-            issues.append("side_seam_" + side)
-            if 0.0 < strip_fraction <= 0.14:
-                crop_side, crop_fraction = side, strip_fraction
-
-    return {
-        "issues": issues, "square_pair": square_pair,
-        "left_boundary": left_square, "right_boundary": right_square,
-        "center_texture": center_texture, "left_texture": left_texture, "right_texture": right_texture,
-        "crop_side": crop_side, "crop_fraction": crop_fraction, "boundary_x": boundary,
-    }
-
-
-def _only_side_seam_issues(issues: list[str]) -> bool:
-    return bool(issues) and all(item in {"side_seam_left", "side_seam_right"} for item in issues)
-
-
-def repair_image_side_seam(path: Path) -> dict[str, Any] | None:
-    """Crop one narrow foreign edge strip and restore clean 16:9 without stretching."""
-    path = Path(path)
-    if not path.is_file():
-        return None
-    temp_path = path.with_name(path.stem + ".imageqa_crop.tmp" + path.suffix)
-    try:
-        with Image.open(path) as original:
-            image = original.convert("RGB")
-            width, height = image.size
-            report = _image_frame_edge_report(image)
-            side = report.get("crop_side")
-            fraction = float(report.get("crop_fraction", 0.0) or 0.0)
-            if side not in {"left", "right"} or not 0.0 < fraction <= 0.14:
-                return None
-            strip_pixels = max(1, int(round(width * fraction)))
-            image = (
-                image.crop((0, 0, width - strip_pixels, height))
-                if side == "right" else image.crop((strip_pixels, 0, width, height))
-            )
-            clean_width, clean_height = image.size
-            ratio = clean_width / max(1, clean_height)
-            target_ratio = 16.0 / 9.0
-            if ratio > target_ratio:
-                fitted_width = max(1, int(round(clean_height * target_ratio)))
-                x0 = max(0, (clean_width - fitted_width) // 2)
-                image = image.crop((x0, 0, x0 + fitted_width, clean_height))
-            elif ratio < target_ratio:
-                fitted_height = max(1, int(round(clean_width / target_ratio)))
-                y0 = max(0, (clean_height - fitted_height) // 2)
-                image = image.crop((0, y0, clean_width, y0 + fitted_height))
-            target_width = max(1920, width)
-            target_height = int(round(target_width * 9.0 / 16.0))
-            lanczos = getattr(Image, "Resampling", Image).LANCZOS
-            image = image.resize((target_width, target_height), lanczos)
-            suffix = path.suffix.casefold()
-            if suffix in {".jpg", ".jpeg"}:
-                image.save(temp_path, format="JPEG", quality=96, subsampling=0, optimize=True)
-            elif suffix == ".webp":
-                image.save(temp_path, format="WEBP", quality=96, method=6)
-            else:
-                image.save(temp_path, format="PNG", optimize=True)
-        if not temp_path.is_file() or temp_path.stat().st_size <= 64:
-            temp_path.unlink(missing_ok=True)
-            return None
-        os.replace(temp_path, path)
-        return {
-            "side": side, "removed_percent": round(fraction * 100.0, 2),
-            "output_size": (target_width, target_height), "boundary_x": report.get("boundary_x"),
-        }
-    except Exception as exc:
-        temp_path.unlink(missing_ok=True)
-        log.warning("[Image QA] Не удалось безопасно обрезать боковой шов %s: %s", path.name, exc)
-        return None
-
-
-def image_quality_issues(path: Path, visual_style_id: str | None = None) -> list[str]:
-    """Detect incomplete 16:9 frames, solid/blurred pillarboxes, square inserts and side seams."""
-    if not path.exists():
-        return ["файл изображения отсутствует"]
-    try:
-        with Image.open(path) as original:
-            image = original.convert("RGB")
-            width, height = image.size
-            issues: list[str] = []
-            ratio = width / max(1, height)
-            if ratio < 1.68 or ratio > 1.88:
-                issues.append(f"неширокий формат холста {ratio:.2f}:1")
-            frame_report = _image_frame_edge_report(image)
-            issues.extend(frame_report["issues"])
-            if frame_report["issues"]:
-                log.warning(
-                    "[Image QA] %s frame verdict=%s | square_pair=%s | boundaries=%s/%s | "
-                    "texture center/left/right=%.2f/%.2f/%.2f | crop=%s %.2f%%",
-                    path.name, ",".join(frame_report["issues"]), frame_report["square_pair"],
-                    frame_report["left_boundary"], frame_report["right_boundary"],
-                    float(frame_report["center_texture"]), float(frame_report["left_texture"]),
-                    float(frame_report["right_texture"]), frame_report["crop_side"],
-                    float(frame_report["crop_fraction"]) * 100.0,
-                )
-
-            resampling = getattr(Image, "Resampling", Image).BILINEAR
-            sample = image.resize((128, 72), resampling)
-            pixels = sample.load()
-
-            def band_stats(x0: int, y0: int, x1: int, y1: int) -> tuple[float, float, float]:
-                luminance = []
-                near_black = 0
-                count = 0
-                for yy in range(y0, y1):
-                    for xx in range(x0, x1):
-                        r, g, b = pixels[xx, yy]
-                        lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                        luminance.append(lum)
-                        if max(r, g, b) <= 18:
-                            near_black += 1
-                        count += 1
-                if not count:
-                    return 255.0, 255.0, 0.0
-                mean = sum(luminance) / count
-                variance = sum((v - mean) ** 2 for v in luminance) / count
-                return mean, variance ** 0.5, near_black / count
-
-            edge_w = 13
-            left = band_stats(0, 0, edge_w, 72)
-            right = band_stats(128 - edge_w, 0, 128, 72)
-            if (
-                left[0] < 10 and left[1] < 8 and left[2] > 0.97
-                and right[0] < 10 and right[1] < 8 and right[2] > 0.97
-                and "solid_pillarbox" not in issues
-            ):
-                issues.append("широкие чёрные полосы/рамка по бокам")
-
-            hsv = sample.crop((18, 4, 110, 68)).convert("HSV")
-            sats = np.asarray(hsv, dtype=np.uint8)[..., 1].reshape(-1)
-            mean_sat = float(sats.mean()) if sats.size else 0.0
-            colorful_share = float((sats >= 30).mean()) if sats.size else 0.0
-            if mean_sat < 18 and colorful_share < 0.08:
-                issues.append("изображение выглядит чёрно-белым/монохромным")
-            style_key = str(visual_style_id or "").strip().casefold()
-            if style_key in {"cartoon_2d", "comic_explainer"} and _looks_photorealistic_in_2d_style(image):
-                issues.append("похоже на фотореализм вместо 2D-иллюстрации")
-            return list(dict.fromkeys(issues))
-    except Exception as exc:
-        log.warning("[Image QA] Не удалось проверить %s: %s", path.name, exc)
-        return []
 
 
 def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = None) -> str:
-    """Append image-format constraints while preserving the appended safety rules."""
+    """Append one concise style, frame and readable-text block while preserving safety rules."""
     marker = "\n\nMANDATORY FINAL IMAGE FORMAT"
     safety_suffix = ""
     safety_pos = prompt.find(YOUTUBE_CONTENT_SAFETY_MARKER)
@@ -2621,13 +1603,78 @@ def make_full_color_edge_to_edge_prompt(prompt: str, issues: list[str] | None = 
         safety_suffix = prompt[safety_pos:].strip()
     base_prompt = prompt.split(marker, 1)[0].rstrip()
     reason = "; ".join(issues or [])
-    correction = style_format_requirements() + "\n- " + FULL_BLEED_FRAME_RULES
+    frame_rule = (
+        COMPACT_IMAGE_GRID_FRAME_RULES
+        if "[FLOW IMAGE GRID 2X2]" in base_prompt
+        else COMPACT_IMAGE_FRAME_RULES
+    )
+    correction = (
+        style_format_requirements()
+        + "\n- " + frame_rule
+        + "\n- " + COMPACT_IMAGE_TEXT_RULES
+    )
     if reason:
         correction += f"\n\nCorrect the previous quality issue(s): {reason}."
     result = f"{base_prompt}\n\n{correction}"
     if safety_suffix:
         result += f"\n\n{safety_suffix}"
     return result
+
+
+def compact_flow_image_prompt(prompt: str) -> str:
+    """Normalize current and checkpoint-restored still prompts to one compact final rule block."""
+    base = str(prompt or "").strip()
+    marker = re.search(r"(?im)^\s*MANDATORY FINAL IMAGE FORMAT\b", base)
+    if marker:
+        safe_markers = (
+            YOUTUBE_CONTENT_SAFETY_MARKER,
+            SETTING_TEXT_LANGUAGE_MARKER,
+            STORY_LITERAL_VISUAL_RULE_MARKER,
+            LOCATION_PROMPT_LOCK_MARKER,
+            "SETTING ERA LOCK:",
+            "SHOT FRAMING —",
+            FLOW_IMAGE_REFERENCE_PRIORITY_MARKER,
+            FLOW_REFERENCE_ANTI_CLONE_MARKER,
+            "MINOR FULL-CLOTHING REQUIREMENT",
+            "PROTAGONIST EXCLUSION",
+        )
+        following = [
+            position for safe_marker in safe_markers
+            if (position := base.find(safe_marker, marker.end())) >= 0
+        ]
+        if following:
+            next_position = min(following)
+            base = (base[:marker.start()].rstrip() + "\n\n" + base[next_position:].lstrip()).strip()
+        else:
+            base = base[:marker.start()].rstrip()
+
+    # Remove legacy repeated blocks, previous compact blocks and stale style locks.
+    for repeated in (
+        FULL_BLEED_FRAME_RULES,
+        NO_GAME_UI_PROMPT_RULE,
+        COMPACT_NO_GAME_UI_PROMPT_RULE,
+        COMPACT_IMAGE_FRAME_RULES,
+        COMPACT_IMAGE_GRID_FRAME_RULES,
+        COMPACT_IMAGE_TEXT_RULES,
+    ):
+        base = base.replace(repeated, " ")
+    base = re.sub(
+        rf"\s*{re.escape(FLOW_FINAL_STYLE_LOCK_START)}.*?{re.escape(FLOW_FINAL_STYLE_LOCK_END)}\s*",
+        "\n\n", base, flags=re.IGNORECASE | re.DOTALL,
+    )
+    base = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", base).strip()
+
+    frame_rule = (
+        COMPACT_IMAGE_GRID_FRAME_RULES
+        if "[FLOW IMAGE GRID 2X2]" in base
+        else COMPACT_IMAGE_FRAME_RULES
+    )
+    canonical = (
+        style_format_requirements()
+        + "\n- " + frame_rule
+        + "\n- " + COMPACT_IMAGE_TEXT_RULES
+    )
+    return (base + "\n\n" + canonical).strip() if base else canonical
 
 
 YOUTUBE_CONTENT_SAFETY_MARKER = "YOUTUBE CONTENT SAFETY CONSTRAINTS"
