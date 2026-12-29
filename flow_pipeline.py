@@ -9322,15 +9322,19 @@ def scene_shot_framing_instruction(plan_entry: str = "", *texts: str) -> str:
 
 def apply_scene_shot_framing_prompt(
         prompt: str, plan_entry: str, *, reference_attached: bool = False,
+        compact: bool = False,
 ) -> str:
     base = str(prompt or "").strip()
     instruction = scene_shot_framing_instruction(plan_entry)
     if reference_attached:
-        instruction += (
-            "\nREFERENCE IDENTITY-ONLY: Match ONLY the character's facial identity and wardrobe from the reference image; "
-            "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
-            "natural candid posture and gaze directed into the scene, never into the lens."
-        )
+        if compact:
+            instruction += "\n" + FLOW_IMAGE_REFERENCE_PRIORITY_RULE
+        else:
+            instruction += (
+                "\nREFERENCE IDENTITY-ONLY: Match ONLY the character's facial identity and wardrobe from the reference image; "
+                "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
+                "natural candid posture and gaze directed into the scene, never into the lens."
+            )
     if instruction.casefold() in base.casefold():
         return base
     return (base + "\n\n" + instruction).strip() if base else instruction
@@ -10079,18 +10083,20 @@ def generate_image_prompt(
     empty_character_bible = not bool(main_characters)
     empty_bible_rule = EMPTY_CHARACTER_BIBLE_NO_HOST_RULE if empty_character_bible else ""
     prompt = f"""
-ROUTINE VISUAL PROMPT TASK — per-scene visual prompt / Prompt Prefetch. Use the fast lightweight model route; do not perform story analysis or character-bible planning.
-You are a visual artist writing ONE Google Flow image prompt in this selected style: {visual_style_description("image")}.
-Create one coherent image for the CURRENT STORY SEGMENT.
-NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage, or multi-panel compositions — always describe one single continuous unified camera frame.
+ROUTINE VISUAL PROMPT TASK — write ONE concise Google Flow still-image prompt for the CURRENT STORY SEGMENT.
+Selected visual medium: {visual_style_description("image")}.
+Return only a positive scene description of 35–60 words: exact subject(s), current physical action,
+important objects, setting/era, atmosphere/light and requested shot framing.
+Do NOT repeat global technical rules (16:9, borders, panels, HUD, logos, watermarks or general text restrictions);
+the pipeline adds those once after this scene description.
 
-GLOBAL CHARACTER CONTINUITY:
+CANONICAL CHARACTERS:
 {chars}
 {empty_bible_rule}
 
-SETTING:
+PROJECT WORLD:
 {json.dumps(general_context, ensure_ascii=False)}
-SETTING ERA LOCK:
+SETTING ERA:
 {setting_era_lock or build_setting_era_lock(general_context, segment_text)}
 {SETTING_ERA_PROMPT_RULES}
 {SUBJECT_GROUNDING_CONTINUITY_RULES}
@@ -10098,46 +10104,25 @@ SETTING ERA LOCK:
 SHOT PLAN:
 {plan_entry}
 
-TEXT BEFORE:
+CONTINUITY BEFORE (identity/state only; never borrow its event):
 {ctx_before[:700]}
 
-CURRENT SEGMENT:
+CURRENT STORY SEGMENT — this alone determines the visible beat:
 {segment_text[:1200]}
 
-TEXT AFTER:
+CONTINUITY AFTER (identity/state only; never anticipate its event):
 {ctx_after[:700]}
 
-RULES:
-{visual_style_rules("image")}
-{universal_visual_guardrails(target_lang, _scene_cast_mode(plan_entry))}
-- Clear focal subject, richly readable colours, detailed surfaces, believable anatomy and stable composition.
-- LITERAL TEXT STATE: preserve negation, emptiness, absence, quantity and condition exactly. An empty, bare, withered or fallen-off object must remain empty/bare/withered; never beautify it into a full, healthy or abundant version. Preserve exact animal species and every unique marking from the current text and continuity bible; never substitute a donkey/mule for a horse or lose a white blaze between shots.
-- TIME-OF-DAY LOCK: obey the current fragment stated time and light. If it is night/dark, use genuinely dim night lighting only; never introduce daylight, bright windows or a daytime sky.
-- NATURAL FACE SHADOW: under normal/daylight illumination, retain realistic facial contours and natural shadow detail; never replace a face with a flat solid-black oval or #000000 mask. Genuine dark silhouettes remain allowed when darkness or deliberate backlighting is part of the scene.
-- ANTI-METAPHOR / REAL SUBJECT LOCK: poetic comparisons are narrative description, not literal prop instructions. Resolve “thin as a thread”, “like a beast”, “like a bird on a bone”, “like a bird of prey”, “like a predator”, “like a shadow creature”, “как хищная птица”, “как зверь” and “словно ворон” only as lighting, natural shadows, expression, posture or atmosphere. Never create the comparison animal as a literal animal, animal silhouette, projected shadow, wall mural, drawing, painting, stencil, emblem, carving, decoration or symbol unless the narration explicitly states it exists.
-- FACE-SHADOW FAILURE PREVENTION: a hat brim or hood may create a soft natural half-shadow, but keep the eye sockets, nose, cheeks, mouth, jaw and chin readable with reflected ambient detail. No featureless black oval, opaque black patch, pitch-black face fill or black void unless the story explicitly requires the face to be wholly concealed.
-- ENVIRONMENT LOCK: derive surfaces, infrastructure, architecture, transport and technology strictly from general_context and the current narration. Avoid anachronisms only when the stated period/location requires it; do not impose historical restrictions on modern settings.
-- FLASHBACK WORLD LOCK: when SHOT PLAN contains LOCATION_SCOPE=FLASHBACK, preserve the story country/region, historical era, architectural language, material palette and visual style from SETTING / SETTING ERA / LOCATION BIBLE, but depict the earlier state and the actual past event named in CURRENT SEGMENT. Do not force the present-day empty, ruined or abandoned room condition onto the flashback; show narrated animals, yard, garden, people or activity in that same story world, not a generic unrelated stock location.
-- AGE/BUILD LOCK: state the canonical numeric age/range and age-appropriate body proportions in the prompt; a child must retain narrow childlike shoulders and a youthful face, never resemble a young adult.
-- Keep identity identical to the canonical character bible: face, skin tone/coat, hair/mane, eyes, age, build, and permanent markings are locked. Treat base wardrobe/equipment as canonical and preserve its exact clothing, colours, layers and accessories; change it only when the CURRENT narration explicitly describes a wardrobe/equipment change. Keep clothing stable across shots in the same event and do not vary it arbitrarily.
-- Children/minors and pregnant adult women may appear when the current story beat genuinely requires them. Preserve each child's exact story age; never age them up or down. Show children fully clothed in peaceful, ordinary, physically safe scenes, with a responsible caregiver for babies/very young children. Pregnant characters must be clearly adult, fully clothed, respectfully depicted, and not shown in labour, childbirth, medical complications, or distress. Any frame with a child or pregnant adult must contain no weapon of any kind anywhere in frame, no blood, wound, injury, threat, attack, violent aftermath, or hazardous activity.
-- For every CAST=PROTAGONIST or CAST=BOTH frame, attach and obey the canonical protagonist etalon/reference image; do not omit it on early main scenes.
-- CAST MARKER IS BINDING: {plan_entry.split('|', 1)[0].strip() if '|' in plan_entry else 'CAST=UNSPECIFIED'}. If CAST=NONE and CROWD_BG=true, show only anonymous distant silhouettes / people seen from behind / softly defocused background figures when the narration describes a group; never show identifiable main-character faces or attach their etalons. If CAST=NONE and CROWD_BG=false, show no human figures, bystanders, hands, silhouettes or reflections; use an exterior establishing view or a narration-grounded macro/object detail rather than an empty interior. Animals, machines, vehicles, natural elements and objects remain allowed when relevant. If CAST=SUPPORTING, show only the relevant secondary character(s) and do not show the protagonist. If CAST=PROTAGONIST, show the etalon-backed protagonist only because the storyboard determined that this beat needs them. If CAST=BOTH, show the protagonist and the specifically relevant secondary person as separate people.
-- MAIN ACTION LOCK: depict the principal physical action and its visible consequence in this exact CURRENT SEGMENT. Choose what the character is actually doing or what has just changed, not a static pose with an incidental object mentioned in passing. Example: if the narration says the hero put a paper in a pocket and then looked down the slope, show the hero looking down the slope; do not show them reading the paper. TEXT BEFORE/AFTER are continuity context only and must not override this action.
-- First-person narration does NOT automatically put the narrator on screen. Text before/after is continuity context and must not replace the current beat. If the CURRENT SEGMENT describes dialogue, an exchange between people, a person entering/opening/handing/looking/reacting, or another concrete person-led action, show the relevant person(s) and action even if the broader topic is money, debt, work, or reflection. Prefer object/environment/POV scenes only when the current beat has no meaningful person-led action or dialogue.
-- If a character is allowed by the CAST marker, name that character explicitly and obey their canonical identity; do not add other characters casually.
-- Never depict deliberate harm to animals, visible animal suffering, severe emaciation, blood, open wounds, graphic injury, or a dead animal. If the narration mentions harm or illness, depict a calm recovery/care context, an uninjured animal in a safe setting, relevant objects, or neutral environment instead.
-- Clear focal subject, stable and balanced widescreen composition.
-- The image must fill a landscape 16:9 canvas edge to edge.
-- Strictly a single STILL image: DO NOT describe motion, seconds, or camera movement.
-- Absolutely no monochrome, grayscale, black-and-white, sepia, blue-tinted monochrome or desaturated film look.
-- Absolutely no black side bars, black top/bottom bars, borders, frames, film strips, sprocket holes, camera UI, timestamps, subtitles, or graphic text overlays.
-- Do not invent writing on signs, notices, labels, papers, books, screens or equipment. Readable physical text is allowed only when the CURRENT narration literally quotes the exact short inscription of 1–2 words; reproduce only those exact words in the country-specific writing language established by SETTING. Otherwise show blank surfaces or non-text visual marks.
-- Every screen, monitor, radar, chart, instrument, clock, timer, scoreboard and document must remain free of letters, pseudo-words, captions and fake digits by default. The only exception is the exact 1–2-word inscription literally quoted in the CURRENT narration; never label a diagram or interface. Use clean graphic lines, abstract glow or unlabeled scales.
-- Do not add artificial film grain, vignette, borders, or faux archival treatment unless demanded by the selected style.
-- Do not switch visual styles within the project; follow the selected style consistently.
+SCENE PRIORITIES:
+- Depict the real subject, concrete action and visible consequence in CURRENT STORY SEGMENT; do not substitute a theme, static portrait or unrelated scenery.
+- CAST is binding: NONE means zero people unless CROWD_BG explicitly requires anonymous distant crowd; SUPPORTING excludes protagonist; PROTAGONIST shows only protagonist; BOTH shows only the assigned story roles.
+- Preserve exact quantity, species, negation, emptiness, condition and identifying marks. Do not beautify, replace or add/remove story facts.
+- Keep the project's region, period, architecture, materials and technology coherent; obey the current segment's time of day and lighting.
+- Interpret metaphors as description of the real subject's expression, posture, light or atmosphere; never materialize the comparison as another animal/object.
+- Preserve canonical character identity and default wardrobe. When a protagonist reference is attached, reference #1 is authoritative; change clothing only when CURRENT STORY SEGMENT explicitly describes the change.
+- Include readable physical text only when the current narration requires an exact short inscription; use the setting's language ({visual_language}).
 
-Return ONLY the final image prompt, 40-75 words.
+Return ONLY the final scene description, 35–60 words. No headings or explanations.
 """.strip()
 
     res = call_text_api(prompt)
@@ -10146,8 +10131,8 @@ Return ONLY the final image prompt, 40-75 words.
     else:
         base_prompt = (
             f"{visual_style_description('image').capitalize()} of {segment_text[:350]}, "
-            f"{plan_entry}. Rich readable colours, clear focal subject, "
-            f"edge-to-edge 16:9 composition, no frames or monochrome treatment."
+            f"{plan_entry}. Show the exact current action, story-accurate subjects and setting, "
+            f"with one clear focal subject and believable details."
         )
     base_prompt = _sanitize_empty_bible_generated_prompt(
         base_prompt, segment_text, "image", empty_character_bible,
@@ -10163,8 +10148,8 @@ Return ONLY the final image prompt, 40-75 words.
         general_context, _scene_cast_mode(plan_entry), target_lang,
         reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "BOTH"},
         crowd_bg=scene_crowd_bg(plan_entry, segment_text),
+        compact=True,
     )
-    base_prompt += "\n\n" + FULL_BLEED_FRAME_RULES
     base_prompt = apply_setting_era_prompt_lock(
         base_prompt, setting_era_lock or build_setting_era_lock(general_context, segment_text)
     )
@@ -10185,6 +10170,7 @@ Return ONLY the final image prompt, 40-75 words.
     final_prompt = apply_scene_shot_framing_prompt(
         final_prompt, plan_entry,
         reference_attached=_scene_cast_mode(plan_entry) in {"PROTAGONIST", "SUPPORTING", "BOTH"},
+        compact=True,
     )
     return apply_minor_full_clothing_guard(final_prompt, main_characters)
 
