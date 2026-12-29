@@ -1445,7 +1445,7 @@ def enforce_no_game_ui_prompt(prompt: str, media_kind: str = "image") -> str:
     base = str(prompt or "").strip()
     if media_kind == "image":
         base = base.replace(NO_GAME_UI_PROMPT_RULE, " ").replace(COMPACT_NO_GAME_UI_PROMPT_RULE, " ")
-        base = re.sub(r"\s+", " ", base).strip()
+        base = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", base).strip()
         return (base + "\n\n" + COMPACT_NO_GAME_UI_PROMPT_RULE).strip() if base else COMPACT_NO_GAME_UI_PROMPT_RULE
     if NO_GAME_UI_PROMPT_RULE.casefold() in base.casefold():
         return base
