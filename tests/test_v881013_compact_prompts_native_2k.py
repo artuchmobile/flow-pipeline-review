@@ -179,7 +179,7 @@ def test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_t
     context = ast.get_source_segment(SOURCE, _top_function("contextual_visual_integrity_rules"))
     submit = ast.get_source_segment(SOURCE, _method("_generate_ready_tile_with_retry"))
     assert "compact=True" in builder
-    assert "base_prompt += \"\\n\\n\" + FULL_BLEED_FRAME_RULES" not in builder
+    assert "base_prompt += \"\n\n\" + FULL_BLEED_FRAME_RULES" not in builder
     assert "if compact:" in context
     assert "FLOW_IMAGE_REFERENCE_PRIORITY_RULE" in context
     assert "compact_flow_image_prompt(prompt)" in submit
@@ -232,7 +232,7 @@ def test_gemini_secret_file_helper_is_present_and_reads_lines():
     namespace = _exec_functions(("read_secret_lines",), {"Path": Path})
     with tempfile.TemporaryDirectory() as temp_dir:
         secret_file = Path(temp_dir) / "gemini_keys.txt"
-        secret_file.write_text("# comment\\n  key-one  \\n\\nkey-two\\n", encoding="utf-8")
+        secret_file.write_text("# comment\n  key-one  \n\nkey-two\n", encoding="utf-8")
         assert namespace["read_secret_lines"](secret_file) == ["key-one", "key-two"]
         assert namespace["read_secret_lines"](Path(temp_dir) / "missing.txt") == []
 
