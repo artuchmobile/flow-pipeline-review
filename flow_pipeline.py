@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-28-V88.10.10-ADGUARD-ROTATION-GUARD"
+PIPELINE_VERSION = "2026-12-29-V88.10.11-ADGUARD-ROTATION-PARALLEL-QUOTA-ROLLOVER"
 ENABLE_IMAGE_GRID_2X2 = True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
@@ -13909,7 +13909,18 @@ class FlowAccountManager:
             return released
 
     def worker_has_selectable_profile(self, kind: str, include_other_worker_leases: bool = False) -> bool:
+        """
+        Return whether a worker can use a profile now, or can safely trigger a media-round rollover.
+
+        The parallel pool must not retire all workers merely because every currently
+        eligible profile reached this media type's per-round quota. choose_profile()
+        owns the serialized rollover and checks outstanding worker leases before it
+        closes/reopens Chrome profiles. QUOTA_LIMIT, suspicious, disabled and cooling
+        profiles are deliberately excluded from the rollover candidate set.
+        """
         now = time.time()
+        round_eligible: list[dict[str, Any]] = []
+        all_round_eligible_exhausted = True
         with self.parallel_state_lock:
             for profile in self.profiles:
                 state = self.states[profile["name"]]
@@ -13917,11 +13928,21 @@ class FlowAccountManager:
                     continue
                 if state.paused_until > now:
                     continue
+
+                round_eligible.append(profile)
                 if self.media_quota_reached(profile["name"], kind):
                     continue
+
+                all_round_eligible_exhausted = False
                 if include_other_worker_leases or self._profile_lease_available(profile):
                     return True
-        return False
+
+        # Let the worker reach choose_profile() when the only blocker is exhaustion
+        # of the current media round. That method serializes the rollover, waits out
+        # leases held by other workers, resets only this media quota, and then leases
+        # the next profile. Without this signal the pool shuts down and strands all
+        # queued jobs in sequential fallback before choose_profile() can roll over.
+        return bool(round_eligible) and all_round_eligible_exhausted
 
     def _invalidate_chrome_snapshot_cache(self) -> None:
         self._chrome_snapshot_cache_at = 0.0
