@@ -1,13 +1,15 @@
-name: V88.10.11 Parallel Flow quota rollover
+name: V88.10.12 Flow simple-cookie probe and quota rollover
 on:
   push:
     branches:
       - chatgpt/v88-10-10-parallel-quota-rollover-2026-12-29
+      - chatgpt/v88-10-12-simple-cookie-probe-2026-12-29
   pull_request:
     paths:
       - flow_pipeline.py
       - adguard_rotation_worker.py
       - tests/test_parallel_quota_rollover_regressions.py
+      - tests/test_flow_simple_cookie_probe_regressions.py
       - tests/test_v88109_vpn_rotation_regressions.py
       - .github/workflows/v88-10-parallel-quota-rollover.yml
 jobs:
@@ -24,6 +26,9 @@ jobs:
       - name: Run parallel quota rollover regressions
         run: |
           python tests/test_parallel_quota_rollover_regressions.py
+      - name: Run Flow simple-cookie probe regressions
+        run: |
+          python tests/test_flow_simple_cookie_probe_regressions.py
       - name: Run AdGuard worker regressions
         run: |
           python tests/test_v88109_vpn_rotation_regressions.py
