@@ -3,8 +3,10 @@ on:
   push:
     branches:
       - chatgpt/floating-intro-veo-inserts-stage3-2026-11-27
+      - chatgpt/v88-latest-33865-flow-recovery-2026-12-23
     paths:
       - flow_pipeline.py
+      - adguard_rotator.py
       - tests/test_v87_2_regressions.py
       - tests/test_v875_regressions.py
       - tests/test_v876_regressions.py
@@ -34,7 +36,7 @@ jobs:
           python -m pip install --disable-pip-version-check pytest pillow numpy psutil requests
       - name: Compile pipeline and tests; validate symbol table
         run: |
-          python -m py_compile flow_pipeline.py tests/test_v882_story_and_ctr_regressions.py tests/test_v883_channel_memory_regressions.py tests/test_v8831_subtitles_regressions.py
+          python -m py_compile flow_pipeline.py adguard_rotator.py tests/test_v882_story_and_ctr_regressions.py tests/test_v883_channel_memory_regressions.py tests/test_v8831_subtitles_regressions.py
           python - <<'PY'
           import pathlib
           import symtable

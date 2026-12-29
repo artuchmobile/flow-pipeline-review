@@ -61,6 +61,9 @@ FUNCTIONS = {
     "_strip_prompt_boilerplate",
     "_mask_negative_human_phrases",
     "_find_positive_living_match",
+    "_scene_plan_marker_value",
+    "normalize_shot_framing",
+    "scene_shot_framing",
 }
 ASSIGNMENTS = {
     "_EMPTY_BIBLE_HOST_MARKER_PATTERN",
@@ -71,6 +74,8 @@ ASSIGNMENTS = {
     "_AUDIENCE_META_NARRATION_PATTERN",
     "_DANGLING_FILENAME_WORDS",
     "FLOW_VIDEO_REFERENCE_IDENTITY_ONLY_MARKER",
+    "SHOT_FRAMING_INSTRUCTIONS",
+    "SHOT_FRAMING_VALUES",
 }
 
 
@@ -115,6 +120,9 @@ def load_helpers():
         "visual_style_description": lambda *args, **kwargs: "",
         "visual_style_rules": lambda *args, **kwargs: "",
         "normalize_visual_style": lambda value: "realistic",
+        # The isolated intro-mastering helper now reads the task-local style
+        # through this accessor; tests keep a deterministic realistic default.
+        "_current_visual_style_id": lambda: "realistic",
         "FPS": 30,
         "FLOW_CLIP_SECONDS": 8.0,
         "ENABLE_DYNAMIC_HOOK_PACING": True,
@@ -366,13 +374,17 @@ def test_midas_animal_negation_and_positive_animals(ns):
 
 
 def test_four_quic_switches_and_image_budget(ns):
+    # QUIC recovery deliberately alternates only Disabled/Default. Legacy
+    # --enable-quic is normalized to Default before the next recovery round.
     assert ns["_flow_quic_modes_after_current"]("default") == (
-        "disabled", "enabled", "default", "disabled"
+        "disabled", "default", "disabled", "default"
     )
     assert ns["_flow_quic_modes_after_current"]("disabled") == (
-        "enabled", "default", "disabled", "enabled"
+        "default", "disabled", "default", "disabled"
     )
-    assert len(ns["_flow_quic_modes_after_current"]("enabled")) == 4
+    assert ns["_flow_quic_modes_after_current"]("enabled") == (
+        "disabled", "default", "disabled", "default"
+    )
 
     base_image_budget = 8
     total_budget = base_image_budget + ns["FLOW_QUIC_TOGGLE_MAX_ATTEMPTS"]
@@ -512,25 +524,29 @@ def test_hook_pacing_default_and_opt_in_mastering(ns, temp_dir):
 
 def test_quic_cli_flags_and_logs(ns):
     expected = {
-        "disabled": (("--disable-quic",), " (--disable-quic)"),
-        "enabled": (("--enable-quic",), " (--enable-quic)"),
-        "default": ((), " (Default; без override)"),
+        "disabled": (("--disable-quic",), " (chrome://flags/#enable-quic = Disabled)"),
+        "enabled": (("--enable-quic",), " (chrome://flags/#enable-quic = Enabled)"),
+        "default": ((), " (chrome://flags/#enable-quic = Default)"),
     }
     for mode, (argv, log_suffix) in expected.items():
         assert ns["_chrome_quic_mode_arguments"](mode) == argv
         assert ns["_chrome_quic_mode_log_suffix"](mode) == log_suffix
+    # Recovery itself uses only the manually verified Disabled/Default pair.
     modes = ns["_flow_quic_modes_after_current"]("default")
-    assert modes == ("disabled", "enabled", "default", "disabled")
+    assert modes == ("disabled", "default", "disabled", "default")
     actual_flags = [ns["_chrome_quic_mode_arguments"](mode) for mode in modes]
-    assert actual_flags == [("--disable-quic",), ("--enable-quic",), (), ("--disable-quic",)]
-    assert 'cmd.extend(_chrome_quic_mode_arguments(quic_mode))' in SOURCE
+    assert actual_flags == [("--disable-quic",), (), ("--disable-quic",), ()]
+    # Current Chrome recovery writes chrome://flags/#enable-quic into the
+    # profile Local State; it deliberately avoids command-line switches that
+    # would override the persisted UI flag selection.
+    assert "set_chrome_quic_flag_mode(user_data_dir, quic_mode)" in SOURCE
+    assert "which would mask the UI flag's real value" in SOURCE
     assert '_chrome_quic_mode_log_suffix(quic_mode)' in SOURCE
-    assert '--enable-quic' in ns["_chrome_quic_mode_log_suffix"]("enabled")
+    assert "chrome://flags/#enable-quic = Enabled" in ns["_chrome_quic_mode_log_suffix"]("enabled")
     assert re.search(
-        r"FLOW_QUIC_RECOVERY_MODES\s*=\s*\(\s*['\"]disabled['\"]\s*,\s*['\"]enabled['\"]\s*,\s*['\"]default['\"]\s*,\s*['\"]disabled['\"]",
+        r"FLOW_QUIC_RECOVERY_MODES\s*=\s*\(\s*['\"]disabled['\"]\s*,\s*['\"]default['\"]",
         SOURCE,
     )
-
 
 def test_video_reference_prompt_and_audience_meta_cast(ns):
     prompt = ns["enforce_flow_video_reference_identity_prompt"](
@@ -539,10 +555,9 @@ def test_video_reference_prompt_and_audience_meta_cast(ns):
     )
     lowered = prompt.casefold()
     for phrase in (
-        "solely", "facial identity", "exact canonical clothing", "frontal portrait pose",
-        "wall/background", "direct look into the camera", "three-quarter view",
-        "side profile", "over-the-shoulder view", "medium/wide shot",
-        "naturally performing the concrete action", "never look into the camera",
+        "solely", "facial identity", "exact canonical clothing", "frontal centered passport pose",
+        "static wall/background", "direct eye contact", "medium three-quarter view",
+        "performing the concrete action", "never into the lens",
     ):
         assert phrase in lowered, (phrase, prompt)
     assert prompt.count("VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY") == 1
@@ -763,7 +778,8 @@ def test_v874_prompt_sanitizer_midas_and_gemini(ns):
         assert forbidden not in lowered, (forbidden, cleaned)
     assert "one single continuous unified camera frame" in lowered
     assert "[Prompt Sanitizer]" in SOURCE
-    assert "_sanitize_flow_prompt_composition(prompt)" in SOURCE
+    assert "prompt = _sanitize_flow_prompt_composition(" in SOURCE
+    assert "allow_grid=(kind == \"image\" and FLOW_IMAGE_GRID_2X2_MARKER in str(prompt or \"\"))" in SOURCE
     assert "NEVER propose split-screen, side-by-side comparison, diptych, triptych, collage" in SOURCE
 
     none_prompt = "CAST=NONE | soil surface and subsurface ant tunnels\nNO FACE\nSURFACE\nNEGATIVE PROMPT: no people, no faces"

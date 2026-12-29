@@ -292,7 +292,8 @@ def test_unique_preview_reference_filename_and_cleanup():
         captured = {}
 
         async def fake_generate_flow_with_failover(
-                manager, playwright, task_type, prompt, output_path, reference_images=None,
+                manager, playwright, task_type, prompt, output_path,
+                reference_images=None, preferred_account=None, pin_profile=False,
         ):
             assert task_type == "image"
             assert reference_images and reference_images[0].name.startswith("PREVIEW_REF_")
