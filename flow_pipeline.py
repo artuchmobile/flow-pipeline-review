@@ -1593,6 +1593,33 @@ def style_format_requirements(style_id: str | None = None) -> str:
     )
 
 
+# ============================================================================
+# LOGGING
+# ============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("flow_pipeline")
+
+
+class _FlowWorkerLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Logging must never fail during module import, including early secret-file
+        # loading before optional worker state has been initialized.
+        ctx = globals().get("FLOW_WORKER_CONTEXT")
+        try:
+            worker_id = ctx.get() if ctx is not None else None
+        except Exception:
+            worker_id = None
+        if worker_id and not str(record.msg).startswith(f"[{worker_id}]"):
+            record.msg = f"[{worker_id}] {record.msg}"
+        return True
+
+
+log.addFilter(_FlowWorkerLogFilter())
+
 # FILE HELPERS
 # ============================================================================
 
