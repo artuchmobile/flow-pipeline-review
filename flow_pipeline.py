@@ -16232,14 +16232,19 @@ def flow_profile_uses_native_2k_images(profile: Any) -> bool:
 
 
 def _flow_is_native_2k_image_option(label: Any, caption: Any = "") -> bool:
-    """Accept a native 2K menu item, but never one explicitly labelled as upscaled."""
+    """Accept only the explicitly native/original 2K image option, never an upscale."""
     label_text = re.sub(r"\s+", " ", str(label or "")).strip().casefold()
     caption_text = re.sub(r"\s+", " ", str(caption or "")).strip().casefold()
-    if label_text != "2k":
+    if label_text != "2k" or not caption_text:
         return False
-    return not bool(re.search(
+    if re.search(
         r"(?:upscal|апскейл|повышенн\w* разрешен|enhanced|увеличенн\w*)",
-        f"{label_text} {caption_text}", re.IGNORECASE,
+        caption_text, re.IGNORECASE,
+    ):
+        return False
+    return bool(re.search(
+        r"(?:исходн\w*\s+размер|original\s+size|native(?:\s+size)?)",
+        caption_text, re.IGNORECASE,
     ))
 
 
@@ -20439,17 +20444,32 @@ class FlowController:
         raise FlowTechnicalError(f"Новое изображение не появилось за {timeout}s")
 
     async def find_download_label(self):
-        labels = self.page.locator("span.label")
-        for i in range(await labels.count()):
-            item = labels.nth(i)
+        """Find Flow's Download menu row, not a same-text label elsewhere on the page."""
+        items = self.page.locator("span.item-text")
+        for i in range(min(await items.count(), 60)):
+            item = items.nth(i)
             try:
                 if not await item.is_visible():
                     continue
-                value = (await item.inner_text()).strip().lower()
-                if value in {"скачать", "download"}:
-                    return item
+                label_node = item.locator("span.label").first
+                if not await label_node.is_visible():
+                    continue
+                value = re.sub(r"\\s+", " ", (await label_node.inner_text())).strip().casefold()
+                if value not in {"скачать", "download"}:
+                    continue
+
+                # Flow's menu row contains the explicit download material icon.
+                # This prevents matching a browser menu, composer, or stale text.
+                content = item.locator("xpath=..")
+                icon = content.locator("mat-icon").first
+                if not await icon.count() or not await icon.is_visible():
+                    continue
+                icon_name = re.sub(r"\\s+", " ", (await icon.inner_text())).strip().casefold()
+                if icon_name not in {"download", "file_download"}:
+                    continue
+                return label_node
             except Exception:
-                pass
+                continue
         return None
 
 
@@ -20610,14 +20630,29 @@ class FlowController:
         except Exception:
             tile_tag = ""
 
-        candidates = [tile]
-        parent = tile
-        for _ in range(4):
+        target_meta = getattr(self, "_flow_download_target", None)
+        target_kind = str(target_meta.get("kind", "")) if isinstance(target_meta, dict) else ""
+        if target_kind == "image":
+            # The anchor is the verified card wrapper. Right-click its actual
+            # thumbnail, not the card/ancestors where Chrome's page context menu
+            # can appear after a coordinate miss.
+            media = tile.locator("img.thumbnail[src], img[src]").first
             try:
-                parent = parent.locator("xpath=..")
-                candidates.append(parent)
+                if not await media.count() or not await media.is_visible():
+                    log.warning("[Flow Download] У свежей image-карточки не найдено видимое IMG; правый клик отменён.")
+                    return None
             except Exception:
-                break
+                return None
+            candidates = [media]
+        else:
+            candidates = [tile]
+            parent = tile
+            for _ in range(4):
+                try:
+                    parent = parent.locator("xpath=..")
+                    candidates.append(parent)
+                except Exception:
+                    break
 
         seen_boxes: set[tuple[int, int, int, int]] = set()
         for index, candidate in enumerate(candidates):
@@ -20628,9 +20663,10 @@ class FlowController:
                 if not box:
                     continue
                 width, height = float(box["width"]), float(box["height"])
+                candidate_tag = await candidate.evaluate("el => String(el.tagName || '').toLowerCase()")
                 # Images must belong to the left All media gallery. A small copy in the
-                # Agent sidebar opens Chrome's native "open/save image" menu instead.
-                if tile_tag == "img" and (
+                # Agent sidebar opens Chrome's native image/page menu instead.
+                if candidate_tag == "img" and (
                         float(box["x"]) > min(650,
                                               float(await self.page.evaluate("() => window.innerWidth || 1020")) * 0.64)
                         or width < 200 or height < 100
@@ -20906,6 +20942,66 @@ class FlowController:
                 return item
             except Exception:
                 pass
+
+        return None
+
+    async def find_native_2k_image_option(self):
+        """Find only Flow's 2K entry explicitly captioned as original/native size."""
+        items = self.page.locator("span.item-text")
+        for index in range(min(await items.count(), 50)):
+            item = items.nth(index)
+            try:
+                if not await item.is_visible():
+                    continue
+                label_node = item.locator("span.label").first
+                caption_node = item.locator("span.caption").first
+                if not await label_node.is_visible() or not await caption_node.is_visible():
+                    continue
+                label_text = (await label_node.inner_text()).strip()
+                caption_text = (await caption_node.inner_text()).strip()
+                if _flow_is_native_2k_image_option(label_text, caption_text):
+                    return item
+            except Exception:
+                continue
+        return None
+
+    async def _open_native_2k_image_submenu(self, download_label):
+        """Open the Download flyout once and return its explicitly native 2K item."""
+        # The label sits inside span.item-text; hovering that row opens Flow's flyout.
+        row = download_label.locator("xpath=..")
+        try:
+            button = download_label.locator("xpath=ancestor::button[1]")
+            if await button.count() == 1 and await button.is_visible():
+                row = button
+        except Exception:
+            pass
+
+        try:
+            await row.hover(timeout=3_000)
+        except Exception as exc:
+            log.debug("[Flow Download] Не удалось навести на строку «Скачать»: %s", str(exc)[:140])
+
+        # Wait briefly for Angular's submenu to mount after hover.
+        for _ in range(8):
+            option = await self.find_native_2k_image_option()
+            if option is not None:
+                log.info("[Flow Download] Подменю «Скачать» раскрыто наведением; найден native 2K.")
+                return option
+            await asyncio.sleep(0.15)
+
+        # Some Flow layouts open the same flyout on click rather than hover.
+        # This is the single click fallback; never reopen/right-click the card here.
+        try:
+            await row.click(timeout=2_500)
+        except Exception as exc:
+            log.debug("[Flow Download] Один клик по строке «Скачать» не сработал: %s", str(exc)[:140])
+
+        for _ in range(8):
+            option = await self.find_native_2k_image_option()
+            if option is not None:
+                log.info("[Flow Download] Подменю «Скачать» раскрыто одним кликом; найден native 2K.")
+                return option
+            await asyncio.sleep(0.15)
 
         return None
 
@@ -21828,39 +21924,53 @@ class FlowController:
             )
             return final_path
 
-        await download.hover()
-        await asyncio.sleep(0.6)
-
         profile_supports_native_2k = flow_profile_uses_native_2k_images(self.profile)
-        upscaled = None
-        upscale_label = ""
+        ensure_directory(final_path.parent)
+
         if profile_supports_native_2k:
             log.info(
                 "[Flow Image Quality] profile=%s supports_video=True (Nano Banana 3): "
-                "пропускаю серверный апскейл, сначала ищу native 2K.",
+                "открываю «Скачать» и выбираю только native 2K (Исходный размер).",
                 (self.profile or {}).get("name", "unknown"),
             )
-        else:
-            # Nano Banana Lite profiles keep the existing server-side 2K upscale path.
-            upscale_options = (
+            native_2k = await self._open_native_2k_image_submenu(download)
+            if native_2k is None:
+                raise FlowTechnicalError(
+                    "Для Nano Banana 3 не удалось раскрыть подменю «Скачать» "
+                    "или найти пункт «2K — Исходный размер (2K)». "
+                    "Карточка изображения остаётся в Flow; повторное открытие меню не выполнялось."
+                )
+            dl = await self.wait_download_from_click(
+                lambda: self._click_verified_download_item(native_2k),
+                timeout=FLOW_DOWNLOAD_TIMEOUT,
+            )
+            return await save_image_download(dl, "2K (native Nano Banana 3)")
+
+        # Nano Banana Lite profiles retain the existing server-side upscale path.
+        await download.hover()
+        await asyncio.sleep(0.6)
+        upscaled = None
+        upscale_label = ""
+        # Lite profiles keep the existing server-side 2K/1080p upscale options.
+        upscale_options = (
                 ("2K", "Повышенное разрешение"),
                 ("2K", "upscaled"),
                 ("1080p", "Повышенное разрешение"),
                 ("1080p", "upscaled"),
             )
-            for label, caption in upscale_options:
-                upscaled = await self.find_submenu_item(label, caption)
-                if upscaled is not None:
-                    upscale_label = f"{label} (апскейл)"
-                    break
+        for label, caption in upscale_options:
+            upscaled = await self.find_submenu_item(label, caption)
+            if upscaled is not None:
+                upscale_label = f"{label} (апскейл)"
+                break
 
-            # Some Lite/Flow layouts show the upscaled resolution without a caption.
-            if upscaled is None:
-                for label in ("2K", "1080p"):
-                    upscaled = await self.find_submenu_item(label)
-                    if upscaled is not None:
-                        upscale_label = f"{label} (высокое разрешение)"
-                        break
+        # Some Lite/Flow layouts show the upscaled resolution without a caption.
+        if upscaled is None:
+            for label in ("2K", "1080p"):
+                upscaled = await self.find_submenu_item(label)
+                if upscaled is not None:
+                    upscale_label = f"{label} (высокое разрешение)"
+                    break
 
         high_res_error = None
         ensure_directory(final_path.parent)
@@ -21897,31 +22007,6 @@ class FlowController:
         )
 
         async def find_native_image_option():
-            if profile_supports_native_2k:
-                items = self.page.locator("span.item-text")
-                for index in range(min(await items.count(), 40)):
-                    item = items.nth(index)
-                    try:
-                        if not await item.is_visible():
-                            continue
-                        label_node = item.locator("span.label").first
-                        caption_node = item.locator("span.caption").first
-                        if not await label_node.is_visible():
-                            continue
-                        item_label = (await label_node.inner_text()).strip()
-                        item_caption = (
-                            (await caption_node.inner_text()).strip()
-                            if await caption_node.is_visible() else ""
-                        )
-                        if _flow_is_native_2k_image_option(item_label, item_caption):
-                            return item, "2K (native Nano Banana 3)"
-                    except Exception:
-                        continue
-                log.warning(
-                    "[Flow Image Quality] Для Nano Banana 3 не найден отдельный native 2K пункт; "
-                    "перехожу к Original/1K без апскейла."
-                )
-
             for option_label, option_caption in native_options:
                 if not _flow_is_native_image_download_label(option_label):
                     continue
