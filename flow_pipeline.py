@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-29-V88.10.12-ADGUARD-ROTATION-QUOTA-PROBE"
+PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -274,9 +274,9 @@ COMPACT_NO_GAME_UI_PROMPT_RULE = (
 FLOW_IMAGE_REFERENCE_PRIORITY_MARKER = "IMAGE REFERENCE PRIORITY:"
 FLOW_IMAGE_REFERENCE_PRIORITY_RULE = (
     FLOW_IMAGE_REFERENCE_PRIORITY_MARKER
-    + " When the protagonist is visible, reference #1 is authoritative for identity and default wardrobe; "
-    "ignore conflicting generic outfit text. Change clothing only when CURRENT SEGMENT explicitly requires it. "
-    "Other references apply only to their matching visible characters. References do not set pose, camera, "
+    + " Use each attached character reference as authority for the identity and default wardrobe of its matching visible character. "
+    "When the protagonist is among them, reference #1 is the primary protagonist authority. Ignore conflicting generic outfit text; "
+    "change clothing only when CURRENT SEGMENT explicitly requires it. References do not set pose, camera, "
     "composition or background."
 )
 
@@ -9326,15 +9326,19 @@ def apply_scene_shot_framing_prompt(
 ) -> str:
     base = str(prompt or "").strip()
     instruction = scene_shot_framing_instruction(plan_entry)
-    if reference_attached:
-        if compact:
+    if compact:
+        # Do not append a second shot-angle or reference-priority instruction
+        # when the compact contextual block already supplied it.
+        if re.search(r"(?im)^\s*SHOT FRAMING\s*[—-]", base):
+            return base
+        if reference_attached and FLOW_IMAGE_REFERENCE_PRIORITY_MARKER.casefold() not in base.casefold():
             instruction += "\n" + FLOW_IMAGE_REFERENCE_PRIORITY_RULE
-        else:
-            instruction += (
-                "\nREFERENCE IDENTITY-ONLY: Match ONLY the character's facial identity and wardrobe from the reference image; "
-                "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
-                "natural candid posture and gaze directed into the scene, never into the lens."
-            )
+    elif reference_attached:
+        instruction += (
+            "\nREFERENCE IDENTITY-ONLY: Match ONLY the character's facial identity and wardrobe from the reference image; "
+            "do NOT copy the frontal centered passport pose or direct eye contact — place the subject off-axis with "
+            "natural candid posture and gaze directed into the scene, never into the lens."
+        )
     if instruction.casefold() in base.casefold():
         return base
     return (base + "\n\n" + instruction).strip() if base else instruction
