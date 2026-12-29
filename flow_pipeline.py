@@ -2078,6 +2078,18 @@ DEFAULT_GEMINI_API_KEYS = []
 DEFAULT_GEMINI_PROXIES = []
 
 
+def read_secret_lines(path: Path) -> list[str]:
+    """Read non-empty, non-comment lines from a UTF-8 secrets file."""
+    if not path.exists():
+        return []
+    result = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            result.append(line)
+    return result
+
+
 def load_gemini_keys() -> list[str]:
     file_keys = read_secret_lines(GEMINI_KEYS_FILE)
     if file_keys:
