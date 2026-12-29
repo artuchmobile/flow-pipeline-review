@@ -179,8 +179,50 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-29-V88.10.11-ADGUARD-ROTATION-PARALLEL-QUOTA-ROLLOVER"
+PIPELINE_VERSION = "2026-12-29-V88.10.12-ADGUARD-ROTATION-QUOTA-PROBE"
 ENABLE_IMAGE_GRID_2X2 = True
+
+# A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
+# the existing QUIC/cookie recovery rounds. The probe is never downloaded or saved.
+FLOW_SIMPLE_COOKIE_PROBE_ENABLED = True
+FLOW_SIMPLE_COOKIE_PROBE_PROMPTS = (
+    "cat", "dog", "apple", "tree", "flower", "bird", "car", "house", "horse", "mountain",
+)
+FLOW_SIMPLE_COOKIE_PROBE_TIMEOUT_SECONDS = 90
+
+
+def claim_flow_simple_cookie_probe_slot(manager: Any, target_key: str, profile_name: str) -> bool:
+    """Claim one image-only diagnostic probe per target, reserving a real image afterward."""
+    if not FLOW_SIMPLE_COOKIE_PROBE_ENABLED:
+        return False
+    target_key = str(target_key or "").strip()
+    profile_name = str(profile_name or "").strip()
+    if not target_key or not profile_name:
+        return False
+
+    lock = getattr(manager, "parallel_state_lock", None)
+    if lock is None:
+        return False
+    with lock:
+        targets = getattr(manager, "_flow_simple_cookie_probe_targets", None)
+        if not isinstance(targets, set):
+            targets = set()
+            setattr(manager, "_flow_simple_cookie_probe_targets", targets)
+        if target_key in targets:
+            return False
+        try:
+            remaining = (
+                int(manager.media_quota_limit("image"))
+                - int(manager.media_quota_used(profile_name, "image"))
+            )
+        except Exception:
+            return False
+        # The diagnostic image itself consumes one Flow image quota. Keep one more
+        # quota unit available for the real scene image that will be retried next.
+        if remaining < 2:
+            return False
+        targets.add(target_key)
+        return True
 # V88.3 adds persistent channel-series continuity and bounded per-project editorial variety.
 
 SETTING_ERA_PROMPT_RULES = (
@@ -13810,6 +13852,8 @@ class FlowAccountManager:
         self.active_controller = None
         self.current_project_state = None
         self.generation_attempts_by_target: dict[str, int] = {}
+        # Shared by W1..W4 worker clones; one local simple-prompt probe per target.
+        self._flow_simple_cookie_probe_targets: set[str] = set()
         self.usage_state_path = FLOW_PROFILE_USAGE_STATE_FILE
         self.browser_instance_ids: dict[str, str | None] = {}
         self._chrome_snapshot_cache_at = 0.0
@@ -17450,6 +17494,126 @@ class FlowController:
         )
         return cleared, preserved
 
+    async def _run_simple_cookie_image_probe(self) -> bool:
+        """Clear Flow cookies and prove Image generation with a local word; never download it."""
+        profile = dict(self.profile or {})
+        profile_name = str(profile.get("name", "unknown"))
+        target_key = str(getattr(self, "_flow_simple_probe_target_key", "") or "")
+        if not claim_flow_simple_cookie_probe_slot(self.account_manager, target_key, profile_name):
+            remaining = -1
+            try:
+                remaining = (
+                    self.account_manager.media_quota_limit("image")
+                    - self.account_manager.media_quota_used(profile_name, "image")
+                )
+            except Exception:
+                pass
+            log.warning(
+                "[Flow Simple Probe] Пробник пропущен для %s: target уже проверялся, ключ отсутствует "
+                "или осталось менее двух image-квот (remaining=%s). Перехожу к failover без тестовой генерации.",
+                profile_name, remaining,
+            )
+            return False
+        if self.page is None or self.page.is_closed():
+            log.warning("[Flow Simple Probe] Пробник для %s пропущен: вкладка Flow закрыта.", profile_name)
+            return False
+
+        probe_prompt = random.choice(FLOW_SIMPLE_COOKIE_PROBE_PROMPTS)
+        self._flow_simple_probe_in_progress = True
+        try:
+            cleared, preserved = await self._clear_flow_scoped_cookies()
+            log.info(
+                "[Flow Simple Probe] %s: очищены только Flow cookies (removed=%s, preserved Google/other=%s); "
+                "перезагружаю текущий проект.",
+                profile_name, cleared, preserved,
+            )
+            try:
+                await self.page.reload(
+                    wait_until="commit", timeout=FLOW_PAGE_NAVIGATION_TIMEOUT_MS,
+                )
+            except Exception as reload_exc:
+                if self.page is None or self.page.is_closed():
+                    raise FlowTechnicalError(
+                        "Flow simple probe: вкладка закрылась при reload после очистки cookies."
+                    ) from reload_exc
+                log.warning(
+                    "[Flow Simple Probe] Reload вернул %s: %s; проверяю текущее состояние страницы.",
+                    type(reload_exc).__name__, str(reload_exc)[:160],
+                )
+            if not await self._wait_for_flow_document_ready(FLOW_PAGE_READY_TIMEOUT_SECONDS):
+                raise FlowTechnicalError("Flow simple probe: документ проекта не восстановился после очистки cookies.")
+            await asyncio.sleep(0.8)
+            await self._dismiss_flow_cookie_consent(
+                "after simple-probe Flow-cookie cleanup and reload", allow_accept_all=True,
+            )
+            await self.ensure_mode("Image")
+            await self._dismiss_flow_cookie_consent(
+                "before simple image probe", allow_accept_all=True,
+            )
+            await self.check_for_block_or_quota()
+
+            current_project_state = getattr(self.account_manager, "current_project_state", None)
+            if current_project_state is not None:
+                await self.ensure_new_agent_session_for_project(current_project_state)
+            else:
+                session_started = await self.start_new_agent_session()
+                if not session_started:
+                    raise FlowTechnicalError(
+                        "Flow simple probe: не удалось подтвердить новую Agent-сессию после очистки cookies."
+                    )
+
+            # Snapshot AFTER the new session and BEFORE the probe, so its result is
+            # already part of the next real prompt's baseline and cannot be mistaken
+            # for that scene's output.
+            await self.normalize_flow_gallery_scroll()
+            baseline_body = await self.body_text()
+            old_srcs = await self.snapshot_image_tiles()
+            baseline_error_state = await self.snapshot_flow_error_ui_state()
+            await self.arm_image_generation_observer()
+
+            log.warning(
+                "[Flow Simple Probe] %s: отправляю локальный диагностический prompt=%r без references; "
+                "Gemini не вызывается.",
+                profile_name, probe_prompt,
+            )
+            await self.set_prompt(probe_prompt)
+            await self.generate_start()
+            tile = await self.find_new_image_tile(
+                old_srcs,
+                timeout=FLOW_SIMPLE_COOKIE_PROBE_TIMEOUT_SECONDS,
+                baseline_body=baseline_body,
+                reference_images=None,
+                baseline_error_state=baseline_error_state,
+            )
+            if tile is None:
+                raise FlowTechnicalError("Flow simple probe: новое тестовое изображение не найдено.")
+
+            quota_reached = self.account_manager.mark_done(profile_name, "image")
+            log.info(
+                "[Flow Simple Probe] ✅ %s создал тестовое изображение по prompt=%r. "
+                "Картинка оставлена только в интерфейсе Flow, НЕ скачивается и НЕ сохраняется в проект; "
+                "одна image-квота учтена. Повторяю исходный сценарный prompt.",
+                profile_name, probe_prompt,
+            )
+            if quota_reached:
+                raise FlowQuotaError(
+                    f"Flow simple probe consumed the last available image quota on {profile_name}; "
+                    "the real scene must move to another profile."
+                )
+            return True
+        except (FlowPolicyBlockError, FlowQuotaError, FlowSuspiciousActivityError):
+            raise
+        except Exception as exc:
+            log.warning(
+                "[Flow Simple Probe] ❌ Проверка простым prompt не восстановила генерацию на %s: %s. "
+                "Не скачиваю тестовый результат; перехожу к обычному failover.",
+                profile_name, str(exc)[:220],
+            )
+            return False
+        finally:
+            self._flow_simple_probe_in_progress = False
+
+
     async def _recover_with_quic_toggle(self, kind: str, attempt_number: int) -> tuple[str, int]:
         """Toggle QUIC, reopen the same project, then clear Flow cookies and reset Agent.
 
@@ -17968,6 +18132,11 @@ class FlowController:
         # relative to the pre-submit baseline; this avoids stale-card false positives.
         generic_error_is_new = bool(generic_marker)
         if generic_error_is_new:
+            if bool(getattr(self, "_flow_simple_probe_in_progress", False)):
+                raise FlowGenerationFailedError(
+                    f"Flow simple recovery probe itself received a new generic error: {generic_marker}"
+                )
+            self._flow_simple_probe_pending = True
             entered_at = getattr(self, "_flow_last_enter_at", None)
             elapsed_since_enter = (time.monotonic() - entered_at) if entered_at is not None else None
             if elapsed_since_enter is not None and 0.0 <= elapsed_since_enter < 8.0:
@@ -20271,6 +20440,7 @@ class FlowController:
     async def _generate_ready_tile_with_retry(
             self, kind: str, prompt: str, attempt_limit: int | None = None,
             reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
+            simple_probe_key: str | None = None,
     ):
         """Retry technical stalls and rewrite refused prompts into safer alternatives."""
         if kind == "video":
@@ -20338,12 +20508,18 @@ class FlowController:
         # Rate limits get four cookie/session rounds first, then four full QUIC/Chrome rounds.
         self._flow_generic_error_recovery_used = False
         self._flow_happ_vpn_rotation_eligible = False
+        self._flow_simple_probe_target_key = str(simple_probe_key or "")
+        self._flow_simple_probe_pending = False
+        self._flow_simple_probe_in_progress = False
         self._flow_rate_limit_recoveries_used = 0
         self._flow_rate_limit_quic_recoveries_used = 0
         self._flow_instant_generic_error_detected = False
         self._flow_last_enter_at = None
 
         while attempt < prompt_submission_limit:
+            # A generic error is allowed to request the simple probe only for this exact
+            # submission; a successful QUIC recovery starts a clean retry boundary.
+            self._flow_simple_probe_pending = False
             # Final submission boundary: enforce the selected style even when an old
             # checkpoint or Gemini policy rewrite contains conflicting style wording.
             prompt = enforce_selected_visual_style(prompt, kind)
@@ -20495,6 +20671,25 @@ class FlowController:
                 return tile, download_label
 
             except (FlowPolicyBlockError, FlowQuotaError):
+                raise
+            except FlowGenerationFailedError as e:
+                last_error = e
+                if kind == "image" and bool(getattr(self, "_flow_simple_probe_pending", False)):
+                    self._flow_simple_probe_pending = False
+                    if await self._run_simple_cookie_image_probe():
+                        # The probe consumed a separate Flow image quota, accounted above.
+                        # Reserve one bounded resubmission for the original scene prompt.
+                        if attempt >= prompt_submission_limit:
+                            standard_attempt_limit += 1
+                            prompt_submission_limit += 1
+                        log.warning(
+                            "[Flow Simple Probe] Диагностическая генерация успешна; отправляю ОРИГИНАЛЬНЫЙ "
+                            "сценарный prompt заново с его references (доп. попытка %s/%s). "
+                            "Тестовая картинка не скачивалась.",
+                            attempt + 1, prompt_submission_limit,
+                        )
+                        await asyncio.sleep(0.8)
+                        continue
                 raise
             except FlowWrongMediaKindError as e:
                 last_error = e
@@ -21008,6 +21203,7 @@ class FlowController:
     async def generate_image_to_file(
             self, prompt: str, final_path: Path, attempt_limit: int | None = None,
             reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
+            simple_probe_key: str | None = None,
     ) -> Path:
         """Download a generated image at high resolution when available.
 
@@ -21020,7 +21216,7 @@ class FlowController:
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
             "image", prompt, attempt_limit=attempt_limit, reference_images=reference_images,
-            quic_extra_attempts=quic_extra_attempts,
+            quic_extra_attempts=quic_extra_attempts, simple_probe_key=simple_probe_key,
         )
 
         async def reopen_menu():
@@ -21481,7 +21677,8 @@ async def generate_flow_with_failover(
             FLOW_TASK_IMAGE_ATTEMPT_BUDGET,
             FLOW_MAX_TOTAL_IMAGE_GENERATION_ATTEMPTS
             + (max(0, int(FLOW_QUIC_TOGGLE_MAX_ATTEMPTS))
-               if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0 else 0),
+               if ENABLE_FLOW_QUIC_TOGGLE_RECOVERY and _audio_rewrite_round == 0 else 0)
+            + (1 if FLOW_SIMPLE_COOKIE_PROBE_ENABLED else 0),
         )
     profile_attempts = 0
     profile_quic_toggle_attempts_used: dict[str, int] = {}
@@ -21681,7 +21878,7 @@ async def generate_flow_with_failover(
             else:
                 await controller.generate_image_to_file(
                     prompt, target_file, attempt_limit=per_profile_limit, reference_images=reference_images,
-                    quic_extra_attempts=quic_extra_attempts,
+                    quic_extra_attempts=quic_extra_attempts, simple_probe_key=target_key,
                 )
 
             submitted = max(1, int(controller._last_prompt_attempts or 1))
