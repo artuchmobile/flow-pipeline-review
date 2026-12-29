@@ -14762,6 +14762,41 @@ def _flow_is_native_image_download_label(label: Any) -> bool:
     return any(term in value for term in native_terms)
 
 
+def flow_profile_uses_native_2k_images(profile: Any) -> bool:
+    """supports_video=True identifies the user's Pro/Nano Banana 3 profiles."""
+    return isinstance(profile, dict) and bool(profile.get("supports_video", False))
+
+
+def _flow_is_native_2k_image_option(label: Any, caption: Any = "") -> bool:
+    """Accept a native 2K menu item, but never one explicitly labelled as upscaled."""
+    label_text = re.sub(r"\s+", " ", str(label or "")).strip().casefold()
+    caption_text = re.sub(r"\s+", " ", str(caption or "")).strip().casefold()
+    if label_text != "2k":
+        return False
+    return not bool(re.search(
+        r"(?:upscal|апскейл|повышенн\w* разрешен|enhanced|увеличенн\w*)",
+        f"{label_text} {caption_text}", re.IGNORECASE,
+    ))
+
+
+def enforce_flow_image_reference_identity_prompt(
+        prompt: str, reference_images: list[Path] | None = None,
+) -> str:
+    """Add one short identity/wardrobe hierarchy for image references, never for location-only refs."""
+    base = str(prompt or "").strip()
+    refs = list(reference_images or [])
+    if not refs:
+        return base
+    location_only = all(
+        Path(path).name.upper().startswith("LOC_")
+        or Path(path).parent.name.casefold() == "location_references"
+        for path in refs
+    )
+    if location_only or FLOW_IMAGE_REFERENCE_PRIORITY_MARKER.casefold() in base.casefold():
+        return base
+    return (base + "\n\n" + FLOW_IMAGE_REFERENCE_PRIORITY_RULE).strip() if base else FLOW_IMAGE_REFERENCE_PRIORITY_RULE
+
+
 def _flow_image_matches_local_reference(image: Image.Image, reference_paths: list[Path] | None) -> bool:
     """Reject a downloaded image that is effectively an attached local character etalon."""
     if not reference_paths:
@@ -19600,8 +19635,10 @@ class FlowController:
             # A generic error is allowed to request the simple probe only for this exact
             # submission; a successful QUIC recovery starts a clean retry boundary.
             self._flow_simple_probe_pending = False
-            # Final submission boundary: enforce the selected style even when an old
-            # checkpoint or Gemini policy rewrite contains conflicting style wording.
+            # Normalize still prompts (including restored checkpoints) and append one
+            # compact image format block. Veo/video prompts keep their existing rules.
+            if kind == "image":
+                prompt = compact_flow_image_prompt(prompt)
             prompt = enforce_selected_visual_style(prompt, kind)
             if kind == "video":
                 # Make the requested media type explicit at the final submission boundary,
@@ -19615,6 +19652,8 @@ class FlowController:
                 if reference_images:
                     # Character and location assets have mutually exclusive prompt semantics.
                     prompt = enforce_flow_video_reference_identity_prompt(prompt, reference_images)
+            elif kind == "image" and reference_images:
+                prompt = enforce_flow_image_reference_identity_prompt(prompt, reference_images)
             if reference_images:
                 prompt = enforce_single_human_reference_anti_clone(
                     prompt, reference_images, getattr(self, "_policy_character_bible", {}),
