@@ -20454,7 +20454,7 @@ class FlowController:
                 label_node = item.locator("span.label").first
                 if not await label_node.is_visible():
                     continue
-                value = re.sub(r"\\s+", " ", (await label_node.inner_text())).strip().casefold()
+                value = re.sub(r"\s+", " ", (await label_node.inner_text())).strip().casefold()
                 if value not in {"скачать", "download"}:
                     continue
 
@@ -20464,7 +20464,7 @@ class FlowController:
                 icon = content.locator("mat-icon").first
                 if not await icon.count() or not await icon.is_visible():
                     continue
-                icon_name = re.sub(r"\\s+", " ", (await icon.inner_text())).strip().casefold()
+                icon_name = re.sub(r"\s+", " ", (await icon.inner_text())).strip().casefold()
                 if icon_name not in {"download", "file_download"}:
                     continue
                 return label_node
@@ -21884,13 +21884,11 @@ class FlowController:
             reference_images: list[Path] | None = None, quic_extra_attempts: int = 0,
             simple_probe_key: str | None = None,
     ) -> Path:
-        """Download a generated image at high resolution when available.
+        """Download Pro/Nano Banana 3 at native 2K; keep Lite's existing upscale path.
 
-        Try Flow's 2K/1080p upscale first. Unlike the previous implementation,
-        the upscale download is bounded by FLOW_UPSCALE_DOWNLOAD_TIMEOUT. If the
-        browser never emits a download event, reopen this same result's menu and
-        download its native/original image instead. The image is NOT regenerated
-        and no additional Flow generation quota is spent by this fallback.
+        Pro profiles open the verified card's Download flyout once and select
+        the explicit "2K — Original size" entry. Lite profiles retain the
+        existing server-side 2K/1080p upscale and native fallback behavior.
         """
         await self.check_for_block_or_quota()
         tile, download = await self._generate_ready_tile_with_retry(
