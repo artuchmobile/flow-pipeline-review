@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "flow_pipeline.py").read_text(encoding="utf-8")
+MODULE = ast.parse(SOURCE, filename="flow_pipeline.py")
+
+
+def _top_function(name: str):
+    return next(
+        node for node in MODULE.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+def _method(name: str):
+    for owner in MODULE.body:
+        if isinstance(owner, ast.ClassDef):
+            for node in owner.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                    return node
+    raise AssertionError(f"method not found: {name}")
+
+
+def _exec_functions(names: tuple[str, ...], namespace: dict[str, Any]):
+    nodes = [_top_function(name) for name in names]
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), "compact_prompt_regression.py", "exec"),
+        namespace,
+    )
+    return namespace
+
+
+COMPACT_FRAME = (
+    "Landscape 16:9, full-bleed edge-to-edge; one continuous camera frame, "
+    "no bars, borders, frames, split-screen, collage or panels."
+)
+GRID_FRAME = (
+    "Landscape 16:9, full-bleed edge-to-edge; preserve the required 2x2 grid, "
+    "with no outer bars, borders or frames."
+)
+TEXT_RULE = (
+    "No captions, text overlays, logos or watermarks. Do not invent writing; "
+    "show only a short inscription explicitly required by the narration, in the setting's language."
+)
+NO_GAME_UI = (
+    "NO GAME UI/HUD, minimap, radar, compass or on-screen game menus; "
+    "real physical maps, charts and signs inside the scene remain allowed."
+)
+LONG_FRAME = "LEGACY LONG FULL BLEED RULE"
+LONG_UI = "LEGACY LONG GAME HUD RULE"
+STYLE_START = "ABSOLUTE FINAL VISUAL STYLE LOCK"
+STYLE_END = "END ABSOLUTE FINAL VISUAL STYLE LOCK"
+
+
+def test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix():
+    namespace = _exec_functions(
+        ("compact_flow_image_prompt",),
+        {
+            "re": re,
+            "FULL_BLEED_FRAME_RULES": LONG_FRAME,
+            "NO_GAME_UI_PROMPT_RULE": LONG_UI,
+            "COMPACT_NO_GAME_UI_PROMPT_RULE": NO_GAME_UI,
+            "COMPACT_IMAGE_FRAME_RULES": COMPACT_FRAME,
+            "COMPACT_IMAGE_GRID_FRAME_RULES": GRID_FRAME,
+            "COMPACT_IMAGE_TEXT_RULES": TEXT_RULE,
+            "FLOW_FINAL_STYLE_LOCK_START": STYLE_START,
+            "FLOW_FINAL_STYLE_LOCK_END": STYLE_END,
+            "YOUTUBE_CONTENT_SAFETY_MARKER": "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+            "SETTING_TEXT_LANGUAGE_MARKER": "SETTING-BASED VISIBLE TEXT LANGUAGE:",
+            "STORY_LITERAL_VISUAL_RULE_MARKER": "V88.2.1 LITERAL VISUAL SEMANTICS:",
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
+            "FLOW_IMAGE_REFERENCE_PRIORITY_MARKER": "IMAGE REFERENCE PRIORITY:",
+            "FLOW_REFERENCE_ANTI_CLONE_MARKER": "SINGLE HUMAN REFERENCE ANTI-CLONE LOCK",
+            "style_format_requirements": lambda: "MANDATORY FINAL IMAGE FORMAT — compact selected medium",
+            "FLOW_IMAGE_GRID_2X2_MARKER": "[FLOW IMAGE GRID 2X2]",
+        },
+    )
+    compact = namespace["compact_flow_image_prompt"]
+    legacy = (
+        "An elderly man places a letter on the table.\n\n"
+        "MANDATORY FINAL IMAGE FORMAT — OLD LONG BLOCK\n"
+        + LONG_FRAME + "\n" + LONG_UI
+        + "\n\nYOUTUBE CONTENT SAFETY CONSTRAINTS\nKeep the scene non-graphic."
+    )
+    result = compact(legacy)
+    assert "OLD LONG BLOCK" not in result
+    assert LONG_FRAME not in result and LONG_UI not in result
+    assert result.count("Landscape 16:9") == 1
+    assert result.count(TEXT_RULE) == 1
+    assert "YOUTUBE CONTENT SAFETY CONSTRAINTS" in result
+    assert "Keep the scene non-graphic." in result
+
+
+def test_compactor_preserves_the_deliberate_2x2_grid_contract():
+    namespace = _exec_functions(
+        ("compact_flow_image_prompt",),
+        {
+            "re": re,
+            "FULL_BLEED_FRAME_RULES": LONG_FRAME,
+            "NO_GAME_UI_PROMPT_RULE": LONG_UI,
+            "COMPACT_NO_GAME_UI_PROMPT_RULE": NO_GAME_UI,
+            "COMPACT_IMAGE_FRAME_RULES": COMPACT_FRAME,
+            "COMPACT_IMAGE_GRID_FRAME_RULES": GRID_FRAME,
+            "COMPACT_IMAGE_TEXT_RULES": TEXT_RULE,
+            "FLOW_FINAL_STYLE_LOCK_START": STYLE_START,
+            "FLOW_FINAL_STYLE_LOCK_END": STYLE_END,
+            "YOUTUBE_CONTENT_SAFETY_MARKER": "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+            "SETTING_TEXT_LANGUAGE_MARKER": "SETTING-BASED VISIBLE TEXT LANGUAGE:",
+            "STORY_LITERAL_VISUAL_RULE_MARKER": "V88.2.1 LITERAL VISUAL SEMANTICS:",
+            "LOCATION_PROMPT_LOCK_MARKER": "V88.2.1 LOCATION LOCK:",
+            "FLOW_IMAGE_REFERENCE_PRIORITY_MARKER": "IMAGE REFERENCE PRIORITY:",
+            "FLOW_REFERENCE_ANTI_CLONE_MARKER": "SINGLE HUMAN REFERENCE ANTI-CLONE LOCK",
+            "style_format_requirements": lambda: "MANDATORY FINAL IMAGE FORMAT — compact selected medium",
+            "FLOW_IMAGE_GRID_2X2_MARKER": "[FLOW IMAGE GRID 2X2]",
+        },
+    )
+    result = namespace["compact_flow_image_prompt"](
+        "[FLOW IMAGE GRID 2X2]\nFour different related scene panels."
+    )
+    assert GRID_FRAME in result
+    assert COMPACT_FRAME not in result
+    assert "one continuous camera frame" not in result
+
+
+def test_supports_video_flag_selects_native_nano_banana_2k_without_affecting_lite():
+    namespace = _exec_functions(
+        ("flow_profile_uses_native_2k_images", "_flow_is_native_2k_image_option"),
+        {"Any": Any, "re": re},
+    )
+    use_native = namespace["flow_profile_uses_native_2k_images"]
+    is_native_2k = namespace["_flow_is_native_2k_image_option"]
+    assert use_native({"name": "pro_01", "supports_video": True}) is True
+    assert use_native({"name": "lite_01", "supports_video": False}) is False
+    assert use_native({"name": "legacy"}) is False
+    assert is_native_2k("2K", "") is True
+    assert is_native_2k("2K", "Native") is True
+    assert is_native_2k("2K", "Upscaled") is False
+    assert is_native_2k("2K", "Повышенное разрешение") is False
+    assert is_native_2k("1K", "") is False
+
+
+def test_pro_image_download_skips_upscale_but_veo_video_keeps_it():
+    image_source = ast.get_source_segment(SOURCE, _method("generate_image_to_file"))
+    video_source = ast.get_source_segment(SOURCE, _method("generate_video_to_file"))
+    assert "flow_profile_uses_native_2k_images(self.profile)" in image_source
+    assert "profile_supports_native_2k" in image_source
+    assert "_flow_is_native_2k_image_option(item_label, item_caption)" in image_source
+    assert "пропускаю серверный апскейл" in image_source
+    assert "flow_profile_uses_native_2k_images" not in video_source
+    assert "upscale_options" in video_source
+    assert "1080p" in video_source
+
+
+def test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice():
+    builder = ast.get_source_segment(SOURCE, _top_function("generate_image_prompt"))
+    context = ast.get_source_segment(SOURCE, _top_function("contextual_visual_integrity_rules"))
+    submit = ast.get_source_segment(SOURCE, _method("_generate_ready_tile_with_retry"))
+    assert "compact=True" in builder
+    assert "base_prompt += \"\\n\\n\" + FULL_BLEED_FRAME_RULES" not in builder
+    assert "if compact:" in context
+    assert "FLOW_IMAGE_REFERENCE_PRIORITY_RULE" in context
+    assert "compact_flow_image_prompt(prompt)" in submit
+
+
+def test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules():
+    namespace = _exec_functions(
+        ("contextual_visual_integrity_rules",),
+        {
+            "Any": Any,
+            "narration_language_name": lambda language: "Polish",
+            "FLOW_IMAGE_REFERENCE_PRIORITY_RULE": (
+                "IMAGE REFERENCE PRIORITY: reference #1 defines protagonist identity and default wardrobe."
+            ),
+        },
+    )
+    rules = namespace["contextual_visual_integrity_rules"](
+        {"country": "Poland", "era": "1990s"},
+        "PROTAGONIST",
+        "pl",
+        reference_attached=True,
+        crowd_bg=False,
+        compact=True,
+    )
+    assert "CAST=PROTAGONIST" in rules
+    assert "IMAGE REFERENCE PRIORITY" in rules
+    assert "default wardrobe" in rules
+    assert "STORY FACTS" in rules
+    assert "NATURAL FACE SHADOW" not in rules
+
+
+def test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged():
+    image_lock = ast.get_source_segment(SOURCE, _top_function("enforce_flow_image_reference_identity_prompt"))
+    submit = ast.get_source_segment(SOURCE, _method("_generate_ready_tile_with_retry"))
+    assert "reference #1 is authoritative" in SOURCE
+    assert "enforce_flow_image_reference_identity_prompt(prompt, reference_images)" in submit
+    assert "location_only" in image_lock
+    assert "FLOW_IMAGE_REFERENCE_PRIORITY_MARKER" in image_lock
+
+
+def main():
+    test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix()
+    test_compactor_preserves_the_deliberate_2x2_grid_contract()
+    test_supports_video_flag_selects_native_nano_banana_2k_without_affecting_lite()
+    test_pro_image_download_skips_upscale_but_veo_video_keeps_it()
+    test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice()
+    test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules()
+    test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
+    assert 'PIPELINE_VERSION = "2026-12-29-V88.10.12-ADGUARD-ROTATION-QUOTA-PROBE"' in SOURCE
+    print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
+
+
+if __name__ == "__main__":
+    main()
