@@ -299,6 +299,60 @@ def test_v881013_retains_baseline_file_media_and_channel_helpers():
     assert helper.lineno < module_level_use.lineno
 
 
+
+def test_logging_is_initialized_before_import_time_gemini_proxy_loading():
+    basic_config = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "logging"
+        and node.value.func.attr == "basicConfig"
+    )
+    logger_assignment = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "log" for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "logging"
+        and node.value.func.attr == "getLogger"
+    )
+    log_filter_class = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.ClassDef) and node.name == "_FlowWorkerLogFilter"
+    )
+    add_filter = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "log"
+        and node.value.func.attr == "addFilter"
+        and node.value.args
+        and isinstance(node.value.args[0], ast.Call)
+        and isinstance(node.value.args[0].func, ast.Name)
+        and node.value.args[0].func.id == "_FlowWorkerLogFilter"
+    )
+    proxy_initialization = next(
+        node for node in MODULE.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "GEMINI_PROXIES_LIST" for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "load_gemini_proxies"
+    )
+    assert (
+        basic_config.lineno
+        < logger_assignment.lineno
+        < log_filter_class.lineno
+        < add_filter.lineno
+        < proxy_initialization.lineno
+    )
+
 def main():
     test_compactor_replaces_legacy_format_block_and_preserves_safety_suffix()
     test_compactor_preserves_the_deliberate_2x2_grid_contract()
@@ -309,6 +363,7 @@ def main():
     test_final_hud_compactor_preserves_prompt_paragraphs()
     test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
     test_gemini_secret_file_helper_is_present_and_reads_lines()
+    test_logging_is_initialized_before_import_time_gemini_proxy_loading()
     test_v881013_retains_baseline_file_media_and_channel_helpers()
     assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
     print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
