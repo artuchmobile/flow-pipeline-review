@@ -210,7 +210,7 @@ def main():
     test_still_prompt_builder_uses_compact_context_and_does_not_add_long_frame_twice()
     test_compact_context_retains_cast_and_reference_wardrobe_priority_without_duplicate_shadow_rules()
     test_final_image_reference_lock_is_added_once_and_video_reference_flow_is_unchanged()
-    assert 'PIPELINE_VERSION = "2026-12-29-V88.10.12-ADGUARD-ROTATION-QUOTA-PROBE"' in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
     print("V88.10.13 compact image prompt / native Nano Banana 2K regressions: PASS")
 
 
