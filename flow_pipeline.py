@@ -255,6 +255,31 @@ MULTI_REFERENCE_SINGLE_SHOT_RULE = (
     "Use each attached reference only to preserve the identity of its corresponding visible character."
 )
 
+COMPACT_IMAGE_FRAME_RULES = (
+    "Landscape 16:9, full-bleed edge-to-edge; one continuous camera frame, "
+    "no bars, borders, frames, split-screen, collage or panels."
+)
+COMPACT_IMAGE_GRID_FRAME_RULES = (
+    "Landscape 16:9, full-bleed edge-to-edge; preserve the required 2x2 grid, "
+    "with no outer bars, borders or frames."
+)
+COMPACT_IMAGE_TEXT_RULES = (
+    "No captions, text overlays, logos or watermarks. Do not invent writing; "
+    "show only a short inscription explicitly required by the narration, in the setting's language."
+)
+COMPACT_NO_GAME_UI_PROMPT_RULE = (
+    "NO GAME UI/HUD, minimap, radar, compass or on-screen game menus; "
+    "real physical maps, charts and signs inside the scene remain allowed."
+)
+FLOW_IMAGE_REFERENCE_PRIORITY_MARKER = "IMAGE REFERENCE PRIORITY:"
+FLOW_IMAGE_REFERENCE_PRIORITY_RULE = (
+    FLOW_IMAGE_REFERENCE_PRIORITY_MARKER
+    + " When the protagonist is visible, reference #1 is authoritative for identity and default wardrobe; "
+    "ignore conflicting generic outfit text. Change clothing only when CURRENT SEGMENT explicitly requires it. "
+    "Other references apply only to their matching visible characters. References do not set pose, camera, "
+    "composition or background."
+)
+
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
@@ -1350,26 +1375,48 @@ def contextual_visual_integrity_rules(
         target_lang: str = "ru",
         reference_attached: bool = False,
         crowd_bg: bool = False,
+        compact: bool = False,
 ) -> str:
-    """Build project-grounded visual rules; never impose a genre or era not present in context."""
+    """Build project-grounded visual rules; compact mode is for still-image prompts."""
     language = narration_language_name(target_lang)
     cast = str(cast_mode or "").strip().upper()
     if cast == "NONE" and crowd_bg:
-        cast_rule = ("ANONYMOUS BACKGROUND CROWD IS ALLOWED AND REQUIRED WHEN THE CURRENT NARRATION DESCRIBES A GROUP: "
-                     "use distant non-identifiable silhouettes, people seen from behind or in rear three-quarter view, "
-                     "or softly defocused figures in a wide establishing composition. Do not create close-up identifiable "
-                     "hero faces and do not attach main-character etalons. Keep named/recurring story characters out of frame.")
+        cast_rule = (
+            "Anonymous distant crowd only when the CURRENT narration describes a group; use silhouettes, "
+            "rear views or defocused people. No identifiable recurring characters or hero close-ups."
+        )
     elif cast == "NONE":
-        cast_rule = ("STRICTLY ZERO PEOPLE: no human figures, background bystanders, hands, human silhouettes "
-                     "or human reflections. Direct the camera to the narration-relevant exterior establishing view "
-                     "or a concrete macro/object/atmospheric detail; do not substitute an empty interior for an "
-                     "object or outdoor beat. Animals, vehicles, machines, natural elements and objects remain allowed.")
+        cast_rule = (
+            "STRICTLY ZERO PEOPLE: no human figures, bystanders, hands, silhouettes or reflections. "
+            "Use the narration-relevant exterior, object or atmospheric detail; relevant animals, vehicles "
+            "and objects remain allowed."
+        )
     elif not cast:
-        cast_rule = ("For every shot marked CAST=NONE, show strictly zero people: no human figures, bystanders, "
-                     "hands, human silhouettes or reflections. Do not ban relevant animals, vehicles, machines, "
-                     "natural elements or objects.")
+        cast_rule = "Honor CAST=NONE as zero people; do not ban relevant animals, vehicles or objects."
     else:
-        cast_rule = "CAST=" + cast + " is binding: show only people explicitly assigned by this CAST value; do not add incidental/background people."
+        cast_rule = (
+            "CAST=" + cast
+            + " is binding: show only the people assigned by this value; add no incidental/background people."
+        )
+
+    if compact:
+        character_rule = (
+            FLOW_IMAGE_REFERENCE_PRIORITY_RULE
+            if reference_attached else
+            "Preserve each character's canonical age, face, hair/coat, build, markings and base wardrobe from "
+            "character_bible; change clothing only when CURRENT SEGMENT explicitly says so."
+        )
+        return "\n".join((
+            "- WORLD/LIGHT: Match the project's country, era, location, architecture and materials; follow the "
+            "time, weather and lighting stated in CURRENT SEGMENT. No anachronisms.",
+            "- CAST: " + cast_rule,
+            "- STORY FACTS: Show the real narrated subject and current action; preserve exact quantity, species, "
+            "negation, absence, condition and identifying marks. Add/remove/beautify nothing.",
+            "- CHARACTER: " + character_rule,
+            "- PHYSICAL PLAUSIBILITY: Keep anatomy, clothing, props and technology coherent with this setting; "
+            "invent no unrelated objects.",
+        )).strip()
+
     reference_rule = (
         "The attached canonical character reference is authoritative for identity and base wardrobe/equipment. "
         "Preserve clothing, colours, accessories and distinctive details unless the CURRENT narration explicitly "
