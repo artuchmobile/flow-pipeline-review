@@ -161,8 +161,8 @@ def main():
     test_probe_is_observation_only_never_enters_download_or_scene_save_path()
     test_probe_failure_does_not_recursively_start_another_quic_recovery()
     test_probe_target_key_is_scoped_to_real_image_target_and_retry_budget_is_reserved()
-    assert 'PIPELINE_VERSION = "2026-12-29-V88.10.12-ADGUARD-ROTATION-QUOTA-PROBE"' in SOURCE
-    print("V88.10.12 Flow simple-cookie probe regressions: PASS")
+    assert 'PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"' in SOURCE
+    print("V88.10.13 Flow simple-cookie probe regressions: PASS")
 
 
 if __name__ == "__main__":
