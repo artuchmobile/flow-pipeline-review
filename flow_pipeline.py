@@ -1522,12 +1522,12 @@ def compact_flow_video_prompt(
         "VISIBLE SCENE TEXT LANGUAGE:" in base
         or "SETTING-BASED VISIBLE TEXT LANGUAGE:" in base
     )
-    cast_lock_match = re.search(r"(?im)^\\s*-?\\s*CAST LOCK:\\s*(.*?)\\s*$", base)
+    cast_lock_match = re.search(r"(?im)^\s*-?\s*CAST LOCK:\s*(.*?)\s*$", base)
     cast_lock_text = cast_lock_match.group(1).strip() if cast_lock_match else ""
-    cast_assignment = re.search(r"\\bCAST\\s*=\\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\\b", cast_lock_text, flags=re.IGNORECASE)
+    cast_assignment = re.search(r"\bCAST\s*=\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\b", cast_lock_text, flags=re.IGNORECASE)
     if cast_lock_match:
-        base = re.sub(r"(?im)^\\s*-?\\s*CAST LOCK:.*(?:\\n|$)", "", base, count=1)
-        base = re.sub(r"\\n[ \\t]*\\n(?:[ \\t]*\\n)+", "\\n\\n", base).strip()
+        base = re.sub(r"(?im)^\s*-?\s*CAST LOCK:.*(?:\n|$)", "", base, count=1)
+        base = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", base).strip()
     cast_lock_value = (
         "CAST=" + cast_assignment.group(1).upper()
         if cast_assignment else
