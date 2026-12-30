@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-30-V88.10.16-NONBLOCKING-PROJECT-FINALIZATION"
+PIPELINE_VERSION = "2026-12-30-V88.10.17-ADGUARD-ROTATION-WORKER-FIX"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -18594,7 +18594,7 @@ class FlowController:
                     and _ACTIVE_FLOW_VPN_PROVIDER != "none"
                 ):
                     log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
-                    await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
+                    await _run_adguard_rotation_worker(f"{profile_name}: {marker}")
                 else:
                     log.info(
                         "[Flow Rate Limit Recovery] Раунд %s/%s без VPN-ротации: обновляю только Flow cookies/session.",
@@ -23231,8 +23231,8 @@ async def generate_flow_with_failover(
         coordinator = _FLOW_VPN_COORDINATOR
         rotation = (await coordinator.rotate_from_active_generation(f"{target_file.name}: {last_error or message}")
                     if coordinator is not None else
-                    await asyncio.to_thread(rotate_adguard_windows_vpn,
-                                            f"{target_file.name}: {last_error or message}"))
+                    await _run_adguard_rotation_worker(
+                        f"{target_file.name}: {last_error or message}"))
         rotation_ok = bool(rotation.get("ok")) if isinstance(rotation, dict) else bool(rotation)
         if rotation_ok:
             reset_generic_flow_profile_failures_after_happ_rotation(manager)
