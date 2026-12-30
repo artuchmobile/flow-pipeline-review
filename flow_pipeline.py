@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K"
+PIPELINE_VERSION = "2026-12-30-V88.10.14-SELECTABLE-NO-VPN"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -712,12 +712,24 @@ FLOW_ADGUARD_DRAIN_LOG_INTERVAL_SECONDS = 15.0
 
 
 def normalize_flow_vpn_provider(value: Any, default: str = "happ") -> str:
-    raw = str(value or "").strip().casefold().replace(" ", "").replace("-", "")
+    raw = (
+        str(value or "").strip().casefold()
+        .replace(" ", "").replace("-", "").replace("_", "")
+    )
+    if raw in {"none", "novpn", "off", "disabled", "false", "безvpn", "direct"}:
+        return "none"
     if raw in {"adguard", "adguardvpn", "ag"}:
         return "adguard"
     if raw in {"happ", "happvpn"}:
         return "happ"
-    return "adguard" if str(default or "").casefold().startswith("adguard") else "happ"
+
+    fallback = (
+        str(default or "happ").strip().casefold()
+        .replace(" ", "").replace("-", "").replace("_", "")
+    )
+    if fallback in {"none", "novpn", "off", "disabled", "false", "безvpn", "direct"}:
+        return "none"
+    return "adguard" if fallback in {"adguard", "adguardvpn", "ag"} else "happ"
 
 
 def is_adguard_vpn_recovery_error(error: Any) -> bool:
@@ -13459,6 +13471,11 @@ class FlowVpnRotationCoordinator:
         self.last_result: dict[str, Any] = {}
 
     async def _call_rotator(self, reason: str) -> dict[str, Any]:
+        if self.provider == "none":
+            return {
+                "ok": False, "rotated": False, "provider": "none", "skipped": True,
+                "message": "No VPN mode is selected; automatic VPN rotation is disabled.",
+            }
         try:
             if self.rotation_callable is not None:
                 raw = await asyncio.to_thread(self.rotation_callable, reason)
@@ -13607,6 +13624,11 @@ class FlowVpnRotationCoordinator:
 
     async def rotate_from_active_generation(self, reason: str) -> dict[str, Any]:
         """Park the failed task and rotate only after every other Flow task has drained."""
+        if self.provider == "none":
+            return {
+                "ok": False, "rotated": False, "provider": "none", "skipped": True,
+                "message": "No VPN mode is selected; emergency VPN rotation was skipped.",
+            }
         parked = False
         owns_rotation = False
         try:
@@ -18373,7 +18395,11 @@ class FlowController:
                     await self._clear_flow_scoped_cookies()
                 except Exception as exc:
                     log.warning("[Flow Rate Limit Recovery] Ошибка очистки Flow cookies: %s", str(exc)[:180])
-                if FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY and rate_limit_attempt == 1:
+                if (
+                    FLOW_RATE_LIMIT_ROTATE_VPN_ON_FIRST_RECOVERY
+                    and rate_limit_attempt == 1
+                    and _ACTIVE_FLOW_VPN_PROVIDER != "none"
+                ):
                     log.warning("[Flow Rate Limit Recovery] Включена VPN-ротация на первом recovery-раунде.")
                     await asyncio.to_thread(rotate_adguard_windows_vpn, f"{profile_name}: {marker}")
                 else:
@@ -36214,14 +36240,22 @@ def run_gui(
     combo_channel.bind("<<ComboboxSelected>>", maybe_infer_language_for_channel)
 
     ttk.Label(root, text="VPN для Google Flow:", font=("Arial", 10, "bold")).pack(pady=(12, 3))
-    vpn_provider_labels = {"HAPP": "happ", "AdGuard VPN": "adguard"}
+    vpn_provider_labels = {
+        "HAPP": "happ",
+        "AdGuard VPN": "adguard",
+        "Без VPN": "none",
+    }
     saved_vpn_provider = normalize_flow_vpn_provider(saved_settings.get("vpn_provider", "happ"))
     combo_vpn_provider = ttk.Combobox(root, values=list(vpn_provider_labels.keys()), width=50, state="readonly")
     combo_vpn_provider.current(list(vpn_provider_labels.values()).index(saved_vpn_provider))
     combo_vpn_provider.pack()
     ttk.Label(
         root,
-        text="AdGuard: ротация IP раз в час и аварийно; HAPP: только аварийное переключение. Активен только выбранный VPN.",
+        text=(
+            "AdGuard: ротация IP раз в час и аварийно; HAPP: только аварийно. "
+            "Без VPN: пайплайн не переключает VPN и использует текущий сетевой маршрут. "
+            "Сам VPN в Windows эта настройка не включает и не выключает."
+        ),
         justify="center", wraplength=560,
     ).pack(pady=(2, 4))
 
@@ -36618,7 +36652,16 @@ async def run_pipeline(
     selected_text_provider = set_active_text_provider(text_provider)
     _ACTIVE_FLOW_VPN_PROVIDER = normalize_flow_vpn_provider(vpn_provider)
     log.info("[Text Provider] Активен %s | Gemini persistent model/key/proxy router", selected_text_provider.upper())
-    log.info("[Flow VPN] Выбран провайдер %s; второй VPN не будет переключаться.", _ACTIVE_FLOW_VPN_PROVIDER.upper())
+    if _ACTIVE_FLOW_VPN_PROVIDER == "none":
+        log.warning(
+            "[Flow VPN] Выбран режим «Без VPN»: пайплайн не будет выполнять плановую "
+            "или аварийную VPN-ротацию; используется текущий сетевой маршрут."
+        )
+    else:
+        log.info(
+            "[Flow VPN] Выбран провайдер %s; автоматическое управление вторым VPN отключено.",
+            _ACTIVE_FLOW_VPN_PROVIDER.upper(),
+        )
     channel_dir = INPUT_ROOT / channel_name
     if not channel_dir.exists():
         raise RuntimeError(f"Канал не найден: {channel_dir}")
@@ -36705,7 +36748,11 @@ async def run_pipeline(
         log.info("Нет незавершённых проектов в %s", channel_dir)
         return
 
-    _FLOW_VPN_COORDINATOR = FlowVpnRotationCoordinator(_ACTIVE_FLOW_VPN_PROVIDER)
+    _FLOW_VPN_COORDINATOR = (
+        None
+        if _ACTIVE_FLOW_VPN_PROVIDER == "none"
+        else FlowVpnRotationCoordinator(_ACTIVE_FLOW_VPN_PROVIDER)
+    )
     try:
         async with async_playwright() as playwright:
             manager.parallel_worker_pool = ParallelFlowWorkerPool(manager, playwright)
