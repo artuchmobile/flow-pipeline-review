@@ -16,7 +16,7 @@ def _function(name: str):
 
 
 def test_version_marker():
-    assert 'PIPELINE_VERSION = "2026-12-30-V88.10.17-ADGUARD-ROTATION-WORKER-FIX"' in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-31-V88.10.18-CONDITIONAL-COMPACT-VIDEO-PROMPTS"' in SOURCE
 
 
 def test_adguard_fallback_paths_use_the_existing_isolated_worker():
