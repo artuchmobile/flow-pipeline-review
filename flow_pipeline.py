@@ -1264,8 +1264,10 @@ def _flow_video_strip_marker_paragraphs(prompt: str, markers: tuple[str, ...] | 
             position = value.casefold().find(str(marker).casefold())
             if position < 0:
                 break
-            previous_break = value.rfind("\n\n", 0, position)
-            paragraph_start = previous_break + 2 if previous_break >= 0 else 0
+            # All policy section markers are line-oriented. Start at this line,
+            # not at the previous blank paragraph: several independent prompt blocks
+            # are sometimes adjacent with only one newline between them.
+            paragraph_start = value.rfind("\n", 0, position) + 1
             line_only_markers = (
                 "MINOR FULL-CLOTHING REQUIREMENT:",
                 "ANIMAL-SIMILE NON-MATERIALIZATION:",
