@@ -213,8 +213,59 @@ def test_main_pipeline_delegates_adguard_ui_to_the_isolated_worker():
     assert "from adguard_rotator import rotate_adguard_windows_vpn" not in SOURCE
     assert "from adguard_rotator import rotate_adguard_windows_vpn" in worker
     assert "await _run_adguard_rotation_worker(reason)" in SOURCE
-    assert "2026-12-29-V88.10.13-COMPACT-PROMPTS-NATIVE-NB3-2K" in SOURCE
+    assert "2026-12-30-V88.10.14-SELECTABLE-NO-VPN" in SOURCE
 
+
+
+def test_no_vpn_mode_normalizes_without_falling_back_to_a_provider():
+    namespace = _namespace(_function("normalize_flow_vpn_provider"))
+    normalize = namespace["normalize_flow_vpn_provider"]
+
+    for value in ("none", "no vpn", "off", "disabled", "без vpn", "direct"):
+        assert normalize(value) == "none", value
+
+    assert normalize("unknown", default="none") == "none"
+    assert normalize("unknown") == "happ"
+    assert normalize("AdGuard VPN") == "adguard"
+
+
+def test_no_vpn_mode_never_calls_any_rotation_callable():
+    async def exercise():
+        calls = []
+        coordinator = _coordinator_type()(
+            "none",
+            rotation_interval_seconds=0.0,
+            rotation_callable=lambda reason: calls.append(reason) or "must-not-run",
+        )
+        coordinator.last_rotation_at = time.monotonic() - 7200.0
+
+        await coordinator.enter_generation()
+        assert coordinator.active_generations == 1
+        assert coordinator.rotation_in_progress is False
+
+        scheduled = await coordinator._call_rotator("test scheduled")
+        emergency = await coordinator.rotate_from_active_generation("test emergency")
+
+        assert scheduled["skipped"] is True
+        assert emergency["skipped"] is True
+        assert scheduled["provider"] == "none"
+        assert emergency["provider"] == "none"
+        assert calls == [], "No-VPN mode must never call HAPP/AdGuard rotation."
+
+        await coordinator.leave_generation()
+        assert coordinator.active_generations == 0
+
+    asyncio.run(exercise())
+
+
+def test_gui_exposes_no_vpn_and_run_pipeline_disables_coordinator():
+    assert '"Без VPN": "none"' in SOURCE
+    assert "используется текущий сетевой маршрут" in SOURCE
+    run_pipeline = _function("run_pipeline")
+    source = ast.get_source_segment(SOURCE, run_pipeline)
+    assert '_ACTIVE_FLOW_VPN_PROVIDER == "none"' in source
+    assert "_FLOW_VPN_COORDINATOR = (" in source
+    assert "else FlowVpnRotationCoordinator(_ACTIVE_FLOW_VPN_PROVIDER)" in source
 
 def main():
     test_adguard_worker_success_result_is_decoded()
@@ -223,7 +274,10 @@ def main():
     test_cancelled_hourly_rotation_releases_gate()
     test_emergency_rotation_drain_timeout_releases_gate()
     test_main_pipeline_delegates_adguard_ui_to_the_isolated_worker()
-    print("V88.10.10 bounded AdGuard worker, drain timeout and gate cleanup regressions: PASS")
+    test_no_vpn_mode_normalizes_without_falling_back_to_a_provider()
+    test_no_vpn_mode_never_calls_any_rotation_callable()
+    test_gui_exposes_no_vpn_and_run_pipeline_disables_coordinator()
+    print("V88.10.14 VPN provider selection and bounded rotation regressions: PASS")
 
 
 if __name__ == "__main__":
