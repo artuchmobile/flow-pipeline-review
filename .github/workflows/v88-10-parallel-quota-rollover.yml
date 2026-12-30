@@ -1,4 +1,4 @@
-name: V88.10.16 non-blocking project finalization and Flow quota regressions
+name: V88.10.17 AdGuard worker routing, non-blocking finalization and Flow quota regressions
 on:
   push:
     branches:
@@ -8,6 +8,7 @@ on:
       - chatgpt/v88-10-14-selectable-no-vpn-2026-12-30
       - chatgpt/v88-10-15-nanobanana3-quota-cooldown-2026-12-30
       - chatgpt/v88-10-16-nonblocking-finalization-2026-12-30
+      - chatgpt/v88-10-17-adguard-worker-fix-2026-12-30
   pull_request:
     paths:
       - flow_pipeline.py
@@ -18,6 +19,7 @@ on:
       - tests/test_v88109_vpn_rotation_regressions.py
       - tests/test_v881015_nano_banana3_quota_cooldown.py
       - tests/test_v881016_nonblocking_project_finalization.py
+      - tests/test_v881017_adguard_worker_routing.py
       - .github/workflows/v88-10-parallel-quota-rollover.yml
 jobs:
   regression:
@@ -48,3 +50,6 @@ jobs:
       - name: Run non-blocking project finalization regressions
         run: |
           python tests/test_v881016_nonblocking_project_finalization.py
+      - name: Run AdGuard worker routing regressions
+        run: |
+          python tests/test_v881017_adguard_worker_routing.py
