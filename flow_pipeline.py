@@ -32619,7 +32619,7 @@ async def process_project(
     if state.data.get("final", {}).get("done") and not manual_reopen_requested:
         final_candidate = Path(str(state.data.get("final", {}).get("video", "")))
         if final_candidate.is_file() and final_delivery_outputs_ready(folder, final_candidate):
-            if finalize_project_folder(folder, final_candidate):
+            if await asyncio.to_thread(finalize_project_folder, folder, final_candidate):
                 return True
             log.warning(
                 "[Project Cleanup] Готовые результаты уже есть, но исходная папка не удалена. Повторю очистку после дальнейшей проверки.")
