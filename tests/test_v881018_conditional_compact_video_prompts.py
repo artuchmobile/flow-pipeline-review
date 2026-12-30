@@ -140,6 +140,19 @@ VISIBLE SCENE TEXT LANGUAGE: Polish.
     assert "PREGNANCY SAFETY" not in result
 
 
+def test_animal_simile_does_not_trigger_real_animal_safety():
+    prompt = """
+A woman watches her son across the dining table with a gaze like a bird of prey. Her lips remain closed. Warm pendant light, restrained three-quarter shot.
+
+- CAST LOCK: CAST=SUPPORTING is binding.
+VISIBLE SCENE TEXT LANGUAGE: Polish.
+""".strip()
+    result = compact(prompt)
+
+    assert "METAPHOR LOCK" in result
+    assert "ANIMAL SAFETY" not in result
+
+
 def test_character_reference_is_identity_only_and_compaction_is_idempotent():
     prompt = """
 REFERENCE-DRIVEN VIDEO MOTION — use attached references to preserve identity and create real motion.
@@ -189,6 +202,7 @@ def main():
     test_object_only_scene_does_not_receive_irrelevant_character_safety_blocks()
     test_minor_scene_gets_full_clothing_and_vulnerable_frame_locks()
     test_animal_and_sensitive_topic_rules_are_added_only_when_relevant()
+    test_animal_simile_does_not_trigger_real_animal_safety()
     test_character_reference_is_identity_only_and_compaction_is_idempotent()
     test_retry_after_wrong_media_type_keeps_one_stronger_video_directive()
     print("V88.10.18 conditional compact Flow video prompt regressions: PASS")
