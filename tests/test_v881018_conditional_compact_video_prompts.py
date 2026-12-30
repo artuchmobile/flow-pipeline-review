@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import re
 from pathlib import Path
 from typing import Any
@@ -163,7 +164,10 @@ VEO SILENT VISUAL-ONLY LOCK — silent visual-only video.
     assert "SHOT FRAMING — MEDIUM THREE-QUARTER VIEW" in result
     assert "CANONICAL CHARACTER IDENTITY LOCK — preserve each selected character" in result
     assert "INTRO SILENT-VISUAL POLICY" not in result
-    assert result == repeated
+    assert result == repeated, "\\n".join(difflib.unified_diff(
+        result.splitlines(), repeated.splitlines(),
+        fromfile="first_compaction", tofile="second_compaction", lineterm="",
+    ))
 
 
 def test_retry_after_wrong_media_type_keeps_one_stronger_video_directive():
