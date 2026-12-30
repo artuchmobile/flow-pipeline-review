@@ -1461,6 +1461,7 @@ def compact_flow_video_prompt(
     # Strip repeated or over-broad global blocks; they are rebuilt below in a compact form.
     remove_markers = [
         FLOW_VIDEO_OUTPUT_MARKER,
+        "FLOW VIDEO PROMPT COMPACT RULES —",
         "REFERENCE-DRIVEN VIDEO MOTION —",
         "YOUTUBE CONTENT SAFETY CONSTRAINTS",
         "V88.2.1 LITERAL VISUAL SEMANTICS:",
@@ -1522,18 +1523,18 @@ def compact_flow_video_prompt(
         "VISIBLE SCENE TEXT LANGUAGE:" in base
         or "SETTING-BASED VISIBLE TEXT LANGUAGE:" in base
     )
-    cast_lock_match = re.search(r"(?im)^\s*-?\s*CAST LOCK:\s*(.*?)\s*$", base)
+    cast_lock_match = re.search(r"(?im)^\s*-?\s*CAST LOCK\s*[:—-]\s*(.*?)\s*$", original)
     cast_lock_text = cast_lock_match.group(1).strip() if cast_lock_match else ""
     cast_assignment = re.search(r"\bCAST\s*=\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\b", cast_lock_text, flags=re.IGNORECASE)
     if cast_lock_match:
-        base = re.sub(r"(?im)^\s*-?\s*CAST LOCK:.*(?:\n|$)", "", base, count=1)
+        base = re.sub(r"(?im)^\s*-?\s*CAST LOCK\s*[:—-].*(?:\n|$)", "", base, count=1)
         base = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", base).strip()
     cast_lock_value = (
         "CAST=" + cast_assignment.group(1).upper()
         if cast_assignment else
-        ("STRICTLY ZERO PEOPLE" if "STRICTLY ZERO PEOPLE" in cast_lock_text.upper() else cast_lock_text)
+        ("STRICTLY ZERO PEOPLE" if "STRICTLY ZERO PEOPLE" in cast_lock_text.upper() else re.split(r"[;.]", cast_lock_text)[0].strip())
     )
-    has_cast_lock = bool(cast_lock_match) or "CAST=" in base
+    has_cast_lock = bool(cast_lock_match) or "CAST=" in original
     has_location_lock = "V88.2.1 LOCATION LOCK:" in base
     has_story_anchor = "STORY WORLD CONTINUITY ANCHOR" in base
 
@@ -1620,7 +1621,7 @@ def compact_flow_video_prompt(
         )
 
     compacted = output_directive + "\n\n" + base
-    compacted += "\n\n" + "\n\n".join(rules)
+    compacted += "\n\nFLOW VIDEO PROMPT COMPACT RULES —\n" + "\n".join(rules)
     compacted = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", compacted)
     return compacted.strip()
 
