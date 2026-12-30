@@ -43,6 +43,10 @@ class FakeManager:
     def can_do(self, profile, kind):
         return kind == "image"
 
+    def nano_banana3_blocked_profiles(self, kind):
+        # These legacy rollover fixtures do not model Nano Banana 3 cooldowns.
+        return []
+
     def media_quota_reached(self, profile_name, kind):
         assert kind == "image"
         return self.quotas[profile_name] >= 20
