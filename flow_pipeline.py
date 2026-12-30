@@ -1353,6 +1353,9 @@ def compact_flow_video_prompt(
         "SCREEN-OVERLAY EXCLUSION:",
         "FLOW VIDEO AUDIO POLICY —",
         "INTRO SILENT-VISUAL POLICY —",
+        "MINOR FULL-CLOTHING REQUIREMENT:",
+        "ANIMAL-SIMILE NON-MATERIALIZATION:",
+        "NATURAL FACE SHADOW:",
     )
     scene_end_positions = [
         position for marker in evidence_markers
@@ -1519,7 +1522,18 @@ def compact_flow_video_prompt(
         "VISIBLE SCENE TEXT LANGUAGE:" in base
         or "SETTING-BASED VISIBLE TEXT LANGUAGE:" in base
     )
-    has_cast_lock = "CAST LOCK:" in base or "CAST=" in base
+    cast_lock_match = re.search(r"(?im)^\\s*-?\\s*CAST LOCK:\\s*(.*?)\\s*$", base)
+    cast_lock_text = cast_lock_match.group(1).strip() if cast_lock_match else ""
+    cast_assignment = re.search(r"\\bCAST\\s*=\\s*(NONE|PROTAGONIST|SUPPORTING|BOTH)\\b", cast_lock_text, flags=re.IGNORECASE)
+    if cast_lock_match:
+        base = re.sub(r"(?im)^\\s*-?\\s*CAST LOCK:.*(?:\\n|$)", "", base, count=1)
+        base = re.sub(r"\\n[ \\t]*\\n(?:[ \\t]*\\n)+", "\\n\\n", base).strip()
+    cast_lock_value = (
+        "CAST=" + cast_assignment.group(1).upper()
+        if cast_assignment else
+        ("STRICTLY ZERO PEOPLE" if "STRICTLY ZERO PEOPLE" in cast_lock_text.upper() else cast_lock_text)
+    )
+    has_cast_lock = bool(cast_lock_match) or "CAST=" in base
     has_location_lock = "V88.2.1 LOCATION LOCK:" in base
     has_story_anchor = "STORY WORLD CONTINUITY ANCHOR" in base
 
@@ -1560,7 +1574,8 @@ def compact_flow_video_prompt(
             "WORLD AND LIGHT — derive place, era, architecture, materials and lighting only from project context and current narration; no anachronisms."
         )
     if has_cast_lock:
-        rules.append("CAST LOCK — obey the existing CAST assignment exactly; add no unassigned people.")
+        cast_scope = cast_lock_value or "obey the existing CAST assignment"
+        rules.append(f"CAST LOCK — {cast_scope}; show no unassigned or incidental people.")
     if visible_people:
         rules.append(
             "NATURAL FACE SHADOW — visible faces retain readable natural contours and ambient shadow detail; never use a featureless black face mask."
