@@ -213,7 +213,7 @@ def test_main_pipeline_delegates_adguard_ui_to_the_isolated_worker():
     assert "from adguard_rotator import rotate_adguard_windows_vpn" not in SOURCE
     assert "from adguard_rotator import rotate_adguard_windows_vpn" in worker
     assert "await _run_adguard_rotation_worker(reason)" in SOURCE
-    assert "2026-12-30-V88.10.14-SELECTABLE-NO-VPN" in SOURCE
+    assert "2026-12-30-V88.10.15-NANOBANANA3-QUOTA-COOLDOWN" in SOURCE
 
 
 
