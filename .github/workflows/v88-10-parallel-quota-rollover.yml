@@ -1,4 +1,4 @@
-name: V88.10.17 AdGuard worker routing, non-blocking finalization and Flow quota regressions
+name: V88.10.18 conditional compact video prompts, AdGuard worker routing and Flow quota regressions
 on:
   push:
     branches:
@@ -9,6 +9,7 @@ on:
       - chatgpt/v88-10-15-nanobanana3-quota-cooldown-2026-12-30
       - chatgpt/v88-10-16-nonblocking-finalization-2026-12-30
       - chatgpt/v88-10-17-adguard-worker-fix-2026-12-30
+      - chatgpt/v88-10-18-conditional-compact-prompts-2026-12-31
   pull_request:
     paths:
       - flow_pipeline.py
@@ -20,6 +21,7 @@ on:
       - tests/test_v881015_nano_banana3_quota_cooldown.py
       - tests/test_v881016_nonblocking_project_finalization.py
       - tests/test_v881017_adguard_worker_routing.py
+      - tests/test_v881018_conditional_compact_video_prompts.py
       - .github/workflows/v88-10-parallel-quota-rollover.yml
 jobs:
   regression:
@@ -53,3 +55,6 @@ jobs:
       - name: Run AdGuard worker routing regressions
         run: |
           python tests/test_v881017_adguard_worker_routing.py
+      - name: Run conditional compact video prompt regressions
+        run: |
+          python tests/test_v881018_conditional_compact_video_prompts.py
