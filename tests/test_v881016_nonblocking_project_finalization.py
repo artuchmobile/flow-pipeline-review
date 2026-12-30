@@ -37,7 +37,7 @@ def _thread_targets(node: ast.AST) -> set[str]:
 
 
 def test_pipeline_version_and_finalization_scheduler_handoff():
-    assert 'PIPELINE_VERSION = "2026-12-30-V88.10.16-NONBLOCKING-PROJECT-FINALIZATION"' in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-30-V88.10.17-ADGUARD-ROTATION-WORKER-FIX"' in SOURCE
 
     process = _function("process_project")
     process_text = ast.get_source_segment(SOURCE, process) or ""
