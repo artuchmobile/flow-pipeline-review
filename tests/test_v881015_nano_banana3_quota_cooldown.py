@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ast
+import logging
 import re
 import threading
 import time
@@ -39,7 +40,7 @@ def test_detector_uses_safe_fallback_if_reset_duration_missing():
 def test_only_pro_image_tasks_are_blocked_and_expire_cleanly():
     helper = _function("flow_profile_uses_native_2k_images")
     method = _function("model_quota_blocked", _class("FlowAccountManager"))
-    ns = {"Any": Any, "time": time}
+    ns = {"Any": Any, "time": time, "log": logging.getLogger("nb3-test")}
     exec(compile(ast.Module(body=[helper, method], type_ignores=[]), "nb3_filter_test.py", "exec"), ns)
     class FakeManager:
         model_quota_blocked = ns["model_quota_blocked"]
