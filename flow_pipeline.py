@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-30-V88.10.14-SELECTABLE-NO-VPN"
+PIPELINE_VERSION = "2026-12-30-V88.10.15-NANOBANANA3-QUOTA-COOLDOWN"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -758,6 +758,9 @@ FLOW_QUOTA_RECHECK_INTERVAL_SECONDS = 10 * 60  # while waiting for any available
 FLOW_QUOTA_RECHECK_ERROR_SECONDS = 3 * 60
 FLOW_QUOTA_WAIT_LOG_INTERVAL_SECONDS = 5 * 60
 FLOW_SESSION_VIDEO_LIMIT = 10
+FLOW_NANO_BANANA3_QUOTA_SAFETY_MARGIN_SECONDS = 90
+FLOW_NANO_BANANA3_QUOTA_FALLBACK_SECONDS = 15 * 60
+FLOW_NANO_BANANA3_QUOTA_WAIT_LOG_INTERVAL_SECONDS = 5 * 60
 
 # Start one fresh Flow Agent conversation for each newly opened Chrome profile,
 # using the current History (forum) -> Create new session UI.
@@ -12790,6 +12793,25 @@ class FlowQuotaError(RuntimeError):
     pass
 
 
+class FlowNanoBanana3QuotaError(FlowQuotaError):
+    def __init__(self, marker: str, reset_after_seconds: float):
+        self.marker = str(marker or "Nano Banana 3 image quota exhausted")
+        self.reset_after_seconds = max(60.0, float(reset_after_seconds or FLOW_NANO_BANANA3_QUOTA_FALLBACK_SECONDS))
+        self.reset_at = time.time() + self.reset_after_seconds
+        super().__init__(
+            f"Nano Banana 3 image quota exhausted; profile cooldown until reset "
+            f"({self.reset_after_seconds / 60.0:.1f} min): {self.marker}"
+        )
+
+
+class FlowNanoBanana3QuotaWaitError(RuntimeError):
+    def __init__(self, reset_at: float, profiles: list[str] | None = None):
+        self.reset_at = float(reset_at)
+        self.profiles = list(profiles or [])
+        names = ", ".join(self.profiles) if self.profiles else "unknown profiles"
+        super().__init__(f"Nano Banana 3 image quota cooldown active for {names}; next reset at {self.reset_at:.0f}")
+
+
 def should_use_flow_quic_toggle_recovery(error_or_marker: Exception | str) -> bool:
     """Allow only generic generation failures; policy, quota, audio and media-kind errors are excluded."""
     if isinstance(error_or_marker, (
@@ -14366,6 +14388,8 @@ class FlowAccountState:
     session_videos: int = 0
     quota_detected_at: float = 0.0
     quota_next_probe_at: float = 0.0
+    nano_banana3_reset_at: float = 0.0
+    nano_banana3_last_error: str = ""
 
 
 class FlowAccountManager:
@@ -14536,6 +14560,8 @@ class FlowAccountManager:
                 state = self.states[profile["name"]]
                 if not self.can_do(profile, kind) or state.status not in {"READY", "WORKING"}:
                     continue
+                if self.model_quota_blocked(profile, kind, now):
+                    continue
                 if state.paused_until > now:
                     continue
 
@@ -14552,7 +14578,10 @@ class FlowAccountManager:
         # leases held by other workers, resets only this media quota, and then leases
         # the next profile. Without this signal the pool shuts down and strands all
         # queued jobs in sequential fallback before choose_profile() can roll over.
-        return bool(round_eligible) and all_round_eligible_exhausted
+        return (
+            (bool(round_eligible) and all_round_eligible_exhausted)
+            or bool(self.nano_banana3_blocked_profiles(kind))
+        )
 
     def _invalidate_chrome_snapshot_cache(self) -> None:
         self._chrome_snapshot_cache_at = 0.0
@@ -14655,6 +14684,18 @@ class FlowAccountManager:
                 saved_quota_time = float(record.get("quota_detected_at", 0.0) or 0.0)
             except (TypeError, ValueError):
                 saved_quota_time = 0.0
+            try:
+                saved_nb3_reset_at = float(record.get("nano_banana3_reset_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                saved_nb3_reset_at = 0.0
+            if saved_nb3_reset_at > time.time():
+                state.nano_banana3_reset_at = saved_nb3_reset_at
+                state.nano_banana3_last_error = str(record.get("nano_banana3_last_error", "") or "")[:500]
+            else:
+                if saved_nb3_reset_at or state.nano_banana3_reset_at:
+                    changed = True
+                state.nano_banana3_reset_at = 0.0
+                state.nano_banana3_last_error = ""
             if saved_status == "QUOTA_LIMIT" or saved_quota_time > 0:
                 state.status = "QUOTA_LIMIT"
                 state.quota_detected_at = saved_quota_time or time.time()
@@ -14719,6 +14760,8 @@ class FlowAccountManager:
                     "quota_detected_at": float(state.quota_detected_at or 0.0),
                     "quota_next_probe_at": float(state.quota_next_probe_at or 0.0),
                     "last_error": state.last_error[:500] if state.status == "QUOTA_LIMIT" else "",
+                    "nano_banana3_reset_at": float(state.nano_banana3_reset_at or 0.0),
+                    "nano_banana3_last_error": str(state.nano_banana3_last_error or "")[:500],
                     "updated_at": now_iso(),
                 }
             atomic_write_json(self.usage_state_path,
@@ -14788,6 +14831,60 @@ class FlowAccountManager:
     def media_quota_reached(self, profile_name: str, kind: str) -> bool:
         return self.media_quota_used(profile_name, kind) >= self.media_quota_limit(kind)
 
+    def model_quota_blocked(self, profile: dict[str, Any], kind: str, now: float | None = None) -> bool:
+        """Exclude a Pro/Nano Banana 3 profile from image work until its model quota resets."""
+        if kind != "image" or not flow_profile_uses_native_2k_images(profile):
+            return False
+        name = str(profile.get("name", ""))
+        state = self.states.get(name)
+        if state is None:
+            return False
+        current = float(now if now is not None else time.time())
+        with self.parallel_state_lock:
+            reset_at = float(getattr(state, "nano_banana3_reset_at", 0.0) or 0.0)
+            if reset_at <= 0.0:
+                return False
+            if reset_at > current:
+                return True
+            state.nano_banana3_reset_at = 0.0
+            state.nano_banana3_last_error = ""
+            self._save_persistent_session_usage()
+            log.info("[Flow Nano Banana 3 Quota] %s cooldown expired; profile is eligible for a fresh preflight check.", name)
+            return False
+
+    def nano_banana3_blocked_profiles(self, kind: str) -> list[tuple[str, float]]:
+        """Return profile/reset pairs; this never opens Chrome or probes the Flow UI."""
+        if kind != "image":
+            return []
+        blocked: list[tuple[str, float]] = []
+        now = time.time()
+        with self.parallel_state_lock:
+            for profile in self.profiles:
+                if not self.can_do(profile, kind):
+                    continue
+                if self.model_quota_blocked(profile, kind, now):
+                    state = self.states[profile["name"]]
+                    blocked.append((str(profile["name"]), float(state.nano_banana3_reset_at)))
+        return blocked
+
+    def mark_nano_banana3_quota(self, profile_name: str, reset_at: float, reason: str) -> None:
+        """Temporarily block only Nano Banana 3 image generation for this account."""
+        with self.parallel_state_lock:
+            state = self.states[profile_name]
+            state.nano_banana3_reset_at = max(
+                float(state.nano_banana3_reset_at or 0.0), float(reset_at or 0.0)
+            )
+            state.nano_banana3_last_error = str(reason or "")[:500]
+            effective_reset = float(state.nano_banana3_reset_at)
+            self._save_persistent_session_usage()
+        log.warning(
+            "[Flow Nano Banana 3 Quota] %s: Nano Banana 3 image-only cooldown until %s (%.1f min). "
+            "The account remains eligible for other media/models when otherwise allowed.",
+            profile_name, datetime.fromtimestamp(effective_reset).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+            max(0.0, effective_reset - time.time()) / 60.0,
+        )
+
+
     def session_limit_reached(self, profile_name: str) -> bool:
         """True only after BOTH media-specific limits have been reached."""
         return (
@@ -14808,6 +14905,8 @@ class FlowAccountManager:
                 if not self._profile_lease_available(profile):
                     continue
                 if kind and not self.can_do(profile, kind):
+                    continue
+                if kind and self.model_quota_blocked(profile, kind, now):
                     continue
                 # Each media type consumes its own allowance. A profile that has
                 # used 10 videos can still contribute up to 20 images, and vice versa.
@@ -14837,6 +14936,7 @@ class FlowAccountManager:
                 active_state = self.states[self.active_profile_name]
                 if (
                         self.can_do(active, kind)
+                        and not self.model_quota_blocked(active, kind, now)
                         and not self.media_quota_reached(self.active_profile_name, kind)
                         and active_state.paused_until <= now
                         and active_state.status in {"READY", "WORKING"}
@@ -14862,6 +14962,7 @@ class FlowAccountManager:
                 other_worker_busy = [
                     p for p in self.profiles
                     if self.can_do(p, kind)
+                    and not self.model_quota_blocked(p, kind, now)
                     and self.states[p["name"]].paused_until <= now
                     and self.states[p["name"]].status in {"READY", "WORKING"}
                     and not self._profile_lease_available(p)
@@ -14877,6 +14978,7 @@ class FlowAccountManager:
                 eligible = [
                     p for p in self.profiles
                     if self.can_do(p, kind)
+                       and not self.model_quota_blocked(p, kind, now)
                        and self.states[p["name"]].paused_until <= now
                        and self.states[p["name"]].status in {"READY", "WORKING"}
                 ]
@@ -14927,6 +15029,12 @@ class FlowAccountManager:
                     self._save_persistent_session_usage()
                     candidates = self.available_profiles(kind)
                 if not candidates:
+                    model_blocked = self.nano_banana3_blocked_profiles(kind)
+                    if model_blocked:
+                        next_model_reset = min(reset_at for _name, reset_at in model_blocked)
+                        raise FlowNanoBanana3QuotaWaitError(
+                            next_model_reset, [name for name, _reset_at in model_blocked]
+                        )
                     quota_blocked = [
                         p["name"] for p in self.profiles
                         if self.can_do(p, kind) and self.states[p["name"]].status == "QUOTA_LIMIT"
@@ -14972,6 +15080,10 @@ class FlowAccountManager:
                             reason = f"cooldown for {max(0, int(state.paused_until - now))}s"
                         elif not self.can_do(startup, kind):
                             reason = f"supports_video={startup.get('supports_video')} does not allow {kind}"
+                        elif self.model_quota_blocked(startup, kind, now):
+                            reset_at = float(state.nano_banana3_reset_at or 0.0) if state is not None else 0.0
+                            remaining = max(0, int(reset_at - now))
+                            reason = f"Nano Banana 3 image quota cooldown for {remaining}s"
                         elif self.media_quota_reached(self.startup_profile, kind):
                             reason = f"profile has reached its {kind} quota ({self.media_quota_used(self.startup_profile, kind)}/{self.media_quota_limit(kind)})"
                         else:
@@ -15244,6 +15356,48 @@ class FlowAccountManager:
 
     def snapshot(self) -> dict[str, Any]:
         return {name: asdict(state) for name, state in self.states.items()}
+
+    async def wait_for_nano_banana3_quota_reset(self, playwright, kind: str) -> bool:
+        """Keep the current project queued until an image-capable account can run again."""
+        last_wait_log = 0.0
+        while True:
+            # Probe only generic Flow Agent QUOTA_LIMIT accounts. NB3 cooldowns
+            # use a separate timestamp/status and are deliberately never opened here.
+            await self.recheck_quota_profiles(playwright)
+            now = time.time()
+            with self.parallel_state_lock:
+                usable = any(
+                    self.can_do(profile, kind)
+                    and self.states[profile["name"]].status in {"READY", "WORKING"}
+                    and self.states[profile["name"]].paused_until <= now
+                    and not self.model_quota_blocked(profile, kind, now)
+                    for profile in self.profiles
+                )
+                generic_quota = [
+                    self.states[p["name"]].quota_next_probe_at or now
+                    for p in self.profiles
+                    if self.can_do(p, kind) and self.states[p["name"]].status == "QUOTA_LIMIT"
+                ]
+            if usable:
+                log.info("[Flow Nano Banana 3 Quota Wait] At least one eligible profile is available again.")
+                return True
+            blocked = self.nano_banana3_blocked_profiles(kind)
+            if not blocked:
+                if generic_quota:
+                    return await self.wait_for_quota_reset(playwright, kind)
+                return True
+            reset_at = min(value for _name, value in blocked)
+            next_event = min([reset_at] + generic_quota) if generic_quota else reset_at
+            if now - last_wait_log >= FLOW_NANO_BANANA3_QUOTA_WAIT_LOG_INTERVAL_SECONDS:
+                minutes = max(0, int((reset_at - now) / 60))
+                log.warning(
+                    "[Flow Nano Banana 3 Quota Wait] No Nano Banana 3 image profile is currently usable. "
+                    "The current project stays active; locked NB3 profiles will not be opened. "
+                    "Earliest model reset in about %s min.", minutes,
+                )
+                last_wait_log = now
+            await asyncio.sleep(max(1.0, min(60.0, next_event - now if next_event > now else 1.0)))
+
 
 
 # ============================================================================
@@ -16155,6 +16309,45 @@ def detect_flow_agent_quota_banner(raw_text: str, baseline_text: str = "") -> st
     if "quota" in text and "limit" in text:
         return "quota + limit"
     return None
+
+def detect_flow_nano_banana3_image_quota(raw_text: str) -> dict[str, Any] | None:
+    """Detect an explicit Nano Banana 3 zero-image banner and parse its reset countdown."""
+    text = re.sub(r"\s+", " ", str(raw_text or "")).casefold().replace("’", "'").strip()
+    if not re.search(r"\bnano\s+banana\s+3\b", text):
+        return None
+    zero_left = (
+        re.search(r"\b0\s+images?\s+(?:left|remaining|available)\b", text)
+        or re.search(r"\bno\s+images?\s+(?:left|remaining|available)\b", text)
+    )
+    if not zero_left:
+        return None
+    reset_clause = re.search(r"\bresets?\s+in\s+(.+?)(?:[.;]|$)", text)
+    seconds = 0.0
+    if reset_clause:
+        units = re.findall(
+            r"(\d+(?:[.,]\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b",
+            reset_clause.group(1),
+        )
+        for amount_text, unit in units:
+            amount = float(amount_text.replace(",", "."))
+            unit = unit.casefold()
+            if unit.startswith(("second", "sec")):
+                multiplier = 1.0
+            elif unit.startswith(("minute", "min")):
+                multiplier = 60.0
+            elif unit.startswith(("hour", "hr")):
+                multiplier = 3600.0
+            else:
+                multiplier = 86400.0
+            seconds += amount * multiplier
+    if seconds <= 0.0:
+        seconds = float(FLOW_NANO_BANANA3_QUOTA_FALLBACK_SECONDS)
+    seconds = max(60.0, seconds) + float(FLOW_NANO_BANANA3_QUOTA_SAFETY_MARGIN_SECONDS)
+    return {
+        "marker": "Nano Banana 3 has 0 images left",
+        "reset_after_seconds": seconds,
+    }
+
 
 
 async def _flow_collect_video_sources_after_open(page: Any, target: Any, wait_seconds: float = 7.0) -> tuple[list[str], bool]:
@@ -18911,6 +19104,12 @@ class FlowController:
             )
         if "captcha" in text and "verify" in text:
             raise FlowPolicyBlockError("Flow requires verification/CAPTCHA")
+        nano_banana3_quota = detect_flow_nano_banana3_image_quota(raw_text)
+        if nano_banana3_quota:
+            raise FlowNanoBanana3QuotaError(
+                nano_banana3_quota["marker"],
+                nano_banana3_quota["reset_after_seconds"],
+            )
         quota_marker = detect_flow_agent_quota_banner(raw_text)
         if quota_marker:
             raise FlowQuotaError(f"Flow Agent quota/limit detected: {quota_marker}")
@@ -22429,6 +22628,16 @@ async def generate_flow_with_failover(
         except _FlowProfilesTemporarilyBusy:
             await asyncio.sleep(0.20)
             continue
+        except FlowNanoBanana3QuotaWaitError as wait_error:
+            log.warning(
+                "[Flow Nano Banana 3 Quota Wait] All currently usable image profiles are cooling down; "
+                "waiting for reset before selecting another account. Profiles=%s",
+                ", ".join(wait_error.profiles) or "unknown",
+            )
+            await manager.wait_for_nano_banana3_quota_reset(playwright, kind)
+            tried.clear()
+            profile_attempts = 0
+            continue
         except Exception as selection_error:
             if not isinstance(last_error, FlowQuotaError):
                 last_error = selection_error
@@ -22503,6 +22712,26 @@ async def generate_flow_with_failover(
                 manager.active_controller = None
                 manager.active_profile_name = None
                 raise
+            except FlowNanoBanana3QuotaError as e:
+                manager.mark_nano_banana3_quota(profile["name"], e.reset_at, str(e))
+                last_error = e
+                log.warning(
+                    "[Flow Failover] %s has exhausted only the Nano Banana 3 image allowance; "
+                    "skipping this profile until its reset and trying the next account (%.1f min remaining).",
+                    profile["name"], max(0.0, e.reset_at - time.time()) / 60.0,
+                )
+                try:
+                    await controller.disconnect(close_chrome=True)
+                except Exception:
+                    pass
+                manager.active_controller = None
+                manager.active_profile_name = None
+                if profile_attempts >= max_profiles_to_try:
+                    await manager.wait_for_nano_banana3_quota_reset(playwright, kind)
+                    tried.clear()
+                    profile_attempts = 0
+                continue
+
             except FlowQuotaError as e:
                 manager.mark_quota(profile["name"], str(e))
                 last_error = e
@@ -22542,6 +22771,26 @@ async def generate_flow_with_failover(
                 manager.active_profile_name = None
                 manager.index = (manager.profiles.index(profile) + 1) % len(manager.profiles)
                 continue
+            except FlowNanoBanana3QuotaError as e:
+                manager.mark_nano_banana3_quota(profile["name"], e.reset_at, str(e))
+                last_error = e
+                log.warning(
+                    "[Flow Failover] %s has exhausted only the Nano Banana 3 image allowance; "
+                    "skipping this profile until its reset and trying the next account (%.1f min remaining).",
+                    profile["name"], max(0.0, e.reset_at - time.time()) / 60.0,
+                )
+                try:
+                    await controller.disconnect(close_chrome=True)
+                except Exception:
+                    pass
+                manager.active_controller = None
+                manager.active_profile_name = None
+                if profile_attempts >= max_profiles_to_try:
+                    await manager.wait_for_nano_banana3_quota_reset(playwright, kind)
+                    tried.clear()
+                    profile_attempts = 0
+                continue
+
             except FlowQuotaError as e:
                 manager.mark_quota(profile["name"], str(e))
                 last_error = e
@@ -22711,6 +22960,26 @@ async def generate_flow_with_failover(
 
         except FlowPolicyBlockError:
             raise
+
+        except FlowNanoBanana3QuotaError as e:
+            manager.mark_nano_banana3_quota(profile["name"], e.reset_at, str(e))
+            last_error = e
+            log.warning(
+                "[Flow Failover] %s has exhausted only the Nano Banana 3 image allowance; "
+                "skipping this profile until its reset and trying the next account (%.1f min remaining).",
+                profile["name"], max(0.0, e.reset_at - time.time()) / 60.0,
+            )
+            try:
+                await controller.disconnect(close_chrome=True)
+            except Exception:
+                pass
+            manager.active_controller = None
+            manager.active_profile_name = None
+            if profile_attempts >= max_profiles_to_try:
+                await manager.wait_for_nano_banana3_quota_reset(playwright, kind)
+                tried.clear()
+                profile_attempts = 0
+            continue
 
         except FlowQuotaError as e:
             # A Flow Agent quota belongs to the active account, not to this scene.

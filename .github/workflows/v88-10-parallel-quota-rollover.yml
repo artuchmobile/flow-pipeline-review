@@ -6,6 +6,7 @@ on:
       - chatgpt/v88-10-12-simple-cookie-probe-2026-12-29
       - chatgpt/v88-10-13-compact-prompts-native-2k-2026-12-29
       - chatgpt/v88-10-14-selectable-no-vpn-2026-12-30
+      - chatgpt/v88-10-15-nanobanana3-quota-cooldown-2026-12-30
   pull_request:
     paths:
       - flow_pipeline.py
@@ -14,6 +15,7 @@ on:
       - tests/test_flow_simple_cookie_probe_regressions.py
       - tests/test_v881013_compact_prompts_native_2k.py
       - tests/test_v88109_vpn_rotation_regressions.py
+      - tests/test_v881015_nano_banana3_quota_cooldown.py
       - .github/workflows/v88-10-parallel-quota-rollover.yml
 jobs:
   regression:
@@ -38,3 +40,6 @@ jobs:
       - name: Run AdGuard worker regressions
         run: |
           python tests/test_v88109_vpn_rotation_regressions.py
+      - name: Run Nano Banana 3 quota cooldown regressions
+        run: |
+          python tests/test_v881015_nano_banana3_quota_cooldown.py
