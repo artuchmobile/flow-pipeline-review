@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-30-V88.10.15-NANOBANANA3-QUOTA-COOLDOWN"
+PIPELINE_VERSION = "2026-12-30-V88.10.16-NONBLOCKING-PROJECT-FINALIZATION"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -35461,6 +35461,9 @@ async def process_project(
         state.set_stage("montage")
         if finalization_started_event is not None:
             finalization_started_event.set()
+            # Let run_pipeline start the next project's Flow producer before this
+            # finalizer begins its blocking delivery work in background threads.
+            await asyncio.sleep(0)
         log.info(
             "[Project Overlap] %s: все сцены и Parallax готовы; началась финальная сборка. "
             "Следующий проект может генерировать Flow-медиа параллельно.", folder.name,
@@ -35546,7 +35549,8 @@ async def process_project(
                 1 if state.data["intro"]["done"] and Path(state.data["intro"]["output"]).exists()
                 else 0
             )
-            if not concatenate_videos(
+            if not await asyncio.to_thread(
+                    concatenate_videos,
                     all_parts, no_audio, state.work_dir, preserve_audio=False,
                     crossfade_duration=0.0, transition_start_index=transition_start_index,
                     transitions=transition_specs, expected_total=expected_montage_duration,
@@ -35584,14 +35588,16 @@ async def process_project(
             fon_files = list(FON_AUDIO_DIR.glob("*.*")) if FON_AUDIO_DIR.exists() else []
             music = None
             if ENABLE_BACKGROUND_MUSIC:
-                music = prepare_background_music(
+                music = await asyncio.to_thread(
+                    prepare_background_music,
                     fon_files,
                     get_duration(no_audio) or audio_duration,
                     state.work_dir,
                 )
             else:
                 log.info("🎵 [Audio] Фоновая музыка отключена")
-            if not add_audio_to_video(
+            if not await asyncio.to_thread(
+                    add_audio_to_video,
                     no_audio, audio_path, music, with_audio,
                     micro_sfx_times=sfx_events,
                     ambient_path=ambient_path,
@@ -35616,11 +35622,13 @@ async def process_project(
             final_state["title_source_sha256"] = ""
             final_state["title_variants_source_sha256"] = ""
             variants_path.unlink(missing_ok=True)
-            title_seed = generate_story_title_seed(
+            title_seed = await asyncio.to_thread(
+                generate_story_title_seed,
                 text_content, project_lang, fallback_name=folder.name,
                 channel_history_context=channel_history_context,
             )
-            title = translate_and_paraphrase_title(
+            title = await asyncio.to_thread(
+                translate_and_paraphrase_title,
                 title_seed, state.work_dir, project_lang, channel_history_context=channel_history_context,
             )
             final_state["title"] = title
@@ -35636,7 +35644,8 @@ async def process_project(
                     or title_variants_hash != story_source_sha256
                     or title_variants_need_russian_translation(variants_path, project_lang)
             ):
-                translate_and_paraphrase_title(
+                await asyncio.to_thread(
+                    translate_and_paraphrase_title,
                     title, state.work_dir, project_lang, channel_history_context=channel_history_context,
                 )
                 final_state["title_variants_source_sha256"] = story_source_sha256
@@ -35644,7 +35653,8 @@ async def process_project(
         state.data["final"]["title"] = title
 
         # Audit the actual candidate title with narration context. Keep the report with the project.
-        title_review = review_youtube_monetization_text(
+        title_review = await asyncio.to_thread(
+            review_youtube_monetization_text,
             full_transcription[:3500], title=title, mode="title, packaging, and narration context"
         )
         monetization_report["title_review"] = title_review
@@ -35671,7 +35681,8 @@ async def process_project(
                 or state.data["final"].get("title_variants_source_sha256") != story_source_sha256
                 or title_variants_need_russian_translation(variants_path, project_lang)
         ):
-            translate_and_paraphrase_title(
+            await asyncio.to_thread(
+                translate_and_paraphrase_title,
                 title, state.work_dir, project_lang, channel_history_context=channel_history_context,
             )
             state.data["final"]["title_variants_source_sha256"] = story_source_sha256
@@ -35715,9 +35726,10 @@ async def process_project(
             youtube_chapters = build_youtube_chapters(segments, float(audio_duration), project_lang)
             state.data["youtube_chapters"] = youtube_chapters
             state.save()
-            description_text = call_text_api(build_youtube_description_prompt(
+            description_prompt = build_youtube_description_prompt(
                 narration_language_name(project_lang), title, story_body_for_delivery, channel_history_context,
-            ))
+            )
+            description_text = await asyncio.to_thread(call_text_api, description_prompt)
             if description_text or youtube_chapters:
                 description_path = final_render_dir / "YouTube_Description.txt"
                 final_description = append_youtube_chapters_block(description_text or "", youtube_chapters)
@@ -35766,7 +35778,8 @@ async def process_project(
             and (not burn_subtitles or bool(final_delivery_state.get("subtitles_burned", False)))
         )
         if not final_matches_settings:
-            rendered = add_subtitles_to_video(
+            rendered = await asyncio.to_thread(
+                add_subtitles_to_video,
                 with_audio, subtitle_path, final_render_dir, final_name,
                 chapter_cards=chapter_plan, visual_style_id=project_style,
                 callout_cards=callout_cards, variety_profile=variety_profile,
@@ -35790,7 +35803,7 @@ async def process_project(
             state.save()
 
         if is_valid_video(final_path):
-            if not ensure_final_full_hd(final_path):
+            if not await asyncio.to_thread(ensure_final_full_hd, final_path):
                 state.data["final"]["done"] = False
                 state.data["final"]["subtitles_burned"] = False
                 state.save()
@@ -35798,7 +35811,7 @@ async def process_project(
                     "Final video is valid but could not be confirmed/re-encoded to 1920x1080 Full HD. "
                     "The original file was preserved; check FFmpeg logs/encoder availability before marking the project complete."
                 )
-            container_issues = audit_mp4_container(final_path)
+            container_issues = await asyncio.to_thread(audit_mp4_container, final_path)
             if container_issues:
                 log.warning("[MP4 Audit] Найдены UUID-боксы/служебные теги: %s; выполняю один remux.",
                             ", ".join(container_issues))
@@ -35806,12 +35819,15 @@ async def process_project(
                 remux_cmd = [FFMPEG_BIN, "-y", "-i", str(final_path), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
                              *FFMPEG_CLEAN_META_AV, "-movflags", "+faststart", str(remux_temp)]
                 try:
-                    subprocess.run(remux_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                   timeout=1800)
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        remux_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        timeout=1800,
+                    )
                     if not is_valid_video(remux_temp):
                         raise RuntimeError("remux output failed validation")
                     remux_temp.replace(final_path)
-                    remaining = audit_mp4_container(final_path)
+                    remaining = await asyncio.to_thread(audit_mp4_container, final_path)
                     if remaining:
                         log.warning("[MP4 Audit] После remux остались замечания: %s", ", ".join(remaining))
                     else:
@@ -35834,7 +35850,8 @@ async def process_project(
         # Review the assembled output as well as individual generated scenes and intro clips.
         # This samples representative frames only; it cannot guarantee that every frame is safe.
         if ENABLE_FINAL_VIDEO_SAFETY_REVIEW and is_valid_video(final_path):
-            final_video_review = review_video_for_youtube(
+            final_video_review = await asyncio.to_thread(
+                review_video_for_youtube,
                 final_path,
                 context=full_transcription[:1800],
                 temp_dir=state.work_dir,
@@ -35991,9 +36008,12 @@ async def process_project(
         for thumb in state.data.get("thumbnails", []):
             path = Path(thumb["path"])
             if is_valid_image(path) and ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-                thumb_review = review_image_with_cache(thumb, path, context=str(
-                    state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
-                                                       cache_field="content_safety_review")
+                thumb_review = await asyncio.to_thread(
+                    review_image_with_cache,
+                    thumb, path,
+                    context=str(state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
+                    cache_field="content_safety_review",
+                )
                 thumb_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                 if thumb_decision == "PASS":
                     thumb["done"] = True
@@ -36051,9 +36071,12 @@ async def process_project(
                 state.save()
 
             if ENABLE_YOUTUBE_CONTENT_SAFETY_REVIEW:
-                thumb_review = review_image_with_cache(thumb, path, context=str(
-                    state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
-                                                       cache_field="content_safety_review")
+                thumb_review = await asyncio.to_thread(
+                    review_image_with_cache,
+                    thumb, path,
+                    context=str(state.data.get("final", {}).get("title", "YouTube documentary thumbnail")),
+                    cache_field="content_safety_review",
+                )
                 thumb_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                 if thumb_decision == "REJECT":
                     path.unlink(missing_ok=True)
@@ -36080,9 +36103,11 @@ async def process_project(
                     )
                     if not is_valid_image(path):
                         raise FlowTechnicalError(f"Neutral replacement thumbnail was not generated: {path.name}")
-                    thumb_review = review_image_with_cache(thumb, path,
-                                                           context="Neutral, non-graphic documentary thumbnail",
-                                                           cache_field="content_safety_review")
+                    thumb_review = await asyncio.to_thread(
+                        review_image_with_cache, thumb, path,
+                        context="Neutral, non-graphic documentary thumbnail",
+                        cache_field="content_safety_review",
+                    )
                     replacement_decision = str(thumb_review.get("decision", "REVIEW")).upper().strip()
                     if replacement_decision == "REJECT":
                         path.unlink(missing_ok=True)
@@ -36144,7 +36169,10 @@ async def process_project(
                         thumb_record is not None and thumb_record.get("finished") is True))
             if already_finished and preview_image_has_delivery_size(preview_path):
                 continue
-            if not normalize_preview_image_1280x720(preview_path, apply_finishing=not is_original_preview):
+            if not await asyncio.to_thread(
+                normalize_preview_image_1280x720,
+                preview_path, apply_finishing=not is_original_preview,
+            ):
                 raise FlowTechnicalError(
                     f"Не удалось подготовить превью 1280x720: {preview_path.name}. Исходная папка сохранена для возобновления."
                 )
@@ -36203,7 +36231,7 @@ async def process_project(
             # User explicitly requested that completion must not open a File Explorer window.
             # Folder view can be configured manually in Windows Explorer; do not launch UI here.
             log.info("[Explorer] Автоматическое открытие финальной папки отключено.")
-            if not finalize_project_folder(folder, final_path):
+            if not await asyncio.to_thread(finalize_project_folder, folder, final_path):
                 state.set_stage("cleanup_pending", "CLEANUP_PENDING")
                 return False
 
