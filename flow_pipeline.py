@@ -179,7 +179,7 @@ def _flow_upload_button_matches(
 # Location etalon detection is self-contained and does not rely on runtime-only globals.
 # V88.2.3 adds bounded LLM retries, lazy-card video validation, exact thumbnail etalons and CAST=NONE human exclusion.
 # Regression fixtures distinguish a short reply from a valid-but-empty locations payload.
-PIPELINE_VERSION = "2026-12-30-V88.10.17-ADGUARD-ROTATION-WORKER-FIX"
+PIPELINE_VERSION = "2026-12-31-V88.10.18-CONDITIONAL-COMPACT-VIDEO-PROMPTS"
 ENABLE_IMAGE_GRID_2X2 = True
 
 # A local, non-Gemini diagnostic prompt used only after generic Flow errors survive
@@ -1251,6 +1251,363 @@ def enforce_flow_video_output(prompt: str, retry_after_image: bool = False) -> s
         ).strip()
     directive = FLOW_VIDEO_OUTPUT_RETRY_DIRECTIVE if retry_after_image else FLOW_VIDEO_OUTPUT_DIRECTIVE
     return f"{directive}\n\n{base}".strip() if base else directive
+
+
+FLOW_VIDEO_PROMPT_COMPACTION_VERSION = "2026-12-31-v1"
+
+
+def _flow_video_strip_marker_paragraphs(prompt: str, markers: tuple[str, ...] | list[str]) -> str:
+    """Remove whole known policy paragraphs without deleting the scene description around them."""
+    value = str(prompt or "")
+    for marker in markers:
+        while True:
+            position = value.casefold().find(str(marker).casefold())
+            if position < 0:
+                break
+            previous_break = value.rfind("\n\n", 0, position)
+            paragraph_start = previous_break + 2 if previous_break >= 0 else 0
+            paragraph_end_match = re.search(r"\n[ \t]*\n", value[position:])
+            paragraph_end = (
+                position + paragraph_end_match.start()
+                if paragraph_end_match else len(value)
+            )
+            value = (
+                value[:paragraph_start].rstrip()
+                + "\n\n"
+                + value[paragraph_end:].lstrip()
+            ).strip()
+    value = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", value)
+    return value.strip()
+
+
+def _flow_video_character_records(character_bible: Any) -> list[dict[str, Any]]:
+    """Normalize supported character-bible layouts for scene-specific safety checks."""
+    records: list[dict[str, Any]] = []
+    if isinstance(character_bible, dict):
+        nested = character_bible.get("characters")
+        if isinstance(nested, list):
+            records = [dict(item) for item in nested if isinstance(item, dict)]
+        elif isinstance(nested, dict):
+            for name, item in nested.items():
+                record = dict(item) if isinstance(item, dict) else {"description": str(item or "")}
+                record.setdefault("name", str(name))
+                records.append(record)
+        else:
+            for name, item in character_bible.items():
+                if str(name).casefold() in {"locations", "metadata", "version", "settings"}:
+                    continue
+                record = dict(item) if isinstance(item, dict) else {"description": str(item or "")}
+                record.setdefault("name", str(name))
+                records.append(record)
+    elif isinstance(character_bible, (list, tuple)):
+        records = [dict(item) for item in character_bible if isinstance(item, dict)]
+    return records
+
+
+def _flow_video_name_is_in_scene(name: Any, evidence: str) -> bool:
+    value = str(name or "").strip()
+    if len(value) < 2 or not evidence:
+        return False
+    return bool(re.search(r"(?<![\w])" + re.escape(value) + r"(?![\w])", evidence, flags=re.IGNORECASE))
+
+
+def compact_flow_video_prompt(
+        prompt: str,
+        reference_images: list[Path] | None = None,
+        character_bible: Any = None,
+        *,
+        intro_silent_visual: bool = False,
+) -> str:
+    """Compact a fully assembled Flow video prompt and attach only scene-relevant policy details.
+
+    This runs at the final submission boundary, so generated, rewritten and checkpoint-restored
+    prompts all receive the same deduplicated policy set.
+    """
+    original = str(prompt or "").strip()
+    if not original:
+        return original
+
+    retry_after_image = "RETRY AFTER WRONG MEDIA TYPE" in original.upper()
+    refs = [Path(item) for item in (reference_images or [])]
+    location_only = bool(refs) and all(
+        item.name.upper().startswith("LOC_")
+        or item.parent.name.casefold() == "location_references"
+        for item in refs
+    )
+    has_character_reference = bool(refs) and not location_only
+
+    # Infer scene-specific conditions from the scene description only. Stop before
+    # generated global locks, reference maps and safety boilerplate.
+    evidence_markers = (
+        "CANONICAL CHARACTER IDENTITY LOCK",
+        "INTRO PROTAGONIST ETALON:",
+        "- PROJECT CONTEXT LOCK:",
+        "PROJECT CONTEXT LOCK:",
+        "CAST LOCK:",
+        "V88.2.1 LOCATION LOCK:",
+        "V88.2.1 LITERAL VISUAL SEMANTICS:",
+        "STORY WORLD CONTINUITY ANCHOR",
+        "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+        "VISIBLE SCENE TEXT LANGUAGE:",
+        "SETTING-BASED VISIBLE TEXT LANGUAGE:",
+        "SCREEN-OVERLAY EXCLUSION:",
+        "FLOW VIDEO AUDIO POLICY —",
+        "INTRO SILENT-VISUAL POLICY —",
+    )
+    scene_end_positions = [
+        position for marker in evidence_markers
+        if (position := original.casefold().find(marker.casefold())) >= 0
+    ]
+    scene_evidence = original[:min(scene_end_positions)] if scene_end_positions else original
+    scene_evidence = _flow_video_strip_marker_paragraphs(
+        scene_evidence,
+        (
+            FLOW_VIDEO_OUTPUT_MARKER,
+            "REFERENCE-DRIVEN VIDEO MOTION —",
+            "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —",
+            "LOCATION REFERENCE ONLY —",
+        ),
+    )
+    evidence = re.sub(r"\s+", " ", scene_evidence).strip()
+    evidence_lower = evidence.casefold()
+
+    cast_none = bool(re.search(
+        r"\bCAST\s*=\s*NONE\b|STRICTLY ZERO PEOPLE|NO HUMAN FIGURES",
+        original, flags=re.IGNORECASE,
+    ))
+    cast_has_people = bool(re.search(
+        r"\bCAST\s*=\s*(?:PROTAGONIST|SUPPORTING|BOTH)\b",
+        original, flags=re.IGNORECASE,
+    ))
+    human_markers = re.search(
+        r"\b(?:woman|man|person|people|human|mother|father|son|daughter|wife|husband|"
+        r"boy|girl|child|children|teenager|pregnant|men|women|"
+        r"kobieta|mężczyzna|matka|ojciec|syn|córka|dziecko|dzieci|chłopiec|dziewczynka|"
+        r"женщин\w*|мужчин\w*|человек\w*|мать|отец|сын|доч\w*|реб[её]нок|дет\w*)\b",
+        evidence, flags=re.IGNORECASE,
+    )
+
+    minor_direct = bool(re.search(
+        r"\b(?:child|children|kid|kids|boy|girl|teen(?:ager)?|minor|baby|infant)\b|"
+        r"\b(?:[1-9]|1[0-7])[- ]?year[- ]old\b|\b(?:age|aged)\s*[:=]?\s*(?:[1-9]|1[0-7])\b|"
+        r"\b(?:dzieck\w*|chłopc\w*|dziewczynk\w*|nastolat\w*|niemowl\w*)\b|"
+        r"\b(?:реб[её]нок|дет\w*|мальчик|девочк\w*|подрост\w*|младен\w*)\b",
+        evidence, flags=re.IGNORECASE,
+    ))
+    pregnant_direct = bool(re.search(
+        r"\b(?:pregnan\w*|pregnancy|expecting a baby|baby bump|pregnant woman|"
+        r"ciąża|ciężarna|kobieta w ciąży|беремен\w*)\b",
+        evidence, flags=re.IGNORECASE,
+    ))
+    animal_direct = bool(re.search(
+        r"\b(?:animal|pet|dog|puppy|cat|kitten|horse|pony|donkey|mule|cow|calf|bull|"
+        r"sheep|lamb|goat|pig|boar|rabbit|hare|bird|raven|crow|eagle|hawk|wolf|fox|deer|"
+        r"zwierzę\w*|pies|kot|koń|klacz|osioł|muł|krow\w*|owc\w*|koza|świn\w*|"
+        r"królik|ptak|wilk|lis|jeleń|"
+        r"животн\w*|собак\w*|кош\w*|лошад\w*|ос[её]л\w*|мул\w*|коз\w*|овц\w*|"
+        r"птиц\w*|волк\w*|лиса|кролик\w*)\b",
+        evidence, flags=re.IGNORECASE,
+    ))
+
+    relevant_minor = False
+    relevant_pregnancy = False
+    relevant_animal = False
+    for record in _flow_video_character_records(character_bible):
+        names = [record.get("name", "")]
+        aliases = record.get("aliases", [])
+        if isinstance(aliases, str):
+            names.append(aliases)
+        elif isinstance(aliases, (list, tuple, set)):
+            names.extend(aliases)
+        if not any(_flow_video_name_is_in_scene(name, evidence) for name in names):
+            continue
+        record_blob = " ".join(str(value or "") for value in record.values())
+        is_animal = str(record.get("kind", record.get("type", "")) or "").casefold() in {
+            "animal", "pet", "dog", "cat", "horse",
+        }
+        relevant_animal = relevant_animal or is_animal
+        relevant_minor = relevant_minor or _is_minor_character(record) or bool(re.search(
+            r"\b(?:[1-9]|1[0-7])[- ]?year[- ]old\b|\b(?:age|aged)\s*[:=]?\s*(?:[1-9]|1[0-7])\b",
+            record_blob, flags=re.IGNORECASE,
+        ))
+        relevant_pregnancy = relevant_pregnancy or bool(re.search(
+            r"\b(?:pregnan\w*|pregnancy|ciąża|ciężarna|беремен\w*)\b",
+            record_blob, flags=re.IGNORECASE,
+        ))
+
+    visible_minor = (not cast_none) and (minor_direct or relevant_minor)
+    visible_pregnant_adult = (not cast_none) and (pregnant_direct or relevant_pregnancy)
+    visible_animal = animal_direct or relevant_animal
+    visible_people = (not cast_none) and (
+        cast_has_people or bool(human_markers) or visible_minor or visible_pregnant_adult
+    )
+
+    harm_topic = bool(re.search(
+        r"\b(?:abuse|neglect|violence|violent|assault|attack|threat|threaten|blood|wound|injur\w*|"
+        r"harm|hurt|cruelty|dead|death|kill\w*|weapon|gun|knife|explosion|danger|panic|chase|restraint|"
+        r"childbirth|labou?r|przemoc|krzywd\w*|atak\w*|groźb\w*|krew|rana|rany|zran\w*|broń|nóż|"
+        r"śmier\w*|nasili\w*|жесток\w*|угроз\w*|кров\w*|ран\w*|оруж\w*|уби\w*|смерт\w*|опасност\w*)\b",
+        evidence, flags=re.IGNORECASE,
+    ))
+    animal_simile = bool(re.search(
+        r"\b(?:like|as)\s+(?:a\s+)?(?:bird of prey|bird|predator|beast|raven|crow|wolf)\b|"
+        r"\b(?:как|словно|будто)\s+(?:хищн\w+\s+птиц\w*|птиц\w*|звер\w*|ворон\w*|хищник\w*)",
+        evidence, flags=re.IGNORECASE,
+    ))
+
+    # Strip repeated or over-broad global blocks; they are rebuilt below in a compact form.
+    remove_markers = [
+        FLOW_VIDEO_OUTPUT_MARKER,
+        "REFERENCE-DRIVEN VIDEO MOTION —",
+        "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+        "V88.2.1 LITERAL VISUAL SEMANTICS:",
+        "SCREEN-OVERLAY EXCLUSION:",
+        "INTRO SILENT-VISUAL POLICY —",
+        "FLOW VIDEO AUDIO POLICY —",
+        "FLOW VIDEO SILENT AUDIO FALLBACK —",
+        "VEO SILENT VISUAL-ONLY LOCK —",
+        "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —",
+        "LOCATION REFERENCE ONLY —",
+        "UNIVERSAL VISUAL GUARDRAILS",
+        "MINOR FULL-CLOTHING REQUIREMENT:",
+    ]
+    if location_only or "SETTING-BASED VISIBLE TEXT LANGUAGE:" in original:
+        remove_markers.append("VISIBLE SCENE TEXT LANGUAGE:")
+    base = _flow_video_strip_marker_paragraphs(original, remove_markers)
+
+    # Old contextual rules repeat data already supplied by the setting/location and character locks.
+    for label in (
+        "PROJECT CONTEXT LOCK",
+        "LIGHTING LOCK",
+        "NATURAL FACE SHADOW",
+        "FACE-SHADOW FAILURE PREVENTION",
+        "TEXT/GRAPHIC CLEANLINESS",
+        "LITERAL STORY STATE",
+        "CHARACTER CONTINUITY",
+    ):
+        base = re.sub(
+            r"(?im)^[ \t]*-?\s*" + re.escape(label) + r"\s*:\s*.*(?:\n|$)",
+            "",
+            base,
+        )
+    base = re.sub(
+        r"(?im)^\s*ANIMAL-SIMILE NON-MATERIALIZATION:.*(?:\n|$)",
+        "",
+        base,
+    )
+    base = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", base).strip()
+
+    # Keep the canonical identity facts, but replace the repeated multi-sentence preamble.
+    base = re.sub(
+        r"(?im)^CANONICAL CHARACTER IDENTITY LOCK\s*[—-].*$",
+        "CANONICAL CHARACTER IDENTITY LOCK — preserve each selected character's fixed face, age, hair, build, permanent marks and canonical wardrobe; change clothing only when this scene requires it.",
+        base,
+    )
+    had_intro_etalon = "INTRO PROTAGONIST ETALON:" in base
+    base = _flow_video_strip_marker_paragraphs(base, ("INTRO PROTAGONIST ETALON:",))
+    if had_intro_etalon and has_character_reference:
+        base += (
+            "\n\nINTRO PROTAGONIST ETALON: attached channel reference identifies the protagonist only; "
+            "preserve face and default wardrobe, but follow this scene's action, framing and setting."
+        )
+
+    # Retain the setting-based language rule when present; otherwise keep the selected
+    # in-world language rule. It is the only visible-writing policy in the final prompt.
+    if "SETTING-BASED VISIBLE TEXT LANGUAGE:" in base:
+        base = _flow_video_strip_marker_paragraphs(base, ("VISIBLE SCENE TEXT LANGUAGE:",))
+    has_text_language_rule = (
+        "VISIBLE SCENE TEXT LANGUAGE:" in base
+        or "SETTING-BASED VISIBLE TEXT LANGUAGE:" in base
+    )
+    has_cast_lock = "CAST LOCK:" in base or "CAST=" in base
+    has_location_lock = "V88.2.1 LOCATION LOCK:" in base
+    has_story_anchor = "STORY WORLD CONTINUITY ANCHOR" in base
+
+    output_directive = (
+        FLOW_VIDEO_OUTPUT_RETRY_DIRECTIVE if retry_after_image else FLOW_VIDEO_OUTPUT_DIRECTIVE
+    )
+    if has_character_reference:
+        reference_rule = (
+            "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY — use attached character reference(s) only "
+            "for the matching person's recognizable identity and canonical wardrobe, never as a pose, "
+            "composition, camera, eyeline or background template. Do not merely animate a still with zoom; "
+            "stage the character's current physical action in this scene."
+        )
+    elif location_only:
+        reference_rule = (
+            "LOCATION REFERENCE ONLY — use attached reference(s) only for architecture, materials, "
+            "palette and era; choose a different camera angle and composition for this scene."
+        )
+    else:
+        reference_rule = ""
+
+    rules = [
+        "FLOW VIDEO AUDIO POLICY — Silent visual-only video; no audio track, speech, dialogue, music or sound effects.",
+        "SCREEN-OVERLAY EXCLUSION — no game HUD, minimap, radar, compass or screen-space menus; real physical maps and signs remain allowed when narrated.",
+        "LITERAL STORY STATE — preserve exact presence/absence, quantity, condition, species and identifying marks; do not silently add, remove or beautify story elements.",
+        "YOUTUBE CONTENT SAFETY CONSTRAINTS — general-audience, non-graphic presentation; no gore, sexual content, cruelty, threats or dangerous imitation.",
+    ]
+    if not has_text_language_rule:
+        rules.append(
+            "VISIBLE TEXT — no incidental pseudo-writing; show readable physical text only when essential and only in the exact language established by the story setting."
+        )
+    if has_location_lock or has_story_anchor:
+        rules.append(
+            "WORLD AND LIGHT — follow the established setting, architecture, materials, era and the exact time/weather/light required by the current narration; no anachronisms."
+        )
+    else:
+        rules.append(
+            "WORLD AND LIGHT — derive place, era, architecture, materials and lighting only from project context and current narration; no anachronisms."
+        )
+    if has_cast_lock:
+        rules.append("CAST LOCK — obey the existing CAST assignment exactly; add no unassigned people.")
+    if visible_people:
+        rules.append(
+            "NATURAL FACE SHADOW — visible faces retain readable natural contours and ambient shadow detail; never use a featureless black face mask."
+        )
+        rules.append(
+            "CHARACTER CONTINUITY — preserve visible characters' canonical identity, age, hair, build, permanent marks and wardrobe; change outfits only when this scene requires it."
+        )
+    if visible_animal:
+        rules.append(
+            "ANIMAL SAFETY — keep every visible animal calm, physically intact and safe; never depict deliberate harm, suffering, distress, injury or death."
+        )
+    if harm_topic:
+        rules.append(
+            "SENSITIVE TOPIC HANDLING — communicate abuse, illness, violence or danger through a calm, non-graphic recovery/care detail, neutral object or safe aftermath; never depict the harmful act."
+        )
+    if visible_minor:
+        rules.append(MINOR_FULL_CLOTHING_RULE)
+        rules.append(
+            "MINOR FRAME SAFETY — any frame with a child/teen must exclude weapons, blood, wounds, threats, attacks, restraint, panic, violent aftermath and hazardous activity."
+        )
+    if visible_pregnant_adult:
+        rules.append(
+            "PREGNANCY SAFETY — depict only a clearly adult, fully clothed pregnant woman in a calm ordinary setting; no labour, childbirth, medical procedure, complication or distress."
+        )
+    if visible_minor or visible_pregnant_adult:
+        rules.append(
+            "VULNERABLE-SUBJECT FRAME LOCK — any frame containing a minor or pregnant adult must contain no weapons, blood, wounds, violent aftermath, threats, restraint, panic or dangerous activity."
+        )
+    if animal_simile:
+        rules.append(
+            "METAPHOR LOCK — comparisons such as 'like a predator' describe the real subject's expression, posture or atmosphere; never materialize the comparison animal as a second subject, image or decoration."
+        )
+    if intro_silent_visual:
+        rules.append(
+            "INTRO SILENT-VISUAL POLICY — if a person is visible, keep their lips naturally closed and still for the entire clip; communicate dialogue only through listening, glances, restrained reactions or gestures."
+        )
+    if reference_rule:
+        rules.append(reference_rule)
+    if has_character_reference and not re.search(r"(?im)^\s*SHOT FRAMING\s*[—-]", base):
+        rules.append(
+            "SHOT FRAMING — use a natural off-axis three-quarter or side view with enough environment to show the action; avoid a centered passport portrait."
+        )
+
+    compacted = output_directive + "\n\n" + base
+    compacted += "\n\n" + "\n\n".join(rules)
+    compacted = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", compacted)
+    return compacted.strip()
 
 
 # Project-level visual style selector; realism remains the default.
@@ -11447,7 +11804,7 @@ RULES:
 - AUDIO: preserve only subtle natural environmental ambience (wind, footsteps, fabric, wood creaks, rain, room tone) where appropriate. Absolutely no dialogue, conversations, spoken words, narrator, voice-over, singing, vocalizations, or music of any kind. No cinematic score or rhythmic soundtrack. Ambience must remain quiet and natural.
 - Do not switch visual styles mid-clip. Preserve the selected style consistently.
 
-Return ONLY the final video prompt, 70-120 words.
+Return ONLY a concise 45-75-word scene prompt. Do not repeat global safety, continuity, audio, language or reference locks; the pipeline adds only the rules relevant to this shot.
 """.strip()
 
     res = call_text_api(prompt)
@@ -21445,6 +21802,20 @@ class FlowController:
                 )
             if kind == "video":
                 prompt = enforce_flow_veo_silent_lock(prompt)
+            if kind == "video":
+                before_compaction = len(prompt)
+                prompt = compact_flow_video_prompt(
+                    prompt,
+                    reference_images=reference_images,
+                    character_bible=getattr(self, "_policy_character_bible", {}),
+                    intro_silent_visual=intro_silent_visual,
+                )
+                if len(prompt) < before_compaction:
+                    log.info(
+                        "[Flow Video Prompt Compact] Сокращено %s -> %s символов (%.1f%%); conditional safety locks applied.",
+                        before_compaction, len(prompt),
+                        100.0 * (before_compaction - len(prompt)) / max(1, before_compaction),
+                    )
             prompt = _sanitize_flow_prompt_composition(
                 prompt, allow_grid=(kind == "image" and FLOW_IMAGE_GRID_2X2_MARKER in str(prompt or "")),
             )
