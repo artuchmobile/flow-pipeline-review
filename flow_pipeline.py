@@ -1462,6 +1462,18 @@ def compact_flow_video_prompt(
         r"ciąża|ciężarna|kobieta w ciąży|беремен\w*)\b",
         evidence, flags=re.IGNORECASE,
     ))
+    animal_simile = bool(re.search(
+        r"\b(?:like|as)\s+(?:a\s+)?(?:bird of prey|bird|predator|beast|raven|crow|wolf)\b|"
+        r"\b(?:как|словно|будто)\s+(?:хищн\w+\s+птиц\w*|птиц\w*|звер\w*|ворон\w*|хищник\w*)",
+        evidence, flags=re.IGNORECASE,
+    ))
+    animal_evidence = re.sub(
+        r"\b(?:like|as)\s+(?:a\s+)?(?:bird of prey|bird|predator|beast|raven|crow|wolf)\b|"
+        r"\b(?:как|словно|будто)\s+(?:хищн\w+\s+птиц\w*|птиц\w*|звер\w*|ворон\w*|хищник\w*)",
+        " ",
+        evidence,
+        flags=re.IGNORECASE,
+    )
     animal_direct = bool(re.search(
         r"\b(?:animal|pet|dog|puppy|cat|kitten|horse|pony|donkey|mule|cow|calf|bull|"
         r"sheep|lamb|goat|pig|boar|rabbit|hare|bird|raven|crow|eagle|hawk|wolf|fox|deer|"
@@ -1469,7 +1481,7 @@ def compact_flow_video_prompt(
         r"królik|ptak|wilk|lis|jeleń|"
         r"животн\w*|собак\w*|кош\w*|лошад\w*|ос[её]л\w*|мул\w*|коз\w*|овц\w*|"
         r"птиц\w*|волк\w*|лиса|кролик\w*)\b",
-        evidence, flags=re.IGNORECASE,
+        animal_evidence, flags=re.IGNORECASE,
     ))
 
     relevant_minor = False
@@ -1512,12 +1524,6 @@ def compact_flow_video_prompt(
         r"śmier\w*|nasili\w*|жесток\w*|угроз\w*|кров\w*|ран\w*|оруж\w*|уби\w*|смерт\w*|опасност\w*)\b",
         evidence, flags=re.IGNORECASE,
     ))
-    animal_simile = bool(re.search(
-        r"\b(?:like|as)\s+(?:a\s+)?(?:bird of prey|bird|predator|beast|raven|crow|wolf)\b|"
-        r"\b(?:как|словно|будто)\s+(?:хищн\w+\s+птиц\w*|птиц\w*|звер\w*|ворон\w*|хищник\w*)",
-        evidence, flags=re.IGNORECASE,
-    ))
-
     # Strip repeated or over-broad global blocks; they are rebuilt below in a compact form.
     remove_markers = [
         FLOW_VIDEO_OUTPUT_MARKER,
