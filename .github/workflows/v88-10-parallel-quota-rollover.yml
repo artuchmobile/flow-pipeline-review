@@ -1,10 +1,11 @@
-name: V88.10.13 compact prompts, native Nano Banana 2K and quota rollover
+name: V88.10.14 no-VPN mode, compact prompts, native Nano Banana 2K and quota rollover
 on:
   push:
     branches:
       - chatgpt/v88-10-10-parallel-quota-rollover-2026-12-29
       - chatgpt/v88-10-12-simple-cookie-probe-2026-12-29
       - chatgpt/v88-10-13-compact-prompts-native-2k-2026-12-29
+      - chatgpt/v88-10-14-selectable-no-vpn-2026-12-30
   pull_request:
     paths:
       - flow_pipeline.py
