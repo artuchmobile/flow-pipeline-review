@@ -1,4 +1,4 @@
-name: V88.10.14 no-VPN mode, compact prompts, native Nano Banana 2K and quota rollover
+name: V88.10.16 non-blocking project finalization and Flow quota regressions
 on:
   push:
     branches:
@@ -7,6 +7,7 @@ on:
       - chatgpt/v88-10-13-compact-prompts-native-2k-2026-12-29
       - chatgpt/v88-10-14-selectable-no-vpn-2026-12-30
       - chatgpt/v88-10-15-nanobanana3-quota-cooldown-2026-12-30
+      - chatgpt/v88-10-16-nonblocking-finalization-2026-12-30
   pull_request:
     paths:
       - flow_pipeline.py
@@ -16,6 +17,7 @@ on:
       - tests/test_v881013_compact_prompts_native_2k.py
       - tests/test_v88109_vpn_rotation_regressions.py
       - tests/test_v881015_nano_banana3_quota_cooldown.py
+      - tests/test_v881016_nonblocking_project_finalization.py
       - .github/workflows/v88-10-parallel-quota-rollover.yml
 jobs:
   regression:
@@ -43,3 +45,6 @@ jobs:
       - name: Run Nano Banana 3 quota cooldown regressions
         run: |
           python tests/test_v881015_nano_banana3_quota_cooldown.py
+      - name: Run non-blocking project finalization regressions
+        run: |
+          python tests/test_v881016_nonblocking_project_finalization.py
