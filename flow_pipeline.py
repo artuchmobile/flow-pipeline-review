@@ -1271,6 +1271,44 @@ def _flow_video_strip_marker_paragraphs(prompt: str, markers: tuple[str, ...] | 
                 position + paragraph_end_match.start()
                 if paragraph_end_match else len(value)
             )
+            # A prompt may contain adjacent policy sections separated by a single newline.
+            # Stop at the next known section marker as well as at a blank-line boundary,
+            # so removing one optional rule never swallows the next required rule.
+            boundary_markers = (
+                "MANDATORY VIDEO OUTPUT —",
+                "REFERENCE-DRIVEN VIDEO MOTION —",
+                "CANONICAL CHARACTER IDENTITY LOCK",
+                "VIDEO CHARACTER REFERENCE IS IDENTITY-ONLY —",
+                "LOCATION REFERENCE ONLY —",
+                "CAST LOCK:",
+                "PROJECT CONTEXT LOCK:",
+                "V88.2.1 LOCATION LOCK:",
+                "V88.2.1 LITERAL VISUAL SEMANTICS:",
+                "STORY WORLD CONTINUITY ANCHOR",
+                "YOUTUBE CONTENT SAFETY CONSTRAINTS",
+                "MINOR FULL-CLOTHING REQUIREMENT:",
+                "ANIMAL-SIMILE NON-MATERIALIZATION:",
+                "NATURAL FACE SHADOW:",
+                "VISIBLE SCENE TEXT LANGUAGE:",
+                "SETTING-BASED VISIBLE TEXT LANGUAGE:",
+                "SCREEN-OVERLAY EXCLUSION:",
+                "FLOW VIDEO AUDIO POLICY —",
+                "FLOW VIDEO SILENT AUDIO FALLBACK —",
+                "INTRO SILENT-VISUAL POLICY —",
+                "VEO SILENT VISUAL-ONLY LOCK —",
+                "FLOW VIDEO PROMPT COMPACT RULES —",
+                "SHOT FRAMING —",
+            )
+            following_markers = [
+                next_position
+                for boundary_marker in boundary_markers
+                if boundary_marker.casefold() != str(marker).casefold()
+                and (next_position := value.casefold().find(
+                    boundary_marker.casefold(), position + len(str(marker))
+                )) >= 0
+            ]
+            if following_markers:
+                paragraph_end = min(paragraph_end, min(following_markers))
             value = (
                 value[:paragraph_start].rstrip()
                 + "\n\n"
