@@ -1278,7 +1278,10 @@ def _flow_video_strip_marker_paragraphs(prompt: str, markers: tuple[str, ...] | 
                 "INTRO SILENT-VISUAL POLICY —",
                 "VEO SILENT VISUAL-ONLY LOCK —",
             )
-            if any(str(marker).casefold() == item.casefold() for item in line_only_markers):
+            if str(marker).casefold() == "flow video prompt compact rules —":
+                # This is our own generated suffix; it always extends to the prompt end.
+                paragraph_end = len(value)
+            elif any(str(marker).casefold() == item.casefold() for item in line_only_markers):
                 # These directives are self-contained single lines. Removing their
                 # surrounding blank-line paragraph could also delete adjacent policies.
                 paragraph_start = value.rfind("\n", 0, position) + 1
