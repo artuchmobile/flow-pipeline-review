@@ -78,8 +78,8 @@ def test_persistence_and_specialized_catch_order():
     cls=_class("FlowAccountManager")
     save=ast.unparse(_function("_save_persistent_session_usage",cls))
     load=ast.unparse(_function("_load_persistent_session_usage",cls))
-    assert '"nano_banana3_reset_at"' in save and '"nano_banana3_last_error"' in save
-    assert '"nano_banana3_reset_at"' in load
+    assert "nano_banana3_reset_at" in save and "nano_banana3_last_error" in save
+    assert "nano_banana3_reset_at" in load
     pairs=[
         [h.type.id for h in n.handlers]
         for n in ast.walk(MODULE)
