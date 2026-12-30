@@ -399,7 +399,7 @@ def main():
     test_gemini_secret_file_helper_is_present_and_reads_lines()
     test_logging_is_initialized_before_import_time_gemini_proxy_loading()
     test_v881013_retains_baseline_file_media_and_channel_helpers()
-    assert 'PIPELINE_VERSION = "2026-12-30-V88.10.17-ADGUARD-ROTATION-WORKER-FIX"' in SOURCE
+    assert 'PIPELINE_VERSION = "2026-12-31-V88.10.18-CONDITIONAL-COMPACT-VIDEO-PROMPTS"' in SOURCE
     print("V88.10.14 compact image prompt / native Nano Banana 2K regressions: PASS")
 
 
